@@ -1,0 +1,94 @@
+# InkSlate · 墨石板
+
+**微雪 ESP32-S3-RLCD-4.2（4.2" 400×300 1-bit 反射屏）的 AI 桌面终端固件**——App 化仪表盘 UI + 完整小智 AI 语音能力。
+
+*An app-style 1-bit dashboard firmware with a full AI voice assistant for the Waveshare ESP32-S3-RLCD-4.2 reflective LCD, built on [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) (MIT).*
+
+<p align="center">
+  <img src="docs/screenshots/29_home_idle.png" alt="主页仪表盘" width="48%">
+  <img src="docs/screenshots/30_home_chat.png" alt="对话态" width="48%">
+  <img src="docs/screenshots/04_weather.png" alt="天气 v2" width="48%">
+  <img src="docs/screenshots/07_worldclock.png" alt="世界时钟昼夜地图" width="48%">
+</p>
+
+## ✨ 特性
+
+- **主页仪表盘**：反色圆角横幅时钟（时间/日期/日出日落）+ 九宫格天气指标（温度/体感/湿度/UV/风/降水概率/气压/能见度/云量/温度范围）+ 日程与备忘栏 + 24 种胶囊眼表情；对话时原地切换为头像+文字小态
+- **AI 语音（xiaozhi）**：唤醒词"你好小智"，约 25 个 MCP 语音工具——导航/备忘/日程/天气/番茄钟/音乐/录音/亮度音量等全部可语音控制
+- **天气 App**：QWeather now/7d/24h，五段紧凑布局 + 24 小时温度折线/降水柱状图（当前时刻标记）
+- **世界时钟**：昼夜晨昏线世界地图（太阳位置实时计算）+ 三城市时间/日出日落/昼长/DST
+- **农历月历 + 日视图**：完整农历/节气，Outlook 风格单日时间轴，日程 imminent 反白提醒
+- **备忘 App**：NVS 持久化，语音（"记一下…"/"第一条完成了"）、Web 配置页、按键三通道管理
+- **按键视觉反馈**：按下时屏幕顶部压出凸起（跟手动画），长按阈值（550ms）瞬间浮出语义词牌并**立即执行**，双击语义词牌+双脉冲——减少误操作
+- **音乐/录音机/图片浏览/番茄钟/设置**：SD 卡本地播放（mp3/wav）+ AI 推流歌词页；统一删除节奏（待删闪烁→确认/取消/4s 超时）
+- **Web 配置页**：配网 QR 码、天气 API、备忘管理，手机浏览器全搞定
+- **1-bit 渲染纪律**：全部页面局部刷新（分钟跳字不整屏闪）、反射屏抖动算法（照片 Floyd-Steinberg/图形 Bayer 自动判别）
+
+## 🖥️ 没有硬件？浏览器直接玩
+
+WASM 模拟器**免构建**：双击打开
+
+```
+main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/index.html
+```
+
+键盘 `B`/`→` = BOOT 键，`K`/`←` = KEY 键；**按住**触发长按（550ms，可看凸起+词牌反馈），连按两下 = 双击，`P` = 导出 PNG。右侧面板可注入天气/日程/备忘等演示数据、切换全部页面状态。
+
+## 🔧 硬件
+
+[Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.net/wiki/ESP32-S3-RLCD-4.2)：ESP32-S3 16MB Flash / 8MB PSRAM，4.2" 400×300 单色反射屏（ST7305），双麦 ES7210 + 喇叭 ES8311，BOOT/KEY 两键，TF 卡座（音乐/录音/图片可选）。
+
+## 🚀 构建与烧录
+
+依赖：**ESP-IDF v5.5.6**、Windows + PowerShell（脚本为 pwsh；Linux/macOS 可参照手动步骤）。
+
+```powershell
+# 1. 一键引导（幂等）：set-target + sdkconfig 板型四行 + secret_config.h 模板复制
+pwsh -File scripts/setup_build.ps1
+
+# 2. 天气功能（可选）：编辑 main/boards/waveshare-s3-rlcd-4.2/secret_config.h
+#    填入 QWeather API Key/Host（https://dev.qweather.com 免费订阅即可，含 24h 接口）
+#    也可以烧录后在 Web 配置页里填（存 NVS，重刷不丢）
+
+# 3. 构建
+. <你的IDF路径>/export.ps1
+idf.py build
+
+# 4. 烧录（COMx 换成你的串口）
+idf.py -p COMx flash
+```
+
+本板 USB-Serial-JTAG 有已知怪癖：烧录报 `Could not open COMx` 时用兜底脚本 `python scripts/rlcd_flash.py --port COMx`；烧完停在下载模式（屏不亮）时断电重上电。串口验证用 `scripts/rlcd_serial_capture.py`（不要用 `idf.py monitor`）。详见 [AGENTS.md](AGENTS.md) 与板级 [README](main/boards/waveshare-s3-rlcd-4.2/README.md)。
+
+首次开机：屏幕出配网 QR 码 → 手机扫码进 Web 配置页 → 填 WiFi → 激活小智账号（跟随 xiaozhi 官方流程）。
+
+## 🎛️ 按键
+
+| 键 | 短按 | 长按 550ms | 双击 |
+|---|---|---|---|
+| **BOOT** | 下一项/下一页 | 回主页/主菜单（全局兜底） | 语音对话开关 |
+| **KEY** | 上一项 | 确认/进入（列表页进入待删节奏） | 页内次要动作（播放/勾选/滚动…） |
+
+按下即有**顶部凸起**视觉反馈；长按到阈值瞬间浮出**语义词牌**（显示该页该键长按功能）并立即执行；双击出语义词牌+双脉冲。完整键位表见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)。
+
+## 📖 文档
+
+- [docs/USER_MANUAL.md](docs/USER_MANUAL.md) —— 用户手册（开箱/配网/按键/9 App/语音指令大全/串口命令/Web 配置/SD 目录/FAQ）
+- [main/boards/waveshare-s3-rlcd-4.2/README.md](main/boards/waveshare-s3-rlcd-4.2/README.md) —— 板级开发文档
+- [main/boards/waveshare-s3-rlcd-4.2/ui/README.md](main/boards/waveshare-s3-rlcd-4.2/ui/README.md) —— UI 框架架构（页面契约/锁模型/新增 App 指南）
+- [main/boards/waveshare-s3-rlcd-4.2/sim/README.md](main/boards/waveshare-s3-rlcd-4.2/sim/README.md) —— 模拟器（WASM/SDL、测试体系）
+- [docs/screenshots/](docs/screenshots/) —— 全部 31 张页面截图（v1.2 基线）
+- [AGENTS.md](AGENTS.md) —— AI 辅助开发（agent）约定
+
+## 🧪 测试
+
+宿主测试 + 模拟器渲染断言全在仓库内：`pwsh -File scripts/check_all.ps1`（clean shell 运行；format/host 10180/sim 296+2334/QR/lunar 74802 项）。
+
+## 🙏 致谢与许可
+
+**MIT License**（见 [LICENSE](LICENSE)）。
+
+- 基于 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)（Terrence / 78 及全体贡献者，MIT）；板级支持源自 [ZhouhaoJiang/xiaozhi-esp32](https://github.com/ZhouhaoJiang/xiaozhi-esp32) 分支
+- 交互风格受 [hookby/waveshare-rlcd-mic](https://gitee.com/hookby/waveshare-rlcd-mic)（GPL-3.0）启发——**仅参考交互思路，未复制任何代码**，本仓库 UI/工具链全部自写以保持 MIT 许可纯净
+- [GNU Unifont](https://unifoundry.com/unifont/) 16.0.04 点阵字体（© Roman Czyborra et al.，OFL-1.1 / GPLv2+字体嵌入例外；字形位图作为数据嵌入，见 `main/boards/waveshare-s3-rlcd-4.2/assets/unifont/`）
+- [LVGL](https://lvgl.io)、[QWeather API](https://dev.qweather.com)、Espressif ESP-IDF 组件生态

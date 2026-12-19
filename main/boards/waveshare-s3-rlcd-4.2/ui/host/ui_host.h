@@ -1,0 +1,57 @@
+#ifndef RLCD_UI_HOST_UI_HOST_H
+#define RLCD_UI_HOST_UI_HOST_H
+
+// 真机宿主壳（工单 02 建立，工单 04 接入按键状态机）：
+// 组装"服务绑定 + 页面注册表 + 路由"，并桥接 CustomLcdDisplay /
+// Application::Schedule / 板级按键 / 控制面（MCP 工具 + 串口命令）。
+// 本文件允许依赖板级类型；框架（ui/framework）与页面（ui/apps）绝不 include 它。
+//
+// 锁与线程模型（spec 约定）：
+// - PostRawKey/RequestRedraw/NavigateTo 等投递入口任意线程可调；
+// - 实际执行由 executor 经 Application::Schedule 回主循环，并持
+//   DisplayLockGuard 后才调 UiRouter::Execute*（"调用方持锁"模型）；
+// - 框架与页面内部绝不加锁。
+//
+// 按键链路（工单 04 同源状态机，工单 14 单路径化）：
+//   iot_button 原始按下/松开（板级 .cc）→ PostRawKey → KeyStateMachine
+//   （ui/framework，双键统一 550ms 长按（2026-12-19 用户调优两轮终值）/ 双击 400ms / 松手短按）
+//   → 语义 KeyEvent → UiRouter::PostKey → 当前页面 OnKey → 未消费走全局兜底
+//   （BOOT 长按=回主菜单，BOOT 双击=开始/停止 AI 对话）。
+//   状态机 Tick 由按需启动的 esp_timer（10ms）驱动，无按键序列时零唤醒。
+//   这是按键语义事件的唯一来源（legacy iot_button 语义回调双路径已随
+//   天气站一并拆除；开机默认主菜单，框架常驻激活）。
+#include <cstdint>
+
+#include "ui/framework/key_event.h"
+
+class CustomLcdDisplay;
+
+namespace rlcd_ui {
+
+class UiRouter;
+
+namespace host {
+
+// 初始化框架（幂等，仅第一次生效）。由 CustomLcdDisplay 构造末尾调用：
+// 创建全屏 root 容器、注入真机服务、注册内置 App（含 legacy 音乐页过渡
+// 包装）、启动控制面（MCP self.ui.* 工具 + 串口命令，见 ui/host/control_plane.h），
+// 最后开机默认导航到主菜单（工单 14 contract：主菜单即设备门面页，
+// 返回栈空时退出框架也统一回主菜单）。
+void Initialize(CustomLcdDisplay* display);
+
+// 框架路由（Initialize 前返回 nullptr）。控制面（MCP/串口）用同一入口。
+UiRouter* Router();
+
+// 板级按键原始事件统一入口（任意线程，通常在 iot_button 回调线程）：
+// 喂给同源 KeyStateMachine；产出的语义事件自动投递给路由
+// （按键语义事件的唯一来源，见文件头按键链路说明）。
+// pressed = true 对应按下（BUTTON_PRESS_DOWN），false 对应松开（BUTTON_PRESS_UP）。
+void PostRawKey(Key key, bool pressed);
+
+// DataUpdateTask 周期调用（1Hz / 省电 0.2Hz）：有框架页面激活时投递重绘。
+void RequestRedraw();
+
+}  // namespace host
+}  // namespace rlcd_ui
+
+#endif  // RLCD_UI_HOST_UI_HOST_H

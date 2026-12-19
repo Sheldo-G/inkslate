@@ -1,0 +1,480 @@
+// 和风天气设备直连客户端实现（工单 12）。架构/契约见 qweather_client.h 头注释。
+#include "ui/host/qweather_client.h"
+
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <zlib.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+#include "application.h"             // 语音会话态判定（拉取让路）
+#include "secret_config.h"           // 出厂默认 Key/Host（NVS 未设置时回退）
+#include "ui/apps/weather_model.h"   // 纯解析/格式化（宿主同源）
+#include "ui/apps/webcfg_model.h"    // 文本 key 契约（weather.api_key/api_host/city）
+#include "ui/host/device_services.h" // DeviceSettings()
+#include "ui/host/ui_host.h"         // RequestRedraw（PostRedraw 投递 UI 线程）
+
+#define TAG "QWeather"
+
+namespace rlcd_ui {
+namespace host {
+namespace {
+
+// query 参数百分号编码（中文城市名 UTF-8 逐字节；未保留字符集照 RFC 3986）
+std::string UrlEncode(const std::string& value) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size() * 3);
+    for (const unsigned char c : value) {
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                                c == '.' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+// gzip 解压（和风响应默认 gzip；magic 不匹配返回 false）
+bool InflateGzip(const std::string& raw, std::string* out) {
+    if (raw.size() < 18 || static_cast<uint8_t>(raw[0]) != 0x1f ||
+        static_cast<uint8_t>(raw[1]) != 0x8b) {
+        return false;
+    }
+    z_stream strm = {};
+    strm.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(raw.data()));
+    strm.avail_in = static_cast<uInt>(raw.size());
+    if (inflateInit2(&strm, 15 + 16) != Z_OK) {
+        return false;
+    }
+    out->clear();
+    // 工单 25：解压 chunk 缓冲从任务栈迁堆（2048B ≥ SPIRAM_MALLOC_ALWAYSINTERNAL
+    // → 落 PSRAM）。这是 qweather 任务栈最大已知消费者，迁走后栈从 10240 下调
+    // 8192（未拉取路径实测水位用量 1856B；拉取路径含 TLS/解析按构造推理，
+    // 配置真实 Key 后应经 heapstat 复测栈余量，见工单 25 Comments）。
+    std::string chunk;
+    chunk.resize(2048);
+    int ret = Z_OK;
+    while (ret != Z_STREAM_END) {
+        strm.next_out = reinterpret_cast<Bytef*>(&chunk[0]);
+        strm.avail_out = static_cast<uInt>(chunk.size());
+        ret = inflate(&strm, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            inflateEnd(&strm);
+            return false;
+        }
+        out->append(chunk.data(), chunk.size() - strm.avail_out);
+        if (out->size() > 262144) {  // 防爆内存上限
+            inflateEnd(&strm);
+            return false;
+        }
+    }
+    inflateEnd(&strm);
+    return true;
+}
+
+std::string StripScheme(const std::string& host) {
+    const size_t pos = host.find("://");
+    if (pos == std::string::npos) {
+        return host;
+    }
+    std::string rest = host.substr(pos + 3);
+    const size_t slash = rest.find('/');
+    if (slash != std::string::npos) {
+        rest = rest.substr(0, slash);
+    }
+    return rest;
+}
+
+}  // namespace
+
+QWeatherClient& QWeatherClient::Instance() {
+    static QWeatherClient instance;  // 构造即起后台任务（C++11 静态局部线程安全）
+    return instance;
+}
+
+QWeatherClient::QWeatherClient() {
+    wake_ = xSemaphoreCreateBinary();
+    if (wake_ == nullptr) {
+        ESP_LOGE(TAG, "wake 信号量创建失败，天气后台任务不启动");
+        return;
+    }
+    // 工单 25：栈 10240 → 8192（内部 SRAM 常驻 −2KB，boot 基线回收项）。
+    // 依据：heapstat 实测未拉取路径用量 1856B（水位 8384/10240）；拉取路径的
+    // 最大栈消费者（InflateGzip 2KB chunk）已迁 PSRAM 堆；余量 ≥3.5KB 覆盖
+    // esp_http_client/TLS/cJSON 解析链。和风 Key 未配置时无法实测拉取水位——
+    // 配置真实 Key 后需 heapstat 复测（工单 Comments 记录为待复测项）。
+    if (xTaskCreate(TaskMain, "qweather", 8192, this, 2, &task_) != pdPASS) {
+        ESP_LOGE(TAG, "天气后台任务创建失败");
+        task_ = nullptr;
+        return;
+    }
+    rlcd_ui::host::LogHeapProbe("qweather_task_created");  // 工单 25：栈 10KB 内部 SRAM 归因点
+    ESP_LOGI(TAG, "天气后台任务启动：%lu 分钟周期 + 手动触发（和风 v7 直连，X-QW-Api-Key）",
+             static_cast<unsigned long>(kRefreshCycleMs / 60000));
+}
+
+// ---------- WeatherProvider ----------
+
+WeatherNow QWeatherClient::GetNow() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return now_;
+}
+
+std::vector<WeatherForecastDay> QWeatherClient::GetForecast() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return forecast_;
+}
+
+std::vector<WeatherHour> QWeatherClient::GetHourly() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return hourly_;
+}
+
+void QWeatherClient::RequestRefresh() {
+    if (wake_ != nullptr) {
+        xSemaphoreGive(wake_);  // 多余 give 被二值信号量吸收，安全
+    }
+}
+
+void QWeatherClient::SetCity(const std::string& city) {
+    std::string error;
+    if (!WebConfigModel::SetTextValue(DeviceSettings(), "weather.city", city, &error)) {
+        ESP_LOGW(TAG, "天气城市写入被拒: %s", error.c_str());
+        return;
+    }
+    ESP_LOGI(TAG, "天气城市已保存: %s（后台重解析定位并刷新）", city.c_str());
+    RequestRefresh();
+}
+
+bool QWeatherClient::IsConfigured() {
+    return configured_.load();
+}
+
+bool QWeatherClient::IsRefreshing() {
+    return refreshing_.load();
+}
+
+bool QWeatherClient::WriteFromAi(const std::string& city, const std::string& text,
+                                 const std::string& temp, const std::string& update_time) {
+    if (city.empty() || text.empty() || temp.empty()) {
+        return false;
+    }
+    WeatherNow now;
+    now.city = city;
+    now.text = text;
+    now.temp_c = std::strtof(temp.c_str(), nullptr);
+    now.feels_like_c = now.temp_c;
+    now.icon_code = -1;  // AI 写入无现象代码：页面按 text 关键词映射图标
+    now.update_time = update_time;
+    now.fetched_unix = static_cast<int64_t>(std::time(nullptr));
+    now.valid = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        now_ = now;
+        forecast_.clear();  // 城市可能变化：旧预报不混显
+        hourly_.clear();    // 工单 44：24h 同理（折线图区隐藏直至下次直连成功）
+        last_error_.clear();
+    }
+    char temp_s[16];
+    std::snprintf(temp_s, sizeof(temp_s), "%d", static_cast<int>(std::lroundf(now.temp_c)));
+    RequestRedraw();  // 投递 UI 线程即时刷屏（框架天气页经 WeatherProvider 读本缓存）
+    ESP_LOGI(TAG, "AI 写入天气: %s %s %s°C", city.c_str(), text.c_str(), temp_s);
+    return true;
+}
+
+std::string QWeatherClient::StatusText() {
+    WeatherNow now;
+    std::vector<WeatherForecastDay> forecast;
+    std::vector<WeatherHour> hourly;
+    std::string error;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        now = now_;
+        forecast = forecast_;
+        hourly = hourly_;
+        error = last_error_;
+    }
+    const Config cfg = LoadConfig();
+    char buf[320];
+    if (now.valid) {
+        std::snprintf(buf, sizeof(buf),
+                      "城市: %s | Key: %s | 数据: %s %s %.0f°C | 预报: %d 天 | 逐小时: %d 条 | "
+                      "刷新中: %s | 最近错误: %s",
+                      cfg.city.c_str(), cfg.ok() ? "已配置" : "未配置",
+                      now.city.c_str(), now.text.c_str(), now.temp_c,
+                      static_cast<int>(forecast.size()),
+                      static_cast<int>(hourly.size()),
+                      refreshing_.load() ? "是" : "否",
+                      error.empty() ? "-" : error.c_str());
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "城市: %s | Key: %s | 数据: 无 | 刷新中: %s | 最近错误: %s",
+                      cfg.city.c_str(), cfg.ok() ? "已配置" : "未配置",
+                      refreshing_.load() ? "是" : "否",
+                      error.empty() ? "-" : error.c_str());
+    }
+    return buf;
+}
+
+// ---------- 后台任务 ----------
+
+void QWeatherClient::TaskMain(void* arg) {
+    auto* self = static_cast<QWeatherClient*>(arg);
+    vTaskDelay(pdMS_TO_TICKS(45000));  // 开机错峰（工单 18/17）：让激活 TLS / MCP
+    // tools/list 分页 / NTP 的 burst 窗口（实测 10-36s）先结束再首拉——静窗实测
+    // 首拉与 tools/list 分页重叠时 boot min 跌到 11.7K（不重叠 16.3K）；45s 后
+    // 平台期 free≈32K 稳定，首拉 TLS 瞬态不再与开机 burst 叠加。
+    uint32_t wait_ms = 5000;           // 首拉窗口
+    bool complained_unconfigured = false;
+    for (;;) {
+        xSemaphoreTake(self->wake_, pdMS_TO_TICKS(wait_ms));
+        wait_ms = kRefreshCycleMs;
+
+        const Config cfg = self->LoadConfig();
+        if (!cfg.ok()) {
+            if (!complained_unconfigured) {
+                ESP_LOGW(TAG, "和风未配置（Key/Host 缺失或为占位值）：天气页显示引导；"
+                              "串口 webcfg on 或 Web 配置页填写后自动恢复直连");
+                complained_unconfigured = true;
+            }
+            continue;  // 等手动唤醒或下一周期（配置写入后 refresh 由 SetCity/工具触发）
+        }
+        complained_unconfigured = false;
+
+        // 语音会话/网络未就绪让路（对齐 data_update_task 的 idle 保护语义）
+        const DeviceState ds = Application::GetInstance().GetDeviceState();
+        if (ds == kDeviceStateConnecting || ds == kDeviceStateListening ||
+            ds == kDeviceStateSpeaking) {
+            wait_ms = kAudioDeferMs;
+            continue;
+        }
+        // 工单 15：AI 推流音乐播放中同样让路——天气 HTTPS TLS 握手与推流 TLS
+        // 双会话重叠曾把 internal minimal 打到 12KB（15KB 红线内），推流窗口
+        // 推迟天气拉取（语音会话同款 kAudioDeferMs 退避，推流结束自动恢复）。
+        if (Application::GetInstance().IsMusicPlaying()) {
+            wait_ms = kAudioDeferMs;
+            continue;
+        }
+        if (ds == kDeviceStateStarting || ds == kDeviceStateWifiConfiguring ||
+            ds == kDeviceStateUnknown) {
+            wait_ms = 30000;
+            continue;
+        }
+
+        self->refreshing_ = true;
+        // 工单 25：拉取窗口打点——量化 HTTPS TLS 握手 + gzip 解压 + cJSON 解析的
+        // 内部 SRAM 瞬态（boot 首拉 t≈20s 与 MQTT/NTP burst 的叠加是 boot min
+        // 归因的关键变量；周期拉取每次一对日志，噪声可接受）
+        LogHeapProbe("qweather_fetch_begin");
+        const bool ok = self->RunFetchCycle(cfg);
+        LogHeapProbe("qweather_fetch_end");
+        self->refreshing_ = false;
+        if (!ok) {
+            wait_ms = self->ever_succeeded_.load() ? kRefreshCycleMs : kRetryMs;
+        }
+    }
+}
+
+QWeatherClient::Config QWeatherClient::LoadConfig() {
+    Config cfg;
+    SettingsStore* store = DeviceSettings();
+    cfg.key = WebConfigModel::GetTextValue(store, "weather.api_key");
+    cfg.host = StripScheme(WebConfigModel::GetTextValue(store, "weather.api_host"));
+    if (IsWeatherPlaceholder(cfg.key)) cfg.key.clear();
+    if (IsWeatherPlaceholder(cfg.host)) cfg.host.clear();
+    if (cfg.key.empty()) {
+        const std::string fallback = WEATHER_API_KEY;
+        if (!IsWeatherPlaceholder(fallback)) cfg.key = fallback;
+    }
+    if (cfg.host.empty()) {
+        const std::string fallback = StripScheme(WEATHER_API_HOST);
+        if (!IsWeatherPlaceholder(fallback)) cfg.host = fallback;
+    }
+    cfg.city = WeatherCityOr(store);
+    configured_.store(cfg.ok());
+    return cfg;
+}
+
+std::string QWeatherClient::ResolveLocation(const Config& cfg) {
+    SettingsStore* store = DeviceSettings();
+    const std::string cached_city = store->GetString("ui", "weather.lcity", "");
+    const std::string loc_id = store->GetString("ui", "weather.locid", "");
+    const std::string loc_lat = store->GetString("ui", "weather.loclat", "");
+    const std::string loc_lon = store->GetString("ui", "weather.loclon", "");
+    if (cached_city == cfg.city &&
+        (!loc_id.empty() || (!loc_lat.empty() && !loc_lon.empty()))) {
+        return loc_id.empty() ? (loc_lon + "," + loc_lat) : loc_id;
+    }
+    const std::string url = "https://" + cfg.host +
+                            "/geo/v2/city/lookup?location=" + UrlEncode(cfg.city) +
+                            "&lang=zh&number=1";
+    std::string body;
+    if (!HttpGet(url, cfg.key, &body)) {
+        return "";
+    }
+    double lat = 0, lon = 0;
+    std::string name, id;
+    if (!ParseCityLookup(body, &lat, &lon, &name, &id)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = "GeoAPI 无匹配: " + cfg.city;
+        ESP_LOGW(TAG, "GeoAPI 城市解析失败（city=%s）", cfg.city.c_str());
+        return "";
+    }
+    char lat_s[16], lon_s[16];
+    std::snprintf(lat_s, sizeof(lat_s), "%.2f", lat);
+    std::snprintf(lon_s, sizeof(lon_s), "%.2f", lon);
+    store->SetString("ui", "weather.locid", id);
+    store->SetString("ui", "weather.loclat", lat_s);
+    store->SetString("ui", "weather.loclon", lon_s);
+    store->SetString("ui", "weather.lcity", cfg.city);
+    ESP_LOGI(TAG, "GeoAPI 定位: %s -> %s (%s,%s) id=%s", cfg.city.c_str(), name.c_str(),
+             lat_s, lon_s, id.c_str());
+    return id.empty() ? (std::string(lon_s) + "," + lat_s) : id;
+}
+
+bool QWeatherClient::HttpGet(const std::string& url, const std::string& api_key,
+                             std::string* body) {
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = 10000;
+    cfg.buffer_size = 2048;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;  // TLS 证书链
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        return false;
+    }
+    esp_http_client_set_header(client, "X-QW-Api-Key", api_key.c_str());
+    esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+    esp_http_client_set_header(client, "User-Agent", "rlcd-esp32-weather/1.0");
+    bool ok = false;
+    if (esp_http_client_open(client, 0) == ESP_OK &&
+        esp_http_client_fetch_headers(client) >= 0) {
+        // 工单 33：拉取瞬态归因打点——boot 全程 min 的最深谷点实测出现在本窗口
+        // （evidence/t33 base_boot1/2：fetch 期 minimal 632-2808B）。headers 完成
+        // = DNS+TCP+TLS 握手已支付；body 完成 = 响应体（gzip 原文）已入堆。
+        // 与 fetch_begin/end 组合可把瞬态拆到 握手/下载/解析 三段。
+        LogHeapProbe("qw_http_headers");
+        const int status = esp_http_client_get_status_code(client);
+        if (status == 200) {
+            std::string raw;
+            char buf[1024];
+            int n = 0;
+            while ((n = esp_http_client_read(client, buf, static_cast<int>(sizeof(buf)))) > 0) {
+                if (raw.size() < 131072) {
+                    raw.append(buf, static_cast<size_t>(n));
+                }
+            }
+            LogHeapProbe("qw_http_body");
+            if (!raw.empty()) {
+                std::string inflated;
+                if (InflateGzip(raw, &inflated)) {
+                    *body = std::move(inflated);
+                } else {
+                    *body = std::move(raw);
+                }
+                ok = true;
+            }
+        } else {
+            std::lock_guard<std::mutex> lock(mutex_);
+            char err[64];
+            std::snprintf(err, sizeof(err), "HTTP %d", status);
+            last_error_ = err;
+            ESP_LOGW(TAG, "请求失败 %s (HTTP %d)", url.c_str(), status);
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = "网络错误";
+        ESP_LOGW(TAG, "请求失败（网络/TLS）: %s", url.c_str());
+    }
+    esp_http_client_cleanup(client);
+    return ok;
+}
+
+bool QWeatherClient::RunFetchCycle(const Config& cfg) {
+    const std::string location = ResolveLocation(cfg);
+    if (location.empty()) {
+        return false;
+    }
+    const std::string enc_loc = UrlEncode(location);
+
+    WeatherNow now;
+    bool now_ok = false;
+    std::string body;
+    if (HttpGet("https://" + cfg.host + "/v7/weather/now?location=" + enc_loc + "&lang=zh",
+                cfg.key, &body)) {
+        now_ok = ParseWeatherNow(body, &now);
+        if (!now_ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_error_ = "实况响应解析失败";
+            ESP_LOGW(TAG, "实况响应解析失败 (len=%zu)", body.size());
+        }
+    }
+    std::vector<WeatherForecastDay> days;
+    bool days_ok = false;
+    if (HttpGet("https://" + cfg.host + "/v7/weather/7d?location=" + enc_loc + "&lang=zh",
+                cfg.key, &body)) {
+        days_ok = ParseWeather7d(body, 5, &days, now_ok ? &now : nullptr);
+        if (!days_ok) {
+            ESP_LOGW(TAG, "7 日预报解析失败/为空 (len=%zu)", body.size());
+        }
+    }
+    // 工单 44：24h 逐小时（折线图数据源）。独立请求、独立成败——失败/订阅档不含
+    // （402/403 → ParseWeather24h 拒绝）只影响折线图区：保留上次成功的 hourly
+    // 缓存（与 forecast_ 同款"成功才覆盖"纪律），now/7d 区完全不受影响。
+    std::vector<WeatherHour> hours;
+    bool hours_ok = false;
+    if (HttpGet("https://" + cfg.host + "/v7/weather/24h?location=" + enc_loc + "&lang=zh",
+                cfg.key, &body)) {
+        hours_ok = ParseWeather24h(body, 24, &hours);
+        if (!hours_ok) {
+            ESP_LOGW(TAG, "24h 逐小时解析失败/为空 (len=%zu)：折线图区维持缓存/隐藏",
+                     body.size());
+        }
+    } else {
+        ESP_LOGW(TAG, "24h 逐小时请求失败：折线图区维持缓存/隐藏（不影响 now/7d）");
+    }
+    if (!now_ok) {
+        return false;
+    }
+    now.city = cfg.city;  // 展示用户配置城市（GeoAPI 规范名仅日志）
+    now.fetched_unix = static_cast<int64_t>(std::time(nullptr));
+    // 日志计数在 move 前取（moved-from vector 的 size 不可依赖）
+    const int days_n = days_ok ? static_cast<int>(days.size()) : 0;
+    const int hours_n = hours_ok ? static_cast<int>(hours.size()) : 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        now_ = now;
+        if (days_ok) {
+            forecast_ = std::move(days);
+        }
+        if (hours_ok) {
+            hourly_ = std::move(hours);
+        }
+        last_error_.clear();
+    }
+    ever_succeeded_ = true;
+
+    char temp_s[16];
+    std::snprintf(temp_s, sizeof(temp_s), "%d", static_cast<int>(std::lroundf(now.temp_c)));
+    RequestRedraw();  // 数据经 PostRedraw 回 UI 线程即时上屏
+    ESP_LOGI(TAG, "天气更新成功: %s %s %s°C（预报 %d 天，逐小时 %d 条）", now.city.c_str(),
+             now.text.c_str(), temp_s, days_n, hours_n);
+    // 工单 53 Phase D 真凭据实调留证：三字段非空+量级核对（-1 = 缺字段/null，逐项降级）
+    ESP_LOGI(TAG, "天气三字段: 气压=%dhPa 能见度=%dkm 云量=%d%%", now.pressure_hpa,
+             now.visibility_km, now.cloud_percent);
+    return true;
+}
+
+}  // namespace host
+}  // namespace rlcd_ui

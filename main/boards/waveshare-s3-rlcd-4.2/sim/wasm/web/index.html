@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>RLCD 模拟器 — Waveshare ESP32-S3-RLCD-4.2（400×300 1-bit）</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #1a1c1e; color: #ddd; font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif; display: flex; gap: 16px; padding: 16px; align-items: flex-start; }
+  #screen-wrap { flex: 0 0 auto; }
+  canvas { image-rendering: pixelated; background: #000; outline: 4px solid #444; border-radius: 6px; display: block; }
+  #panel { flex: 1 1 auto; min-width: 320px; max-width: 480px; }
+  fieldset { border: 1px solid #444; border-radius: 6px; margin: 0 0 10px; padding: 8px 10px; }
+  legend { color: #8ec7ff; padding: 0 6px; font-weight: 600; }
+  label { display: inline-block; margin: 2px 8px 2px 0; }
+  input[type=text], input[type=number], input[type=datetime-local], select { background: #2a2d30; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 3px 6px; width: 90px; }
+  input[type=text].wide { width: 160px; }
+  button { background: #33383d; color: #eee; border: 1px solid #666; border-radius: 5px; padding: 5px 12px; cursor: pointer; font-size: 13px; margin: 2px 4px 2px 0; }
+  button:hover { background: #454b52; }
+  button.key { font-size: 15px; padding: 10px 18px; user-select: none; -webkit-user-select: none; touch-action: none; }
+  button.key:active { background: #6a727a; }
+  #log { background: #111; border: 1px solid #333; border-radius: 4px; height: 110px; overflow-y: auto; font: 12px/1.45 Consolas, monospace; padding: 6px; white-space: pre-wrap; word-break: break-all; }
+  kbd { background: #2a2d30; border: 1px solid #555; border-bottom-width: 2px; border-radius: 3px; padding: 0 5px; font-size: 12px; }
+  .hint { color: #999; font-size: 12px; }
+  .row { margin: 3px 0; }
+</style>
+</head>
+<body>
+<div id="screen-wrap">
+  <canvas id="screen" width="400" height="300"></canvas>
+  <p class="hint">400×300 · 1-bit（RGB565 &lt; 0x7FFF → 黑，同真机 flush 管线）· 显示区按设备像素整数倍放大（dpr 自适应，工单 35 round3：非整数倍最近邻缩放会丢 1px 笔画行）</p>
+  <div>
+    <button class="key" id="btn-boot">BOOT（→ / B）</button>
+    <button class="key" id="btn-user">KEY（← / K）</button>
+    <button id="btn-png">导出 PNG（P）</button>
+  </div>
+  <p class="hint">按住 = 长按（双键统一 550ms，2026-12-19 用户调优两轮终值：BOOT 回主菜单 / KEY 确定）；400ms 内两击 = 双击（BOOT = AI 对话）。</p>
+</div>
+
+<div id="panel">
+  <fieldset>
+    <legend>电池</legend>
+    <div class="row">
+      <label>电量% <input type="number" id="bat-level" value="88" min="-1" max="100"></label>
+      <label><input type="checkbox" id="bat-charging"> 充电中</label>
+      <button onclick="applyBattery()">应用</button>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>PageChrome 状态栏（工单 46：温湿度 / WiFi 三态 / 电池）</legend>
+    <div class="row">
+      <label>温度℃ <input type="number" id="env-temp" value="24.5" step="0.1"></label>
+      <label>湿度% <input type="number" id="env-hum" value="60"></label>
+      <button onclick="applyEnv()">应用</button>
+      <label>WiFi <select id="env-wifi" onchange="Module._sim_set_wifi_level(parseInt(this.value,10))">
+        <option value="2" selected>已连接</option>
+        <option value="1">弱信号</option>
+        <option value="0">未连接</option>
+      </select></label>
+    </div>
+    <div class="row">
+      <span class="hint">Chrome 状态预设（全页面反色状态栏一致）：</span>
+      <button onclick="chromePreset('nowifi')">无 WiFi</button>
+      <button onclick="chromePreset('weak')">弱信号</button>
+      <button onclick="chromePreset('lowbatt')">低电 10%</button>
+      <button onclick="chromePreset('charging')">充电中 50%</button>
+      <button onclick="chromePreset('envmax')">温湿度极值</button>
+      <button onclick="chromePreset('default')">恢复默认</button>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>时钟</legend>
+    <div class="row">
+      <label><input type="datetime-local" id="clock-time" step="1"></label>
+      <button onclick="applyClock()">注入</button>
+      <button onclick="Module._sim_set_unix_time(-1)">跟随本机</button>
+      <label><input type="checkbox" id="clock-synced" checked onchange="Module._sim_set_time_synced(this.checked?1:0)"> 已同步</label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>天气（实况）</legend>
+    <div class="row">
+      <label>城市 <input type="text" id="w-city" value="上海市" class="wide"></label>
+      <label>现象 <input type="text" id="w-text" value="多云"></label>
+      <label>温度 <input type="number" id="w-temp" value="12" step="0.5"></label>
+    </div>
+    <div class="row">
+      <label>体感 <input type="number" id="w-feels" value="4" step="0.5"></label>
+      <label>湿度% <input type="number" id="w-humidity" value="100"></label>
+      <label>UV(-1无) <input type="number" id="w-uv" value="-1"></label>
+    </div>
+    <div class="row">
+      <label>风向 <input type="text" id="w-winddir" value="东北"></label>
+      <label>风速km/h <input type="number" id="w-windkmh" value="33" step="0.5"></label>
+      <label>日出 <input type="text" id="w-sunrise" value="06:32"></label>
+      <label>日落 <input type="text" id="w-sunset" value="16:51"></label>
+      <button onclick="applyWeather()">应用</button>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="w-configured" checked onchange="Module._sim_set_weather_configured(this.checked?1:0)"> 已配置 Key/Host</label>
+      <button onclick="presetIcons6()">6类图标</button>
+      <button onclick="presetExtreme()">极值-9/40</button>
+      <button onclick="presetMissing()">缺字段</button>
+      <button onclick="presetUnconfigured()">未配置引导</button>
+      <button onclick="presetDefault()">恢复默认</button>
+    </div>
+    <div class="row">
+      <label>fetched_unix <input type="number" id="w-fetched" value="0"></label>
+      <label>兜底hhmm <input type="text" id="w-updatetime" value="07:55"></label>
+      <button onclick="wxFetched(num('w-fetched'), txt('w-updatetime'))">应用时间戳</button>
+      <button onclick="presetStampNow()">戳·当天</button>
+      <button onclick="presetStampStale()">戳·当天缓存</button>
+      <button onclick="presetStampCrossDay()">戳·跨日缓存</button>
+      <button onclick="presetStampUnsynced()">戳·未同步</button>
+      <span class="hint">（工单 40 更新时间戳六态；预设基于本机当前时刻，时钟需"跟随本机"且已同步）</span>
+    </div>
+    <div class="row">
+      <button onclick="preset24hNormal()">24h·正常</button>
+      <button onclick="preset24hZeroPop()">24h·全零降水</button>
+      <button onclick="preset24hFlat()">24h·恒温</button>
+      <button onclick="preset24hCold()">24h·零下</button>
+      <button onclick="preset24hExtreme()">24h·极值-9/40</button>
+      <button onclick="preset24hNone()">24h·缺数据/接口失败</button>
+      <span class="hint">（工单 44 折线图六态；当前时刻标记需时钟已同步，随分钟 tick 移动）</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>日程</legend>
+    <div class="row">
+      <label><input type="datetime-local" id="ev-time" step="60"></label>
+      <label>内容 <input type="text" id="ev-content" class="wide" value="测试日程"></label>
+      <button onclick="addEvent()">添加</button>
+      <button onclick="Module._sim_clear_events()">清空</button>
+    </div>
+    <div class="row">
+      <button onclick="presetDayView()">▶ 日视图演示（工单 41）</button>
+      <span class="hint">（本机"今天"13:45 + 边界日程全套：全天条目 / 已过 09:00 / 反白重叠对 14:00+14:15 / 跨窗 16:30 / 深夜 22:30；自动跳转日视图页）</span>
+    </div>
+    <p class="hint">日期时间留空 = 全天条目。注入后经 CalendarStore::List() 读取（天气/日程页面工单上线后可视化）。月历页 KEY 双击 = 底部日程条开关（工单 41 R2，默认收起；收起时 1 小时内日程以标题行反白紧凑行提示）。</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>世界时钟（工单 11 + 工单 45 昼夜地图）</legend>
+    <div class="row">
+      <label>城市1 <input type="text" id="wc-c1" value="北京"></label>
+      <label>城市2 <input type="text" id="wc-c2" value="新德里"></label>
+      <label>城市3 <input type="text" id="wc-c3" value="柏林"></label>
+      <button onclick="applyClockCities()">应用</button>
+    </div>
+    <div class="row">
+      <button onclick="setClockCities('东京','纽约','巴黎')">东京/纽约/巴黎</button>
+      <button onclick="setClockCities('伦敦','悉尼','檀香山')">伦敦/悉尼/檀香山</button>
+      <button onclick="setClockCities('北京','新德里','柏林')">默认三城</button>
+      <span class="hint">（写 SettingsStore ns=ui key=clock.city1..3 + PostTask，同 MCP self.clock.set_cities / 串口 clock cities）</span>
+    </div>
+    <div class="row">
+      <span class="hint">昼夜时刻注入（工单 45：晨昏线随 UTC 移动 / 至点二分极昼极夜）：</span>
+    </div>
+    <div class="row">
+      <button onclick="setWcMoment(1782043200,'夏至 06-21 12:00Z')">夏至</button>
+      <button onclick="setWcMoment(1797854400,'冬至 12-21 12:00Z')">冬至</button>
+      <button onclick="setWcMoment(1774008000,'春分 03-20 12:00Z')">春分</button>
+      <button onclick="setWcMoment(1790164800,'秋分 09-23 12:00Z')">秋分</button>
+      <button onclick="setWcMoment(1782864000,'午夜 07-01 00:00Z')">午夜(UTC)</button>
+      <button onclick="setWcMoment(-1,'跟随本机')">当前</button>
+      <button onclick="setWcMoment(0,'未同步')">未同步降级</button>
+    </div>
+    <div class="row">
+      <span class="hint" id="wc-moment-label">当前时刻：跟随本机墙钟</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>导航（PostCommand 同一投递入口）</legend>
+    <div class="row">
+      <label>页面 id <input type="text" id="nav-id" value="hello" class="wide"></label>
+      <button onclick="navigateTo(txt('nav-id'))">跳转</button>
+      <button onclick="Module._sim_go_back()">返回（上一页）</button>
+      <button onclick="Module._sim_go_home()">回主菜单（home，清栈）</button>
+    </div>
+    <div class="row">
+      <button onclick="navigateTo('home')">主页（开机页/对话页，工单 43）</button>
+      <button onclick="navigateTo('menu')">主菜单（App 启动器）</button>
+      <button onclick="navigateTo('memo')">备忘 App（工单 43）</button>
+      <button onclick="navigateTo('chat')">AI 对话页（旧页，保留注册）</button>
+      <button onclick="navigateTo('hello')">hello 页</button>
+      <button onclick="navigateTo('listdemo')">列表演示页（删除节奏，菜单隐藏）</button>
+      <button onclick="navigateTo('music')">音乐页（工单 15，双源）</button>
+      <button onclick="navigateTo('pomodoro')">番茄钟页</button>
+      <button onclick="navigateTo('settings')">设置页（工单 07）</button>
+      <button onclick="navigateTo('webcfg')">Web 配置页（工单 08，QR 占位）</button>
+      <button onclick="navigateTo('calendar')">月历页（工单 10）</button>
+      <button onclick="navigateTo('dayview')">日视图页（工单 41，月历子视图）</button>
+      <button onclick="navigateTo('worldclock')">世界时钟页（工单 11）</button>
+      <button onclick="navigateTo('pics')">图片浏览页（工单 17）</button>
+    </div>
+    <div class="row">
+      <button onclick="Module._sim_menu_layout(0)">菜单排布：滑动</button>
+      <button onclick="Module._sim_menu_layout(1)">菜单排布：网格</button>
+      <span class="hint">（写 SettingsStore + PostTask，同串口 menuview）</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>按键视觉反馈（工单 54，Round 2 固化终态：实心黑凸+白描边 / 白框黑字牌 / 语义词牌双击 / 呼吸开 / K左B右）</legend>
+    <div class="row">
+      <span class="hint">按住键盘 <b>B</b>（BOOT，550ms 阈值，凸位在<b>右</b> x255）或 <b>K</b>（KEY，550ms 阈值，凸位在<b>左</b> x165）——
+      按下顶部即压出黑凸（白描边，黑白顶栏通用对比度）；到阈值瞬间长按动作执行 + 凸下浮出白框语义词牌（0.5s 自动消失，
+      导航型长按牌浮在新页上）；双击（快速两下）= 凸起双脉冲 + 语义词牌（该页无声明则只脉冲）。
+      词与底部提示行 Hold/2x 段同源（KeySemantics 单一事实源）。凸位 = 用户 2026-12-19 模拟器实测裁决（K 左 B 右）。</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>主页仪表盘（工单 43：四段式 + Grok 风表情 + 组合架构 + 备忘）</legend>
+    <div class="row">
+      <button onclick="homePreset()">★ 主页演示预设（时钟/日程/备忘/天气一次注入）</button>
+      <button onclick="navigateTo('home')">回主页</button>
+      <button onclick="Module._sim_chat_demo()">▶ 对话演示（两态过渡走查）</button>
+      <button onclick="Module._sim_chat_abort()">■ 打断（回空闲大钟态）</button>
+    </div>
+    <div class="row">
+      <label>表情（24 全情绪画廊）
+        <select id="home-emotion">
+          <option>neutral</option><option>happy</option><option>laughing</option>
+          <option>funny</option><option>sad</option><option>angry</option>
+          <option>crying</option><option>loving</option><option>embarrassed</option>
+          <option>surprised</option><option>shocked</option><option>thinking</option>
+          <option>winking</option><option>cool</option><option>relaxed</option>
+          <option>delicious</option><option>kissy</option><option>confident</option>
+          <option>sleepy</option><option>silly</option><option>confused</option>
+          <option>fear</option><option>disgusted</option><option>microchip_ai</option>
+        </select>
+      </label>
+      <button onclick="Module.ccall('sim_chat_set_emotion', null, ['string'], [txt('home-emotion')])">应用表情</button>
+      <button onclick="Module._sim_chat_set_state(4)">进对话态（大头像）</button>
+      <button onclick="Module._sim_chat_set_state(0)">回空闲态（小头像）</button>
+    </div>
+    <div class="row">
+      <label>备忘 <input type="text" id="memo-input" placeholder="如：买牛奶" class="wide"></label>
+      <button onclick="Module.ccall('sim_memo_add', null, ['string'], [txt('memo-input')])">添加</button>
+      <button onclick="Module._sim_memo_done(1)">完成第 1 条</button>
+      <button onclick="Module._sim_memo_clear()">清空</button>
+      <button onclick="navigateTo('memo')">备忘 App</button>
+    </div>
+    <p class="hint">四段式：a 时钟带（空闲大钟/对话单行两态）· c 中区组合 1（左 Grok 风头像+对话文字 / 右日程 3 条+备忘）· b2 图标状态行（无闪烁）· b1 5×7 提示行。BOOT 双击=原地进对话；对话结束不跳页（粘性根页）。</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>番茄钟（工单 13）</legend>
+    <div class="row">
+      <label>分钟 <input type="number" id="pomo-minutes" value="25" min="1" max="120"></label>
+      <label><input type="checkbox" id="pomo-noise" checked> 白噪音</label>
+      <button onclick="Module._sim_pomodoro_start(Math.round(num('pomo-minutes')), document.getElementById('pomo-noise').checked?1:0)">启动（=语音 start，自动跳页）</button>
+    </div>
+    <div class="row">
+      <button onclick="Module._sim_pomodoro_pause()">暂停/恢复（=语音 pause）</button>
+      <button onclick="Module._sim_pomodoro_stop()">停止（=语音 stop）</button>
+      <label><input type="checkbox" id="pomo-sd" checked onchange="Module._sim_pomodoro_sd(this.checked?1:0)"> SD 卡可用</label>
+    </div>
+    <div class="row">
+      模拟时间倍率
+      <button onclick="Module._sim_time_scale(1)">×1</button>
+      <button onclick="Module._sim_time_scale(10)">×10</button>
+      <button onclick="Module._sim_time_scale(60)">×60</button>
+      <span class="hint">（×60 时 25 分钟倒计时 25 秒走完；按键长按/双击窗口同比加速）</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>音乐（工单 15，双源）</legend>
+    <div class="row">
+      <button onclick="Module._sim_music_stream_demo()">▶ AI 推流演示（="放首歌"，40s 歌词脚本）</button>
+      <button onclick="Module._sim_music_stream_stop()">■ 打断推流（=StopMusicPlayback）</button>
+    </div>
+    <div class="row">
+      <button onclick="Module._sim_music_play(0)">播放第 1 首（自动跳页）</button>
+      <button onclick="Module._sim_music_pause()">暂停/恢复</button>
+      <button onclick="Module._sim_music_next()">下一曲</button>
+      <button onclick="Module._sim_music_stop()">停止</button>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="music-sd" checked onchange="Module._sim_music_sd(this.checked?1:0)"> SD 卡可用</label>
+      <label><input type="checkbox" id="music-yield" onchange="Module._sim_music_yield(this.checked?1:0)"> 对话让路中（自动暂停）</label>
+    </div>
+    <p class="hint">本地列表：KEY双击=播放选中曲、KEY长按=删除节奏；播放页：BOOT短按=暂停、KEY短按=下一曲、KEY双击=模式（单曲/顺序/循环）、KEY长按=回列表。推流演示自然结束后自动退页（对位真机 SwitchToWeatherPage）。</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>图片浏览（工单 17）</legend>
+    <div class="row">
+      <label><input type="checkbox" id="pics-sd" checked onchange="Module._sim_pics_sd(this.checked?1:0)"> SD 卡在位</label>
+      <button onclick="Module._sim_pics_reset()">恢复内置 fixture（删除走查后复位）</button>
+    </div>
+    <div class="row">
+      <span class="hint">内置 fixture：photo.jpg（照片→自动Floyd）/ lines.jpg（线稿→自动Bayer）/ tiny.jpg（24×24 极小图）/ big.jpg（1600×1200 大图）/ broken.jpg（损坏→优雅报错）。列表键位：KEY双击=查看，KEY长按×2=删除；查看键位：KEY长按=适配/填充，KEY双击=抖动模式，BOOT长按=回列表。</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>AI 对话（ChatFeed Mock，工单 06）</legend>
+    <div class="row">
+      <button onclick="Module._sim_chat_demo()">▶ 演示对话（9s 脚本）</button>
+      <button onclick="Module._sim_chat_abort()">■ 打断（AbortSpeaking）</button>
+      <button onclick="Module._sim_chat_clear()">清空转录</button>
+    </div>
+    <div class="row">
+      <label>状态
+        <select id="chat-state">
+          <option value="0">待机 idle</option>
+          <option value="1">连接中 connecting</option>
+          <option value="2">聆听中 listening</option>
+          <option value="3">思考中 thinking</option>
+          <option value="4">播报中 speaking</option>
+        </select>
+      </label>
+      <label>情绪
+        <select id="chat-emotion">
+          <option>neutral</option><option>happy</option><option>laughing</option>
+          <option>funny</option><option>sad</option><option>angry</option>
+          <option>crying</option><option>loving</option><option>embarrassed</option>
+          <option>surprised</option><option>shocked</option><option>thinking</option>
+          <option>winking</option><option>cool</option><option>relaxed</option>
+          <option>delicious</option><option>kissy</option><option>confident</option>
+          <option>sleepy</option><option>silly</option><option>confused</option>
+        </select>
+      </label>
+      <button onclick="applyChatState()">应用</button>
+    </div>
+    <div class="row">
+      <label>角色
+        <select id="chat-role">
+          <option value="user">我（user）</option>
+          <option value="assistant">AI（assistant）</option>
+          <option value="system">系统（system）</option>
+        </select>
+      </label>
+      <input type="text" id="chat-text" class="wide" value="这是一条测试消息">
+      <button onclick="pushChatMsg()">注入消息</button>
+    </div>
+    <p class="hint">演示对话 = 连接→聆听→ASR→思考→TTS 两句→待机的完整脚本；配合 BOOT 双击（全局兜底）会经 ChatFlowPolicy 自动进对话页、结束宽限后自动回退。手动"应用状态"会停掉脚本。</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>框架日志</legend>
+    <div id="log"></div>
+  </fieldset>
+</div>
+
+<script>
+const W = 400, H = 300;
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+
+// 工单 35 round3：显示区按**设备像素整数倍**呈现，且 canvas backing 直接建在
+// 设备分辨率（400×300 × dev），合成层 1:1 映射设备像素、零重采样。
+// 背景：backing 400×300 + CSS 放大时，dpr 1.25 等场景下总缩放非整数（2.5×），
+// 最近邻重采样让 1px 笔画行（提示行字形底行）在合成层丢像素——帧缓冲完整而
+// 浏览器端"字符显示不全"的根因（round3 实测定位）。
+let canvasDev = 1;
+function fitCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  let dev = Math.max(1, Math.round(2 * dpr));         // 目标设备倍率（≈CSS 2×）
+  while (dev > 1 && (400 * dev / dpr) + 64 > window.innerWidth) dev--;  // 窄视口降档
+  dev = Math.min(dev, 4);                              // backing 内存上限 1600×1200
+  canvasDev = dev;
+  canvas.width = 400 * dev;                            // backing = 设备像素分辨率
+  canvas.height = 300 * dev;
+  canvas.style.width = (400 * dev / dpr) + 'px';       // CSS × dpr = dev（整数）
+  canvas.style.height = (300 * dev / dpr) + 'px';
+}
+fitCanvas();
+window.addEventListener('resize', fitCanvas);
+const logEl = document.getElementById('log');
+
+function logLine(s) {
+  logEl.textContent += s + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+  console.log(s);
+}
+
+var Module = {
+  print: (s) => logLine(s),
+  printErr: (s) => logLine('[E] ' + s),
+  onRuntimeInitialized: () => { startLoop(); bindInput(); },
+};
+
+// ---- 渲染循环：C++ Step 一帧 → 读 1-bit 帧缓冲 → 离屏 400×300 → 整数倍 drawImage ----
+let imgData = null;
+let offCanvas = null;
+let offCtx = null;
+function present() {
+  const ptr = Module._sim_get_fb_ptr();
+  const bytes = Module.HEAPU8.subarray(ptr, ptr + W * H);
+  if (!offCanvas) {
+    offCanvas = document.createElement('canvas');
+    offCanvas.width = W;
+    offCanvas.height = H;
+    offCtx = offCanvas.getContext('2d');
+  }
+  if (!imgData) imgData = offCtx.createImageData(W, H);
+  const d = imgData.data;
+  for (let i = 0, j = 0; i < W * H; i++, j += 4) {
+    const v = bytes[i];
+    d[j] = v; d[j + 1] = v; d[j + 2] = v; d[j + 3] = 255;
+  }
+  offCtx.putImageData(imgData, 0, 0);
+  // 整数倍最近邻放大到设备分辨率 backing（合成层 thereafter 1:1，零重采样）
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(offCanvas, 0, 0, W, H, 0, 0, canvas.width, canvas.height);
+}
+function startLoop() {
+  function frame() {
+    Module._sim_frame();
+    present();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---- 键盘映射：→/B = BOOT，←/K = KEY；按住时长即长按；P = PNG ----
+const KEYMAP = { ArrowRight: 0, KeyB: 0, ArrowLeft: 1, KeyK: 1 };
+const held = { 0: false, 1: false };
+
+function bindInput() {
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') return;  // 输入框内不劫持按键
+    if (e.code === 'KeyP') { exportPng(); e.preventDefault(); return; }
+    const id = KEYMAP[e.code];
+    if (id === undefined) return;
+    e.preventDefault();
+    if (e.repeat) return;              // 忽略系统按键重复（长按由 C++ 状态机计时）
+    if (held[id]) return;
+    held[id] = true;
+    Module._sim_key_down(id);
+  });
+  window.addEventListener('keyup', (e) => {
+    const id = KEYMAP[e.code];
+    if (id === undefined || !held[id]) return;
+    e.preventDefault();
+    held[id] = false;
+    Module._sim_key_up(id);
+  });
+
+  // 屏幕按钮（鼠标/触摸，按住时长同样进状态机）
+  bindKeyButton('btn-boot', 0);
+  bindKeyButton('btn-user', 1);
+  document.getElementById('btn-png').addEventListener('click', exportPng);
+}
+
+function bindKeyButton(elId, keyId) {
+  const el = document.getElementById(elId);
+  const down = (e) => { e.preventDefault(); if (!held[keyId]) { held[keyId] = true; Module._sim_key_down(keyId); } };
+  const up = (e) => { e.preventDefault(); if (held[keyId]) { held[keyId] = false; Module._sim_key_up(keyId); } };
+  el.addEventListener('pointerdown', down);
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointerleave', up);
+  el.addEventListener('pointercancel', up);
+}
+
+// ---- 一键导出当前屏幕 PNG ----
+function exportPng() {
+  canvas.toBlob((blob) => {
+    const a = document.createElement('a');
+    const ts = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+    a.href = URL.createObjectURL(blob);
+    a.download = 'rlcd-screen-' + ts + '.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }, 'image/png');
+}
+
+// ---- 注入面板（字符串经 ccall 编组；数值走 Module._sim_*）----
+function txt(id) { return document.getElementById(id).value; }
+function num(id) { const v = parseFloat(txt(id)); return isNaN(v) ? 0 : v; }
+
+function applyBattery() {
+  const level = Math.round(num('bat-level'));
+  Module._sim_set_battery(level, document.getElementById('bat-charging').checked ? 1 : 0);
+}
+function applyEnv() {
+  Module._sim_set_env(num('env-temp'), num('env-hum'));
+}
+// 工单 46：PageChrome 反色状态栏全态预设（同步面板控件 + 注入 Mock）
+function chromePreset(kind) {
+  const setEnv = (temp, hum) => {
+    document.getElementById('env-temp').value = temp;
+    document.getElementById('env-hum').value = hum;
+    Module._sim_set_env(temp, hum);
+  };
+  const setBatt = (level, charging) => {
+    document.getElementById('bat-level').value = level;
+    document.getElementById('bat-charging').checked = charging;
+    Module._sim_set_battery(level, charging ? 1 : 0);
+  };
+  const setWifi = (level) => {
+    document.getElementById('env-wifi').value = String(level);
+    Module._sim_set_wifi_level(level);
+  };
+  switch (kind) {
+    case 'nowifi':   setWifi(0); break;
+    case 'weak':     setWifi(1); break;
+    case 'lowbatt':  setBatt(10, false); setWifi(2); break;
+    case 'charging': setBatt(50, true); setWifi(2); break;
+    case 'envmax':   setEnv(45.0, 95); break;
+    case 'default':  setEnv(24.5, 60); setBatt(88, false); setWifi(2); break;
+  }
+}
+function applyClock() {
+  const v = txt('clock-time');
+  if (!v) return;
+  const secs = Math.floor(new Date(v).getTime() / 1000);
+  Module._sim_set_unix_time(secs);
+}
+function applyWeather() {
+  Module.ccall('sim_set_weather_now', null,
+    ['string', 'string', 'number', 'number', 'number', 'number', 'string', 'number', 'string', 'string'],
+    [txt('w-city'), txt('w-text'), num('w-temp'), num('w-feels'),
+     Math.round(num('w-humidity')), Math.round(num('w-uv')),
+     txt('w-winddir'), num('w-windkmh'), txt('w-sunrise'), txt('w-sunset')]);
+}
+// ---- 工单 12 天气页走查预设 ----
+function wxNow(city, text, temp, feels, hum, uv, dir, kmh, sr, ss) {
+  Module.ccall('sim_set_weather_now', null,
+    ['string', 'string', 'number', 'number', 'number', 'number', 'string', 'number', 'string', 'string'],
+    [city, text, temp, feels, hum, uv, dir, kmh, sr, ss]);
+}
+function wxDay(y, mo, d, text, tmin, tmax, icon) {
+  Module.ccall('sim_add_forecast_day', null,
+    ['number', 'number', 'number', 'string', 'number', 'number', 'number'],
+    [y, mo, d, text, tmin, tmax, icon]);
+}
+function presetIcons6() {  // 实况=雾 + 5 列晴/多云/阴/雷阵雨(→雨)/雨夹雪(→雪)：6 类全展示
+  document.getElementById('w-configured').checked = true;
+  Module._sim_set_weather_configured(1);
+  wxNow('苏州', '雾', 6, 3, 95, 1, '北风', 9, '06:33', '16:50');
+  Module._sim_clear_forecast();
+  wxDay(2026, 12, 5, '晴', 3, 14, 100);
+  wxDay(2026, 12, 6, '多云', 5, 13, 101);
+  wxDay(2026, 12, 7, '阴', 6, 11, 104);
+  wxDay(2026, 12, 8, '雷阵雨', 9, 15, 302);
+  wxDay(2026, 12, 9, '雨夹雪', -9, 2, 404);
+  navigateTo('weather');
+}
+function presetExtreme() {  // -9°/40° 极值 + 长城市名截断
+  document.getElementById('w-configured').checked = true;
+  Module._sim_set_weather_configured(1);
+  wxNow('新疆维吾尔自治区乌鲁木齐市水磨沟区', '雪', -9, -16, 88, 2, '西北风', 28, '09:12', '18:03');
+  Module._sim_clear_forecast();
+  wxDay(2026, 12, 5, '雪', -9, -2, 402);
+  wxDay(2026, 12, 6, '晴', 40, 43, 100);
+  wxDay(2026, 12, 7, '多云', 20, 31, 101);
+  wxDay(2026, 12, 8, '雾', 12, 19, 501);
+  wxDay(2026, 12, 9, '小雨', 15, 22, 305);
+  navigateTo('weather');
+}
+function presetMissing() {  // 湿度/UV/风/日出日落全缺 → "--" 占位
+  document.getElementById('w-configured').checked = true;
+  Module._sim_set_weather_configured(1);
+  wxNow('苏州', '阴', 9, 9, -1, -1, '', -1, '', '');
+  navigateTo('weather');
+}
+function presetUnconfigured() {  // 无 Key 且无数据 → 引导页
+  document.getElementById('w-configured').checked = false;
+  Module._sim_set_weather_configured(0);
+  Module._sim_clear_weather_now();
+  Module._sim_clear_forecast();
+  navigateTo('weather');
+}
+function presetDefault() {
+  document.getElementById('w-configured').checked = true;
+  Module._sim_set_weather_configured(1);
+  applyWeather();
+  Module._sim_clear_forecast();
+  wxDay(2026, 12, 5, '多云', 8, 14, 101);
+  wxDay(2026, 12, 6, '晴', 5, 13, 100);
+  wxDay(2026, 12, 7, '雷阵雨', 9, 15, 302);
+  wxDay(2026, 12, 8, '雨夹雪', -9, 2, 404);
+  wxDay(2026, 12, 9, '雾', 1, 9, 501);
+  navigateTo('weather');
+}
+// ---- 工单 40 更新时间戳六态预设（基于本机当前时刻；时钟需"跟随本机"）----
+function wxFetched(unix, hhmm) {
+  Module.ccall('sim_set_weather_fetched', null, ['number', 'string'], [unix, hhmm]);
+}
+function presetStampNow() {          // 当天新鲜 → "更新于 HH:MM"
+  wxFetched(Math.floor(Date.now() / 1000), '');
+  navigateTo('weather');
+}
+function presetStampStale() {        // 当天缓存（59 分钟前）→ "缓存 · 更新于 HH:MM"
+  wxFetched(Math.floor(Date.now() / 1000) - 59 * 60, '');
+  navigateTo('weather');
+}
+function presetStampCrossDay() {     // 跨日缓存（26 小时前）→ "缓存 · MM-DD HH:MM 更新"
+  wxFetched(Math.floor(Date.now() / 1000) - 26 * 3600, '');
+  navigateTo('weather');
+}
+function presetStampUnsynced() {     // 未同步 → "<hhmm> 更新" 兜底
+  document.getElementById('clock-synced').checked = false;
+  Module._sim_set_time_synced(0);
+  wxFetched(0, '07:55');
+  navigateTo('weather');
+}
+// ---- 工单 44 24h 折线图预设（六态：正常/全零降水/恒温/零下/极值/缺数据） ----
+function wxHours(temps, pops, base) {
+  Module._sim_clear_weather_hours();
+  for (let i = 0; i < temps.length; i++) {
+    Module.ccall('sim_add_weather_hour', null,
+      ['number', 'number', 'number', 'number', 'string'],
+      [(base + i) % 24, temps[i], pops ? pops[i] : 0, 101, '']);
+  }
+}
+function preset24hNormal() {  // 日变化曲线 + 午后降水带（与 Mock 默认同源，0 时起）
+  wxHours([4,3,3,2,2,3,5,8,10,12,13,14,15,15,14,12,11,10,9,8,7,6,5,5],
+          [0,0,0,0,0,0,0,10,20,30,50,70,90,80,60,40,20,10,0,0,0,0,0,0], 0);
+  navigateTo('weather');
+}
+function preset24hZeroPop() {  // 全零降水：只有折线，柱区仅基线
+  wxHours([4,3,3,2,2,3,5,8,10,12,13,14,15,15,14,12,11,10,9,8,7,6,5,5], null, 0);
+  navigateTo('weather');
+}
+function preset24hFlat() {  // 恒温 12°：NiceScale 零跨度 → 折线走绘图区中线，只标一个 12°
+  wxHours(new Array(24).fill(12), null, 0);
+  navigateTo('weather');
+}
+function preset24hCold() {  // 全零下 -9..-2：Y 轴负区间刻度
+  wxHours([-9,-9,-8,-8,-7,-6,-5,-4,-3,-2,-2,-3,-4,-5,-6,-7,-8,-8,-9,-9,-8,-7,-6,-5],
+          [0,0,0,0,0,0,20,40,60,80,60,40,20,0,0,0,0,0,30,50,30,0,0,0], 0);
+  navigateTo('weather');
+}
+function preset24hExtreme() {  // 极值跨度 -9..40：step10 大刻度
+  wxHours([-9,-5,0,8,18,28,35,40,38,30,20,10,0,-5,-9,-5,0,8,18,28,35,30,20,10], null, 0);
+  navigateTo('weather');
+}
+function preset24hNone() {  // 缺 24h 数据 / 接口失败（402/403 降级同效果）：折线图区隐藏
+  Module._sim_clear_weather_hours();
+  navigateTo('weather');
+}
+function addEvent() {
+  const v = txt('ev-time');
+  let y = 0, mo = 0, d = 0, h = -1, mi = -1;
+  if (v) {
+    const dt = new Date(v);
+    y = dt.getFullYear(); mo = dt.getMonth() + 1; d = dt.getDate();
+    h = dt.getHours(); mi = dt.getMinutes();
+  }
+  addEv(y, mo, d, h, mi, txt('ev-content'));
+}
+function addEv(y, mo, d, h, mi, content) {
+  Module.ccall('sim_add_event', null,
+    ['number', 'number', 'number', 'number', 'number', 'string'],
+    [y, mo, d, h, mi, content]);
+}
+// ---- 工单 43 主页演示预设：固定 2026-12-13 14:30（周日）+ 日程/备忘/天气全套 ----
+// 覆盖：空闲大钟态（日期/天气图标/气温/日出日落）+ 右列日程 3 条（15:00 开会 =
+// 30 分钟后 imminent 反白）+ 备忘（含已完成过滤）；配合"对话演示"走查两态过渡。
+function homePreset() {
+  Module._sim_set_time_synced(1);
+  document.getElementById('clock-synced').checked = true;
+  Module.ccall('sim_set_unix_time', null, ['number'], [1797143400]);  // 12-13 14:30 CST
+  Module._sim_clear_events();
+  addEv(2026, 12, 13, 15, 0, '开会');      // imminent（30 分钟后）→ 反白
+  addEv(2026, 12, 14, 9, 0, '牙医');
+  addEv(2026, 12, 20, -1, -1, '年终评审');
+  Module._sim_memo_clear();
+  Module.ccall('sim_memo_add', null, ['string'], ['给妈打电话']);
+  Module.ccall('sim_memo_add', null, ['string'], ['买牛奶']);
+  Module.ccall('sim_memo_add', null, ['string'], ['取快递']);
+  Module.ccall('sim_set_weather_now', null,
+    ['string', 'string', 'number', 'number', 'number', 'number', 'string', 'number', 'string', 'string'],
+    ['苏州', '晴', 25, 24, 55, 3, '东南', 12, '06:32', '17:45']);
+  navigateTo('home');
+}
+// ---- 工单 41 日视图演示预设：本机"今天"13:45 + 边界日程全套 ----
+// 覆盖：全天条目 / 已过块 / imminent 反白重叠对（并排 2 车道）/ 跨窗日程 /
+// 深夜日程（KEY 双击滚动可达）；时钟固定 13:45 保证走查确定性。
+function presetDayView() {
+  const now = new Date();
+  const y = now.getFullYear(), mo = now.getMonth() + 1, d = now.getDate();
+  Module._sim_clear_events();
+  addEv(y, mo, d, -1, -1, '全天样例：郊游日');
+  addEv(y, mo, d, 9, 0, '晨会（已过）');
+  addEv(y, mo, d, 14, 0, '评审会');      // 13:45 → +15min 反白
+  addEv(y, mo, d, 14, 15, '并行讨论');    // 与评审重叠 → 并排 + 反白
+  addEv(y, mo, d, 16, 30, '面试');        // 跨窗（滚动可见）
+  addEv(y, mo, d, 22, 30, '深夜加班');    // 日末裁剪边界
+  const at1345 = new Date(y, mo - 1, d, 13, 45, 0);
+  document.getElementById('clock-synced').checked = true;
+  Module._sim_set_time_synced(1);
+  Module._sim_set_unix_time(Math.floor(at1345.getTime() / 1000));
+  // 强制重进（已在日视图时 navigate 幂等不重读）：OnEnter 重读日程 + 重锚
+  navigateTo('menu');
+  navigateTo('dayview');
+}
+function navigateTo(id) { Module.ccall('sim_navigate', null, ['string'], [id]); }
+function applyClockCities() {
+  Module.ccall('sim_clock_cities', null, ['string', 'string', 'string'],
+               [txt('wc-c1'), txt('wc-c2'), txt('wc-c3')]);
+}
+function setClockCities(c1, c2, c3) {
+  document.getElementById('wc-c1').value = c1;
+  document.getElementById('wc-c2').value = c2;
+  document.getElementById('wc-c3').value = c3;
+  applyClockCities();
+}
+
+// 工单 45：世界时钟昼夜地图时刻注入。secs<0=跟随本机墙钟；secs==0=未同步降级；
+// 否则注入固定 UTC epoch 秒。注入后自动跳世界时钟页并同步面板"时钟"控件。
+function setWcMoment(secs, label) {
+  const syncedEl = document.getElementById('clock-synced');
+  if (secs === 0) {                 // 未同步降级（纯底图，无昼夜叠加）
+    syncedEl.checked = false;
+    Module._sim_set_time_synced(0);
+  } else if (secs < 0) {            // 跟随本机墙钟
+    syncedEl.checked = true;
+    Module._sim_set_time_synced(1);
+    Module._sim_set_unix_time(-1);
+  } else {                          // 固定时刻
+    syncedEl.checked = true;
+    Module._sim_set_time_synced(1);
+    Module._sim_set_unix_time(secs);
+    const d = new Date(secs * 1000);
+    document.getElementById('clock-time').value =
+      d.toISOString().slice(0, 19);
+  }
+  const lbl = document.getElementById('wc-moment-label');
+  if (lbl) lbl.textContent = '当前时刻：' + label;
+  navigateTo('worldclock');
+}
+
+// AI 对话 Mock（工单 06）：应用状态+情绪（会停掉脚本演示），注入一条消息
+function applyChatState() {
+  Module._sim_chat_set_state(parseInt(txt('chat-state'), 10));
+  Module.ccall('sim_chat_set_emotion', null, ['string'], [txt('chat-emotion')]);
+}
+function pushChatMsg() {
+  Module.ccall('sim_chat_push_message', null, ['string', 'string'],
+               [txt('chat-role'), txt('chat-text')]);
+}
+</script>
+<script src="rlcd_sim.js"></script>
+</body>
+</html>

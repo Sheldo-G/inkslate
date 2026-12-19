@@ -1,0 +1,46 @@
+tmp/
+components/
+managed_components/
+build/
+# 构建/长输出日志落盘产物（卫生规则：验证证据归 rlcd-dev-notes/evidence，仓库不收）
+/*.log
+/build_exit.txt
+dist/
+.vscode/
+.devcontainer/
+sdkconfig.old
+sdkconfig
+dependencies.lock
+.env
+releases/
+main/assets/lang_config.h
+main/mmap_generate_emoji.h
+.DS_Store
+.cache
+*.pyc
+*.bin
+mmap_generate_*.h
+.clangd
+
+# 敏感配置文件（密钥等），只提交 .example 模板
+secret_config.h
+
+# 模拟器第三方二进制（SDL2 开发库，build 脚本/手工下载解压，不进 git）
+main/boards/waveshare-s3-rlcd-4.2/sim/third_party/
+
+# 模拟器 WASM 发布产物（工单 31）：仅 standalone 单文件版入库（file:// 双击即开，
+# 用户走查免构建）；多文件 dist（index.html+js+wasm+serve.bat）仍走全局 dist/ 忽略，
+# 本地 build_wasm.ps1 重建。放行规则：先豁免 sim/dist/ 目录本身，再忽略其内容，
+# 最后豁免 standalone/（git 对已排除目录内的文件无法直接反向包含，须逐级放行）。
+!main/boards/waveshare-s3-rlcd-4.2/sim/dist/
+main/boards/waveshare-s3-rlcd-4.2/sim/dist/*
+!main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/
+
+# 卫生规则（工单 36，AGENTS.md）：验证证据与浏览器走查产物一律写入
+# D:\MyProject\rlcd-dev-notes\evidence\<票号>\，仓库只收工单文件、交付文档与代码。
+# 以下两条兜底拦截历史三次污染源（t30 evidence/、t31 散件、t06/t10/t17 .playwright-mcp/）。
+evidence/
+.playwright-mcp/
+
+# 用户测试媒体文件（工单38/39 分析用，不入库）
+test/testfile/

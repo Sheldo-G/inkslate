@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RLCD 设备配置</title>
+<style>
+:root { --bd:#d9d9d9; --bg:#f5f6f7; --card:#fff; --fg:#222; --mut:#888; --acc:#0a66c2; --bad:#c0392b; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); font-size:15px; padding:12px 12px 60px; }
+h1 { font-size:19px; margin:6px 2px 2px; }
+.sub { color:var(--mut); font-size:12px; margin:0 2px 12px; }
+.card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; margin-bottom:12px; }
+.card h2 { font-size:16px; margin-bottom:10px; }
+.row { display:flex; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+.row label { flex:0 0 86px; color:#555; }
+.row input[type=text], .row input[type=password], .row input[type=date], .row input[type=time], .row select {
+  flex:1 1 140px; min-width:0; padding:8px; border:1px solid var(--bd); border-radius:6px; font-size:15px; background:#fff; }
+.row input[type=range] { flex:1 1 120px; }
+.val { flex:0 0 40px; text-align:right; font-variant-numeric:tabular-nums; color:var(--acc); }
+button { padding:8px 14px; border:1px solid var(--bd); border-radius:6px; background:#fff; font-size:14px; cursor:pointer; }
+button.pri { background:var(--acc); border-color:var(--acc); color:#fff; }
+button.dan { background:var(--bad); border-color:var(--bad); color:#fff; }
+button:active { opacity:.75; }
+.meta { color:var(--mut); font-size:12.5px; line-height:1.7; }
+.meta b { color:var(--fg); font-weight:600; }
+#count { color:var(--bad); }
+ul.saved { list-style:none; margin:2px 0 0; }
+ul.saved li { display:flex; justify-content:space-between; padding:7px 2px; border-bottom:1px dashed var(--bd); font-size:14px; }
+ul.saved li:last-child { border-bottom:none; }
+ul.saved .rm { color:var(--bad); background:none; border:none; padding:2px 6px; }
+.empty { color:var(--mut); font-size:13px; padding:6px 2px; }
+.hint { color:var(--mut); font-size:12px; margin-top:6px; line-height:1.6; }
+#toast { position:fixed; left:50%; bottom:26px; transform:translateX(-50%); background:#333; color:#fff;
+  padding:10px 18px; border-radius:8px; font-size:14px; opacity:0; transition:opacity .25s; pointer-events:none;
+  max-width:90vw; text-align:center; z-index:9; }
+#toast.show { opacity:.95; }
+.warn { background:#fff7e6; border:1px solid #ffd591; border-radius:8px; padding:8px 10px; font-size:13px; color:#874d00; margin-bottom:10px; }
+</style>
+</head>
+<body>
+<h1>RLCD 设备配置</h1>
+<p class="sub">Waveshare ESP32-S3-RLCD-4.2 · 仅局域网 · 10 分钟无操作自动关闭（<span id="count">--:--</span>）</p>
+
+<div class="card">
+  <h2>设备状态</h2>
+  <div class="meta" id="info">加载中…</div>
+  <div class="row" style="margin-top:8px;margin-bottom:0">
+    <button onclick="loadAll()">刷新</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>基本设置</h2>
+  <div class="row">
+    <label>音量</label>
+    <input type="range" id="volume" min="0" max="100" step="5" oninput="$('volumeV').textContent=this.value">
+    <span class="val" id="volumeV">-</span>
+    <button class="pri" onclick="saveSetting('volume',$('volume').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>对比度</label>
+    <input type="range" id="contrast" min="13" max="21" step="1" oninput="$('contrastV').textContent=this.value">
+    <span class="val" id="contrastV">-</span>
+    <button class="pri" onclick="saveSetting('contrast',$('contrast').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>菜单排布</label>
+    <select id="menu_layout">
+      <option value="slide">滑动</option>
+      <option value="grid">网格</option>
+    </select>
+    <button class="pri" onclick="saveSetting('menu_layout',$('menu_layout').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>小时制</label>
+    <select id="hour_format">
+      <option value="24">24 小时</option>
+      <option value="12">12 小时</option>
+    </select>
+    <button class="pri" onclick="saveSetting('hour_format',$('hour_format').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>时区</label>
+    <select id="tz_sel" onchange="tzSelChanged()">
+      <option value="CST-8">中国 (CST-8)</option>
+      <option value="JST-9">日本 (JST-9)</option>
+      <option value="KST-9">韩国 (KST-9)</option>
+      <option value="PST8PDT">美西 (PST8PDT)</option>
+      <option value="MST7MDT">美山 (MST7MDT)</option>
+      <option value="CST6CDT">美中 (CST6CDT)</option>
+      <option value="EST5EDT">美东 (EST5EDT)</option>
+      <option value="UTC0">UTC (UTC0)</option>
+      <option value="__custom">自定义 POSIX TZ…</option>
+    </select>
+    <input type="text" id="tz_custom" placeholder="如 GMT0BST,M3.5.0,M10.5.0" style="display:none">
+    <button class="pri" onclick="saveTz()">保存</button>
+  </div>
+  <p class="hint">保存后立即生效并写入 NVS（与语音/串口设置同一通道）。</p>
+</div>
+
+<div class="card">
+  <h2>WiFi 凭据</h2>
+  <div class="row"><label>当前连接</label><span class="meta" id="wifi_cur">-</span></div>
+  <div class="row">
+    <label>SSID</label>
+    <input type="text" id="wifi_ssid" placeholder="网络名称" autocomplete="off">
+  </div>
+  <div class="row">
+    <label>密码</label>
+    <input type="password" id="wifi_pass" placeholder="留空 = 开放网络（WPA2 至少 8 位）">
+    <button class="pri" onclick="saveWifi()">保存并重连</button>
+  </div>
+  <div class="meta">已保存的网络（重连时按信号强度择优）：</div>
+  <ul class="saved" id="wifi_saved"></ul>
+  <p class="hint">凭据写入设备 NVS wifi 命名空间（与热点配网同一存储）。重连会导致本页连接中断，属预期；IP 可能变化，请重新扫码/刷新。</p>
+</div>
+
+<div class="card">
+  <h2>天气（和风 QWeather）</h2>
+  <div class="row">
+    <label>API Key</label>
+    <input type="text" id="wx_key" placeholder="dev.qweather.com 申请的 Key" autocomplete="off">
+    <button class="pri" onclick="saveText('weather.api_key',$('wx_key').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>API Host</label>
+    <input type="text" id="wx_host" placeholder="xxx.re.qweatherapi.com" autocomplete="off">
+    <button class="pri" onclick="saveText('weather.api_host',$('wx_host').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>城市</label>
+    <input type="text" id="wx_city" placeholder="如：苏州">
+    <button class="pri" onclick="saveText('weather.city',$('wx_city').value)">保存</button>
+  </div>
+  <p class="hint">写入 NVS weather.api_key / weather.api_host / weather.city，天气 App 使用同名配置。</p>
+</div>
+
+<div class="card">
+  <h2>世界时钟（三城市）</h2>
+  <div class="row">
+    <label>城市 1</label>
+    <input type="text" id="c1" placeholder="如：北京">
+    <button class="pri" onclick="saveText('clock.city1',$('c1').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>城市 2</label>
+    <input type="text" id="c2" placeholder="如：新德里">
+    <button class="pri" onclick="saveText('clock.city2',$('c2').value)">保存</button>
+  </div>
+  <div class="row">
+    <label>城市 3</label>
+    <input type="text" id="c3" placeholder="如：柏林">
+    <button class="pri" onclick="saveText('clock.city3',$('c3').value)">保存</button>
+  </div>
+  <p class="hint">写入 NVS clock.city1 / clock.city2 / clock.city3，世界时钟 App 使用同名配置。</p>
+</div>
+
+<div class="card">
+  <h2>日程管理</h2>
+  <div id="cal_na" class="warn" style="display:none">日程功能未就绪（设备端实现开发中），本区块暂不可用。</div>
+  <div id="cal_ui">
+    <div class="row">
+      <label>日期</label>
+      <input type="date" id="cal_date">
+      <label style="flex:0 0 40px">时间</label>
+      <input type="time" id="cal_time">
+    </div>
+    <div class="row">
+      <label>内容</label>
+      <input type="text" id="cal_content" placeholder="如：下午开会">
+      <button class="pri" onclick="calAdd()">添加</button>
+    </div>
+    <ul class="saved" id="cal_list"></ul>
+    <div class="row" style="margin-top:8px;margin-bottom:0">
+      <button class="dan" onclick="calClear()">清空全部</button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>备忘（待办清单）</h2>
+  <div id="memo_na" class="warn" style="display:none">备忘功能未就绪，本区块暂不可用。</div>
+  <div id="memo_ui">
+    <div class="row">
+      <label>内容</label>
+      <input type="text" id="memo_content" placeholder="如：买牛奶（无日期无提醒，≤16 汉字）">
+      <button class="pri" onclick="memoAdd()">添加</button>
+    </div>
+    <ul class="saved" id="memo_list"></ul>
+    <div class="row" style="margin-top:8px;margin-bottom:0">
+      <button class="dan" onclick="memoClear()">清空全部</button>
+    </div>
+    <p class="hint">无日期、无提醒的纯待办（≤8 条）：主页右列只显示未完成项；完成/删除即时写 NVS。带日期时间的提醒请用上方日程管理。</p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>固件与重启</h2>
+  <div class="meta" id="fwinfo">加载中…</div>
+  <div class="row" style="margin-top:10px;margin-bottom:0">
+    <button class="dan" onclick="reboot()">重启设备</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let idleLeft = 0, idleTimer = null;
+
+function toast(msg, ok) {
+  const t = $("toast");
+  t.textContent = (ok === false ? "✗ " : ok === true ? "✓ " : "") + msg;
+  t.classList.add("show");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+// 每个响应都会带回 idle_remaining_s → 本地倒计时仅展示用，不轮询服务器
+//（轮询本身会刷新空闲计时，令"10 分钟自动关闭"失效）
+function syncIdle(sec) {
+  if (typeof sec === "number") idleLeft = sec;
+  renderCount();
+  if (idleTimer === null) {
+    idleTimer = setInterval(() => {
+      if (idleLeft > 0) { idleLeft--; renderCount(); }
+    }, 1000);
+  }
+}
+function renderCount() {
+  const m = Math.floor(idleLeft / 60), s = idleLeft % 60;
+  $("count").textContent = idleLeft > 0 ? m + ":" + String(s).padStart(2, "0") : "--:--";
+}
+
+async function api(path, method, body) {
+  const opt = { method: method || "GET" };
+  if (body !== undefined) {
+    opt.headers = { "Content-Type": "application/json" };
+    opt.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opt);
+  const data = await res.json();
+  if (typeof data.idle_remaining_s === "number") syncIdle(data.idle_remaining_s);
+  else syncIdle(600);  // 写操作成功也视为一次请求（服务端已刷新计时）
+  return data;
+}
+
+async function loadAll() {
+  try {
+    const d = await api("/api/config");
+    // 基本设置
+    const s = d.settings || {};
+    $("volume").value = s.volume || 0;      $("volumeV").textContent = s.volume || "0";
+    $("contrast").value = s.contrast || 17;  $("contrastV").textContent = s.contrast || "17";
+    $("menu_layout").value = s.menu_layout || "slide";
+    $("hour_format").value = s.hour_format || "24";
+    fillTz(s.timezone || "CST-8");
+    // 文本配置
+    const x = d.text || {};
+    $("wx_key").value = x["weather.api_key"] || "";
+    $("wx_host").value = x["weather.api_host"] || "";
+    $("wx_city").value = x["weather.city"] || "";
+    $("c1").value = x["clock.city1"] || "";
+    $("c2").value = x["clock.city2"] || "";
+    $("c3").value = x["clock.city3"] || "";
+    // WiFi
+    const w = d.wifi || {};
+    $("wifi_cur").textContent = (w.connected ? "已连接：" : "未连接") + (w.ssid || "-");
+    const ul = $("wifi_saved");
+    ul.innerHTML = "";
+    (w.saved || []).forEach(name => {
+      const li = document.createElement("li");
+      li.innerHTML = "<span></span><button onclick=\"useSaved(this)\">填入</button>";
+      li.firstChild.textContent = name;
+      ul.appendChild(li);
+    });
+    if (!(w.saved || []).length) ul.innerHTML = "<li class='empty'>（无）</li>";
+    // 状态 / 固件
+    const i = d.info || {};
+    const up = Math.floor((i.uptime_s || 0) / 60);
+    $("info").innerHTML =
+      "固件 <b>v" + (i.version || "?") + "</b> · 运行 <b>" + Math.floor(up / 60) + "h" + (up % 60) + "m</b><br>" +
+      "WiFi <b>" + (i.wifi_status || "-") + "</b> · 电池 <b>" + (i.battery >= 0 ? i.battery + "%" + (i.charging ? "（充电中）" : "") : "未知") + "</b><br>" +
+      "SRAM <b>" + i.heap_used_kb + "/" + i.heap_total_kb + "KB</b> · PSRAM <b>" +
+      Math.round(i.psram_used_kb / 1024) + "/" + Math.round(i.psram_total_kb / 1024) + "MB</b>";
+    $("fwinfo").innerHTML = "版本 <b>v" + (i.version || "?") + "</b> · CPU <b>" + (i.cpu_mhz || 0) + "MHz</b><br>Waveshare ESP32-S3-RLCD-4.2 · 400×300 1-bit 反射屏";
+    // 日程
+    const c = d.calendar || {};
+    $("cal_na").style.display = c.ready ? "none" : "";
+    $("cal_ui").style.display = c.ready ? "" : "none";
+    if (c.ready) renderCal(c.events || []);
+  } catch (e) {
+    toast("加载失败：" + e.message + "（服务可能已自动关闭，请在设备上重新开启）", false);
+  }
+}
+
+function fillTz(tz) {
+  const sel = $("tz_sel");
+  const preset = [...sel.options].some(o => o.value === tz);
+  sel.value = preset ? tz : "__custom";
+  $("tz_custom").style.display = preset ? "none" : "";
+  if (!preset) $("tz_custom").value = tz;
+}
+function tzSelChanged() {
+  $("tz_custom").style.display = $("tz_sel").value === "__custom" ? "" : "none";
+}
+function saveTz() {
+  const v = $("tz_sel").value === "__custom" ? $("tz_custom").value.trim() : $("tz_sel").value;
+  if (!v) return toast("时区不能为空", false);
+  saveSetting("timezone", v);
+}
+
+async function saveSetting(key, value) {
+  const d = await api("/api/settings", "POST", { key, value });
+  toast(d.message || (d.ok ? "已保存" : "保存失败"), d.ok);
+}
+
+async function saveText(key, value) {
+  const d = await api("/api/text", "POST", { key, value });
+  toast(d.message || (d.ok ? "已保存" : "保存失败"), d.ok);
+}
+
+async function saveWifi() {
+  const ssid = $("wifi_ssid").value.trim();
+  const pass = $("wifi_pass").value;
+  if (!ssid) return toast("请填写 SSID", false);
+  if (!confirm("保存 WiFi「" + ssid + "」并立即重连？\n当前页面连接会中断，IP 可能变化。")) return;
+  const d = await api("/api/wifi", "POST", { ssid, password: pass });
+  toast(d.message || (d.ok ? "已保存" : "保存失败"), d.ok);
+}
+
+function useSaved(btn) {
+  $("wifi_ssid").value = btn.parentElement.firstChild.textContent;
+  $("wifi_pass").value = "";
+  $("wifi_pass").focus();
+}
+
+function fmtEv(e) {
+  const d = e.year + "-" + String(e.month).padStart(2, "0") + "-" + String(e.day).padStart(2, "0");
+  const t = e.hour >= 0 ? " " + String(e.hour).padStart(2, "0") + ":" + String(e.minute).padStart(2, "0") : " 全天";
+  return d + t + " · " + e.content;
+}
+function renderCal(events) {
+  const ul = $("cal_list");
+  ul.innerHTML = "";
+  if (!events.length) { ul.innerHTML = "<li class='empty'>（暂无日程）</li>"; return; }
+  events.forEach((e, i) => {
+    const li = document.createElement("li");
+    li.innerHTML = "<span></span><button class='rm' onclick='calRemove(" + i + ")'>删除</button>";
+    li.firstChild.textContent = fmtEv(e);
+    ul.appendChild(li);
+  });
+}
+async function calAdd() {
+  const date = $("cal_date").value, time = $("cal_time").value, content = $("cal_content").value.trim();
+  if (!date || !content) return toast("请填写日期与内容", false);
+  const d = await api("/api/calendar", "POST", { action: "add", date, time, content });
+  toast(d.message, d.ok);
+  if (d.ok) { $("cal_content").value = ""; calReload(); }
+}
+async function calRemove(index) {
+  const d = await api("/api/calendar", "POST", { action: "remove", index });
+  toast(d.message, d.ok);
+  if (d.ok) calReload();
+}
+async function calClear() {
+  if (!confirm("确认清空全部日程？")) return;
+  const d = await api("/api/calendar", "POST", { action: "clear" });
+  toast(d.message, d.ok);
+  if (d.ok) calReload();
+}
+async function calReload() {
+  const d = await api("/api/calendar");
+  if (d.ready) renderCal(d.events || []);
+}
+
+// ---- 备忘（工单 43）：批量编辑区（添加/勾选/删除/清空） ----
+function renderMemo(items) {
+  const ul = $("memo_list");
+  ul.innerHTML = "";
+  if (!items.length) { ul.innerHTML = "<li class='empty'>（暂无备忘）</li>"; return; }
+  items.forEach((m, i) => {
+    const li = document.createElement("li");
+    li.innerHTML = "<span></span><span>" +
+      "<button onclick='memoToggle(" + i + "," + (m.done ? 0 : 1) + ")'>" + (m.done ? "撤销" : "完成") + "</button> " +
+      "<button class='rm' onclick='memoRemove(" + i + ")'>删除</button></span>";
+    li.firstChild.textContent = (m.done ? "[x] " : "[ ] ") + m.content;
+    ul.appendChild(li);
+  });
+}
+async function memoAdd() {
+  const content = $("memo_content").value.trim();
+  if (!content) return toast("请填写备忘内容", false);
+  const d = await api("/api/memo", "POST", { action: "add", content });
+  toast(d.message, d.ok);
+  if (d.ok) { $("memo_content").value = ""; memoReload(); }
+}
+async function memoToggle(index, done) {
+  const d = await api("/api/memo", "POST", { action: done ? "done" : "undone", index });
+  toast(d.message, d.ok);
+  if (d.ok) memoReload();
+}
+async function memoRemove(index) {
+  const d = await api("/api/memo", "POST", { action: "remove", index });
+  toast(d.message, d.ok);
+  if (d.ok) memoReload();
+}
+async function memoClear() {
+  if (!confirm("确认清空全部备忘（含已完成）？")) return;
+  const d = await api("/api/memo", "POST", { action: "clear" });
+  toast(d.message, d.ok);
+  if (d.ok) memoReload();
+}
+async function memoReload() {
+  const d = await api("/api/memo");
+  $("memo_na").style.display = d.ready ? "none" : "";
+  $("memo_ui").style.display = d.ready ? "" : "none";
+  if (d.ready) renderMemo(d.items || []);
+}
+
+async function reboot() {
+  if (!confirm("确认重启设备？")) return;
+  const d = await api("/api/reboot", "POST", {});
+  toast(d.message, d.ok);
+}
+
+// 初始日期默认今天
+(function () {
+  const n = new Date();
+  $("cal_date").value = n.getFullYear() + "-" + String(n.getMonth() + 1).padStart(2, "0") + "-" + String(n.getDate()).padStart(2, "0");
+})();
+loadAll();
+memoReload();
+</script>
+</body>
+</html>
