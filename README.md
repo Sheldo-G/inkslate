@@ -89,6 +89,5 @@ idf.py -p COMx flash
 **MIT License**（见 [LICENSE](LICENSE)）。
 
 - 基于 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)（Terrence / 78 及全体贡献者，MIT）；板级支持源自 [ZhouhaoJiang/xiaozhi-esp32](https://github.com/ZhouhaoJiang/xiaozhi-esp32) 分支
-- 交互风格受 [hookby/waveshare-rlcd-mic](https://gitee.com/hookby/waveshare-rlcd-mic)（GPL-3.0）启发——**仅参考交互思路，未复制任何代码**，本仓库 UI/工具链全部自写以保持 MIT 许可纯净
 - [GNU Unifont](https://unifoundry.com/unifont/) 16.0.04 点阵字体（© Roman Czyborra et al.，OFL-1.1 / GPLv2+字体嵌入例外；字形位图作为数据嵌入，见 `main/boards/waveshare-s3-rlcd-4.2/assets/unifont/`）
 - [LVGL](https://lvgl.io)、[QWeather API](https://dev.qweather.com)、Espressif ESP-IDF 组件生态
