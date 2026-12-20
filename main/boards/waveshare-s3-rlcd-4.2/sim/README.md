@@ -99,13 +99,13 @@ pwsh -File main/boards/waveshare-s3-rlcd-4.2/ui/tests/run_tests.ps1        # 框
 ```powershell
 cd main/boards/waveshare-s3-rlcd-4.2/sim
 cmake --build build/native --target rlcd_sim_shots
-.\build\native\rlcd_sim_shots.exe <输出目录>     # 31 张 400×300 PNG
+.\build\native\rlcd_sim_shots.exe <输出目录>     # 33 张 400×300 PNG
 ```
 
 `sim/tools/screenshot_dump.cc`：脚本化走查全部 16 个注册页 + 关键状态（主页两态 / 删除节奏
 闪烁反白半周期截帧 / 天气极值 / 月历 imminent 反白 / 日视图时间线常规+滚动 /
 音乐本地+推流双模式 / 录音
-电平条 / QR 页），Mock 注入与渲染测试同源；时区固定 CST-8 保证月历确定性。
+电平条 / QR 页 / 按键反馈瞬时态：长按词牌与双击脉冲定格），Mock 注入与渲染测试同源；时区固定 CST-8 保证月历确定性。
 设计基线入库于仓库 `docs/screenshots/`（重新生成后勿手改）。
 
 阶段 2 顺带把当前帧写到 `%TEMP%\rlcd_sim_hello_snapshot.png`（人工走查可视化产物）。

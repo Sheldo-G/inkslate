@@ -261,7 +261,7 @@ python -c "from PIL import Image; im=Image.open('输入.jpg'); im.convert('RGB')
   音乐推流演示/图片 fixture/SD 卡拔插——所有边界状态浏览器可走查。
 - 模拟器与真机**同一份 UI 源码**，所见即真机所得（_mock 数据除外_；
   Web 配置页在模拟器里是占位 URL，仅真机可访问）。
-- 设计基线截图集：[`docs/screenshots/`](screenshots/)（31 张：16 页 + 关键状态）。
+- 设计基线截图集：[`docs/screenshots/`](screenshots/)（33 张：16 页 + 关键状态）。
 
 ---
 
@@ -289,7 +289,7 @@ python -c "from PIL import Image; im=Image.open('输入.jpg'); im.convert('RGB')
 
 ## 10. 附录
 
-- 页面/状态截图集：[`screenshots/`](screenshots/)（01 主菜单滑动 … 31 备忘列表）。
+- 页面/状态截图集：[`screenshots/`](screenshots/)（01 主菜单滑动 … 33 按键反馈双击）。
 - 固件与分区：app 双槽各 6MiB（当前占用约 78%）、assets 3.875MiB；OTA 双槽保留。
 - 许可：MIT（随 xiaozhi-esp32）；图形资产来自公有领域素材；未含任何 GPL 代码。
 

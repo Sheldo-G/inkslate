@@ -3,8 +3,9 @@
 // 与渲染快照测试（tests/test_sim_render.cc）同源：SimApp + Mock 注入 + 同一份
 // 页面源码；差异是本工具不断言，只按脚本走查全部 16 个注册页与关键状态
 //（主页两态 / 删除节奏闪烁 / 天气极值 / 月历反白 / 日视图时间线 / 音乐双模式 /
-// 备忘列表），供 docs/screenshots/ 设计基线存档（v1.2 起含工单 43/44/45/46/48
-// 视觉演化：主页仪表盘、天气 v2 折线图、世界时钟昼夜地图、全页反色状态栏）。
+// 备忘列表 / 按键反馈瞬时态），供 docs/screenshots/ 设计基线存档（v1.2 起含工单
+// 43/44/45/46/48 视觉演化：主页仪表盘、天气 v2 折线图、世界时钟昼夜地图、全页
+// 反色状态栏；v1.2+ 含工单 52/53 主页横幅 v2 九格阵与工单 54 按键反馈）。
 // 产物入库后勿手改；重新生成：
 //   cmake --build sim/build/native --target rlcd_sim_shots
 //   sim\build\native\rlcd_sim_shots.exe <输出目录>
@@ -349,6 +350,8 @@ int main(int argc, char** argv) {
         w.city = "苏州"; w.text = "晴"; w.temp_c = 25.0f; w.feels_like_c = 24.0f;
         w.humidity_percent = 55; w.uv_index = 3; w.wind_dir = "东南风";
         w.wind_speed_kmh = 12; w.sunrise = "06:32"; w.sunset = "17:45"; w.valid = true;
+        // 工单 53 三字段（缺省 -1 逐项降级 → 格阵不全）：演示值取测试 fixture 同款
+        w.pressure_hpa = 1018; w.visibility_km = 25; w.cloud_percent = 40;
         app.mocks().weather.SetNow(w);
         app.router().NavigateTo("home");
         app.home().InvalidateData();
@@ -367,6 +370,39 @@ int main(int argc, char** argv) {
         // ---- 31 备忘 App（工单 43）：列表态（4 未完成 + 1 已完成删除线）----
         app.router().NavigateTo("memo");
         Shot(app, "31_memo_list.png");
+        app.mocks().clock.SetUnixSeconds(-1);  // 还原跟随宿主墙钟
+    }
+
+    // ---- 32/33 按键视觉反馈（工单 54 终态：K 左 165 / B 右 255）----
+    // 瞬时态定格：长按词牌阈值瞬间浮出悬停 500ms、双击双脉冲 300ms——在语义
+    // 事件后窗口内截帧即确定（仿真帧步钟 + 固定 Mock 时钟，无宿主机漂移）
+    {
+        // 32：天气页 KEY 长按 = 凸起压顶点呼吸 + REFRESH 词牌（同瞬动作 = 刷新，
+        //     Mock 无挂钩零副作用）
+        app.mocks().clock.SetUnixSeconds(1796428800);  // 2026-12-05 08:00 北京
+        app.mocks().clock.SetTimeSynced(true);
+        app.router().NavigateTo("weather");
+        Pump(app, 45);  // 状态栏中区跟 1Hz OnRedraw
+        app.PressDown(rlcd_ui::Key::kUser, g_t);
+        Pump(app, 24);  // ~792ms：阈值 550ms 已发 LongPress，牌(悬停 500ms)在寿
+        Shot(app, "32_key_feedback_longpress.png", 0);
+        app.PressUp(rlcd_ui::Key::kUser, g_t);
+        Pump(app, 20);  // 弹簧回弹 + 牌自然到期
+
+        // 33：月历 KEY 双击 = 日程条展开（同 09 路径）+ 双脉冲 + BAR 词牌；
+        //     第二击按住截帧 → 脉冲(300ms 窗内) + 牌 + 按住凸起同框
+        app.mocks().clock.SetUnixSeconds(1796430600);  // 2026-12-05 08:30
+        app.router().NavigateTo("calendar");
+        Pump(app, 45);
+        g_t += 10; app.PressDown(rlcd_ui::Key::kUser, g_t);
+        g_t += 60; app.PressUp(rlcd_ui::Key::kUser, g_t);
+        Pump(app, 4);
+        g_t += 100;
+        app.PressDown(rlcd_ui::Key::kUser, g_t);  // 窗口内第二击按下 = DoubleClick
+        Pump(app, 6);                             // ~198ms：脉冲窗内 + 牌在寿
+        Shot(app, "33_key_feedback_double.png", 0);
+        app.PressUp(rlcd_ui::Key::kUser, g_t);
+        Pump(app, 20);
         app.mocks().clock.SetUnixSeconds(-1);  // 还原跟随宿主墙钟
     }
 

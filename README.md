@@ -77,7 +77,7 @@ idf.py -p COMx flash
 - [main/boards/waveshare-s3-rlcd-4.2/README.md](main/boards/waveshare-s3-rlcd-4.2/README.md) —— 板级开发文档
 - [main/boards/waveshare-s3-rlcd-4.2/ui/README.md](main/boards/waveshare-s3-rlcd-4.2/ui/README.md) —— UI 框架架构（页面契约/锁模型/新增 App 指南）
 - [main/boards/waveshare-s3-rlcd-4.2/sim/README.md](main/boards/waveshare-s3-rlcd-4.2/sim/README.md) —— 模拟器（WASM/SDL、测试体系）
-- [docs/screenshots/](docs/screenshots/) —— 全部 31 张页面截图（v1.2 基线）
+- [docs/screenshots/](docs/screenshots/) —— 全部 33 张页面截图（基线含 52/53/54 终态：主页九格阵 + 按键反馈瞬时态）
 - [AGENTS.md](AGENTS.md) —— AI 辅助开发（agent）约定
 
 ## 🧪 测试
