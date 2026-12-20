@@ -2,7 +2,7 @@ tmp/
 components/
 managed_components/
 build/
-# 构建/长输出日志落盘产物（卫生规则：验证证据归 rlcd-dev-notes/evidence，仓库不收）
+# 构建/长输出日志落盘产物（卫生规则：验证证据归仓库外本地笔记目录，仓库不收）
 /*.log
 /build_exit.txt
 dist/
@@ -37,7 +37,7 @@ main/boards/waveshare-s3-rlcd-4.2/sim/dist/*
 !main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/
 
 # 卫生规则（工单 36，AGENTS.md）：验证证据与浏览器走查产物一律写入
-# D:\MyProject\rlcd-dev-notes\evidence\<票号>\，仓库只收工单文件、交付文档与代码。
+# 仓库外本地笔记目录（evidence/<票号>/），仓库只收工单文件、交付文档与代码。
 # 以下两条兜底拦截历史三次污染源（t30 evidence/、t31 散件、t06/t10/t17 .playwright-mcp/）。
 evidence/
 .playwright-mcp/

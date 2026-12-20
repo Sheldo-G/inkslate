@@ -153,10 +153,14 @@ def find_clang_format():
     exe = shutil.which("clang-format")
     if exe:
         return exe
-    tools = os.environ.get("IDF_TOOLS_PATH", r"D:\ESP\v5.5.6\tools")
-    hits = sorted(glob.glob(os.path.join(tools, "esp-clang", "*", "esp-clang", "bin",
-                                         "clang-format.exe")))
-    return hits[-1] if hits else None
+    # 回退探测仅在 IDF_TOOLS_PATH 已设置时生效（去个人化：不再兜底个人安装路径）
+    tools = os.environ.get("IDF_TOOLS_PATH")
+    if tools:
+        hits = sorted(glob.glob(os.path.join(tools, "esp-clang", "*", "esp-clang", "bin",
+                                             "clang-format.exe")))
+        if hits:
+            return hits[-1]
+    return None
 
 
 def scan(limit):

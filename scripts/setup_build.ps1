@@ -6,7 +6,10 @@
 #      覆盖 set-target 生成的默认板型与 "# CONFIG_... is not set" 行——工单 31 实证）
 #   3. main/boards/waveshare-s3-rlcd-4.2/secret_config.h 不存在 → 从 example 复制
 #
-# 用法（仓库根任意处）：pwsh -File scripts/setup_build.ps1 [-IdfRoot D:\ESP\v5.5.6]
+# 用法（仓库根任意处）：pwsh -File scripts/setup_build.ps1 [-IdfRoot <ESP-IDF 安装根>]
+# IdfRoot 解析链：-IdfRoot 参数 → $env:RLCD_IDF_ROOT → 自动探测（<固定盘>:\esp\v* 与
+#   %USERPROFILE%\esp\v*，取同时含 esp-idf\export.ps1 与 tools\ 的最高版本目录）→ 全失败
+#   则报错并给出三种指定方式。<安装根> 指同时含 esp-idf\ 与 tools\ 两个子目录的父目录。
 # 完成后构建（本脚本的环境加载不回流到调用会话，需自行 export）：
 #   $env:IDF_TOOLS_PATH='<IdfRoot>\tools'
 #   . '<IdfRoot>\esp-idf\export.ps1'
@@ -14,7 +17,7 @@
 #
 # 长输出纪律（AGENTS.md 卫生规则）：set-target / export 输出全部落 %TEMP% 日志，只回显结果。
 param(
-    [string]$IdfRoot = $(if ($env:IDF_ROOT) { $env:IDF_ROOT } else { 'D:\ESP\v5.5.6' })
+    [string]$IdfRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -37,10 +40,51 @@ function Show-Tail([string]$log, [int]$n = 15) {
     if (Test-Path $log) { Get-Content $log -Tail $n }
 }
 
+# IdfRoot 自动探测：枚举固定盘 <盘>:\esp\v* 与 %USERPROFILE%\esp\v*，
+# 取"完整安装根"（同时含 esp-idf\export.ps1 与 tools\，后者缺失 = 仅源码的半成品安装，
+# export 必炸）中版本号最高者（[version] 排序，非字典序）
+function Find-IdfRoot {
+    $probeRoots = @()
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        if ($d.DriveType -eq 'Fixed' -and $d.IsReady) {
+            $probeRoots += Join-Path $d.RootDirectory.FullName 'esp'
+        }
+    }
+    if ($env:USERPROFILE) { $probeRoots += Join-Path $env:USERPROFILE 'esp' }
+    $hits = @()
+    foreach ($r in $probeRoots) {
+        $hits += @(Get-ChildItem -Path (Join-Path $r 'v*') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path (Join-Path $_.FullName 'esp-idf\export.ps1')) -and
+                           (Test-Path (Join-Path $_.FullName 'tools')) })
+    }
+    if ($hits.Count -eq 0) { return $null }
+    $best = $hits | Sort-Object {
+        if ($_.Name -match '^v(\d+(?:\.\d+){0,3})') { [version]$Matches[1] } else { [version]'0.0' }
+    } | Select-Object -Last 1
+    return $best.FullName
+}
+
+# ---------- IdfRoot 解析链：-IdfRoot 参数 → $env:RLCD_IDF_ROOT → 自动探测 ----------
+if (-not $IdfRoot -and $env:RLCD_IDF_ROOT) { $IdfRoot = $env:RLCD_IDF_ROOT }
+if (-not $IdfRoot) {
+    $IdfRoot = Find-IdfRoot
+    if ($IdfRoot) { Write-Host "== IdfRoot 自动探测命中：$IdfRoot ==" -ForegroundColor Cyan }
+}
+if (-not $IdfRoot) {
+    Write-Host '[FAIL] 未找到 ESP-IDF（自动探测无命中）。三种指定方式任选其一：' -ForegroundColor Red
+    Write-Host '  1. 参数：    pwsh -File scripts/setup_build.ps1 -IdfRoot <安装根>'
+    Write-Host '  2. 环境变量：$env:RLCD_IDF_ROOT=''<安装根>'''
+    Write-Host '  3. 按自动探测约定安放：<任一固定盘>:\esp\v<X.Y.Z>\ 或 %USERPROFILE%\esp\v<X.Y.Z>\（需含 esp-idf\export.ps1 与 tools\）'
+    Write-Host '  <安装根> 指同时含 esp-idf\ 与 tools\ 两个子目录的父目录。'
+    exit 1
+}
+
 # ---------- 步骤 0：IDF 环境（仅本脚本进程内生效；set-target 需要 idf.py） ----------
 $exportPs1 = Join-Path $IdfRoot 'esp-idf\export.ps1'
 if (-not (Test-Path $exportPs1)) {
-    Write-Host "[FAIL] 未找到 ESP-IDF：$exportPs1（用 -IdfRoot 指定安装根，如 D:\ESP\v5.5.6）" -ForegroundColor Red
+    Write-Host "[FAIL] 未找到 ESP-IDF：$exportPs1" -ForegroundColor Red
+    Write-Host "       IdfRoot=$IdfRoot 下无 esp-idf\export.ps1：请确认 <安装根> 为含 esp-idf\ 与 tools\ 的父目录；"
+    Write-Host '       可用 -IdfRoot 参数或 $env:RLCD_IDF_ROOT 显式指定，或留空由自动探测（固定盘与 %USERPROFILE%\esp\v*）。'
     exit 1
 }
 if (-not $env:IDF_TOOLS_PATH) { $env:IDF_TOOLS_PATH = Join-Path $IdfRoot 'tools' }
