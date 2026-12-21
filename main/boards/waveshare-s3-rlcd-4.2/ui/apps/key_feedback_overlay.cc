@@ -15,7 +15,7 @@
 
 #include <algorithm>
 
-LV_FONT_DECLARE(font_wc_uni16);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B1：统一全局 Unifont 资产
 
 namespace rlcd_ui {
 namespace {
@@ -77,7 +77,7 @@ void KeyFeedbackOverlay::Build(lv_obj_t* screen) {
     //（8×16 1bpp 逐像素精确），白底黑字黑框（票面"白色框中单词"终选）
     for (int i = 0; i < 2; ++i) {
         lv_obj_t* plate = lv_label_create(root_);
-        lv_obj_set_style_text_font(plate, &font_wc_uni16, 0);
+        lv_obj_set_style_text_font(plate, &font_uni16_global, 0);
         lv_obj_set_style_pad_hor(plate, kPlatePadH, 0);
         lv_obj_set_style_pad_ver(plate, 2, 0);
         lv_obj_set_style_radius(plate, 3, 0);

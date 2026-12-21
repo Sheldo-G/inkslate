@@ -82,7 +82,6 @@ ALLOW_FRAMEWORK_HEADERS = {
     "ui/apps/recorder_page.h",
     "ui/apps/wav_format.h",
     "ui/apps/chat_model.h",
-    "ui/apps/chat_page.h",
     "ui/apps/settings_model.h",
     "ui/apps/settings_page.h",
     "ui/apps/webcfg_model.h",

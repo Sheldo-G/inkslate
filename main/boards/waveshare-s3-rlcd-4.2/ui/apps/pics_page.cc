@@ -1,12 +1,12 @@
 // 图片浏览页实现（工单 17）。布局/键位/管线契约见 pics_page.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4（体积零增长，与 listdemo 同款）。
+// 字体复用固件已链接的 font_uni16_global（体积零增长，与 listdemo 同款）。
 #include "ui/apps/pics_page.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 
@@ -46,7 +46,7 @@ void PicsPage::Build(lv_obj_t* parent) {
     // 固定 7 行槽位（滚动窗口由 PicListWindowStart 计算）：行高 26、间距 2
     for (int i = 0; i < kListRows; ++i) {
         lv_obj_t* label = lv_label_create(list_root_);
-        lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(label, &font_uni16_global, 0);
         lv_obj_set_size(label, 340, 26);
         lv_obj_set_pos(label, 30, 34 + 28 * i);
         lv_obj_set_style_pad_hor(label, 6, 0);
@@ -58,7 +58,7 @@ void PicsPage::Build(lv_obj_t* parent) {
     }
 
     list_status_label_ = lv_label_create(list_root_);
-    lv_obj_set_style_text_font(list_status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(list_status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(list_status_label_, lv_color_white(), 0);
     lv_obj_set_size(list_status_label_, 380, 18);
     lv_obj_set_pos(list_status_label_, 10, 234);
@@ -87,7 +87,7 @@ void PicsPage::Build(lv_obj_t* parent) {
     lv_obj_set_pos(canvas_, 0, kCanvasY);  // 工单 46：下移让位反色状态栏（画布尺寸不变）
 
     viewer_error_label_ = lv_label_create(viewer_root_);
-    lv_obj_set_style_text_font(viewer_error_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(viewer_error_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(viewer_error_label_, lv_color_white(), 0);
     lv_obj_set_size(viewer_error_label_, 360, 64);
     lv_obj_set_pos(viewer_error_label_, 20, 110);  // 工单 46：随画布下移居中（24..268）
@@ -97,7 +97,7 @@ void PicsPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(viewer_error_label_, LV_OBJ_FLAG_HIDDEN);
 
     viewer_info_ = lv_label_create(viewer_root_);
-    lv_obj_set_style_text_font(viewer_info_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(viewer_info_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(viewer_info_, lv_color_white(), 0);
     lv_obj_set_size(viewer_info_, 250, 16);
     lv_obj_set_pos(viewer_info_, 8, 270);  // 工单 46：画布下移后随之下移（画布底 268）
@@ -105,7 +105,7 @@ void PicsPage::Build(lv_obj_t* parent) {
     lv_label_set_text(viewer_info_, " ");
 
     viewer_mode_ = lv_label_create(viewer_root_);
-    lv_obj_set_style_text_font(viewer_mode_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(viewer_mode_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(viewer_mode_, lv_color_white(), 0);
     lv_obj_set_size(viewer_mode_, 140, 16);
     lv_obj_set_pos(viewer_mode_, 254, 270);

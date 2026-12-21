@@ -20,7 +20,7 @@
 #include <esp_log.h>
 
 // 小智自带字体（低电量弹窗文案用，7415 常用汉字）
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // ticket 47 R2
 
 static const char *TAG = "CompatUI";
 
@@ -92,7 +92,7 @@ void CustomLcdDisplay::SetupCompatUI() {
     lv_obj_remove_flag(low_battery_popup_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
     low_battery_label_ = lv_label_create(low_battery_popup_);
-    lv_obj_set_style_text_font(low_battery_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(low_battery_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(low_battery_label_, lv_color_black(), 0);
     lv_obj_set_style_text_align(low_battery_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(low_battery_label_, 300);

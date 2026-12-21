@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -21,7 +21,7 @@ int Rel(int abs_y) { return abs_y - kRegionTop; }
 // 右列行样式基件（黑底白字 16px；反白态由 SetRowInverted 切换）
 lv_obj_t* MakeRowLabel(lv_obj_t* parent, int w) {
     lv_obj_t* label = lv_label_create(parent);
-    lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(label, &font_uni16_global, 0);
     lv_obj_set_style_text_color(label, lv_color_white(), 0);
     lv_obj_set_size(label, w, Combo1Geometry::kRowH);
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
@@ -85,14 +85,14 @@ void HomeComboDashboard::Build(lv_obj_t* region) {
     face_.Build(region_, 0, 0, HomeGeometry::kFaceSmall);
 
     status_label_ = lv_label_create(region_);
-    lv_obj_set_style_text_font(status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_white(), 0);
     lv_obj_set_size(status_label_, 78, 20);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_CLIP);
     lv_label_set_text(status_label_, "");
 
     emotion_label_ = lv_label_create(region_);
-    lv_obj_set_style_text_font(emotion_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(emotion_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(emotion_label_, lv_color_white(), 0);
     lv_obj_set_size(emotion_label_, 78, 20);
     lv_label_set_long_mode(emotion_label_, LV_LABEL_LONG_CLIP);
@@ -107,7 +107,7 @@ void HomeComboDashboard::Build(lv_obj_t* region) {
     lv_obj_add_flag(transcript_cont_, LV_OBJ_FLAG_SCROLLABLE);
 
     transcript_label_ = lv_label_create(transcript_cont_);
-    lv_obj_set_style_text_font(transcript_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(transcript_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(transcript_label_, lv_color_white(), 0);
     lv_obj_set_width(transcript_label_, HomeGeometry::kLeftW - 14);
     lv_label_set_long_mode(transcript_label_, LV_LABEL_LONG_WRAP);

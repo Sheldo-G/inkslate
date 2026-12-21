@@ -1,12 +1,12 @@
 // 24h 折线图渲染组件实现（工单 44）。组件契约/几何/刷新纪律见 hour_chart.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4 + font_hint_5x7（体积零增长）。
+// 字体复用固件已链接的 font_uni16_global + font_hint_5x7（体积零增长）。
 #include "ui/apps/hour_chart.h"
 
 #include <cstdio>
 
 #include "ui/apps/weather_model.h"  // FormatWeatherTemp（最高/最低温标注文案）
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 LV_FONT_DECLARE(font_hint_5x7);
 
 namespace rlcd_ui {
@@ -91,7 +91,7 @@ void HourChart::Build(lv_obj_t* parent, int x, int y, int w, int h) {
     max_label_ = lv_label_create(root_);
     min_label_ = lv_label_create(root_);
     for (lv_obj_t* l : {max_label_, min_label_}) {
-        lv_obj_set_style_text_font(l, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(l, &font_uni16_global, 0);
         lv_obj_set_style_text_color(l, lv_color_white(), 0);
         lv_obj_set_size(l, 48, 18);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);

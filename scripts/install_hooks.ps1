@@ -33,7 +33,7 @@ repo_root=$(git rev-parse --show-toplevel) || exit 0
 # git-sh 向钩子导出 LC_CTYPE=C.UTF-8（及 TMPDIR），会让 UCRT MinGW g++/as/ld 的 setlocale
 # 切到 UTF-8，而 Win32 ANSI API 仍按系统 ACP(GBK) 解析路径——中文用户名/安装路径全部
 # "No such file or directory"（t36 实测根因，probe 差分定位）。清掉恢复与直跑一致的 C locale。
-unset LC_CTYPE LC_ALL LANG TMPDIR
+unset LC_CTYPE LC_ALL LANG LANGUAGE LC_COLLATE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME TMPDIR
 if [ ! -f "$repo_root/scripts/check_all.ps1" ]; then
     echo "pre-commit: 未找到 scripts/check_all.ps1（worktree 基线早于工单 36），跳过门禁" >&2
     exit 0

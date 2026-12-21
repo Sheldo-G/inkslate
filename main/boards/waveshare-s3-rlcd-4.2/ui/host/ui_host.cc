@@ -12,7 +12,6 @@
 #include "custom_lcd_display.h"   // rlcd()（开机对比度）/ 音乐页显隐宿主
 #include "display.h"              // DisplayLockGuard
 #include "ui/apps/calendar_page.h"
-#include "ui/apps/chat_page.h"
 #include "ui/apps/dayview_page.h"
 #include "ui/apps/hello_page.h"
 #include "ui/apps/home_page.h"
@@ -212,12 +211,8 @@ void Initialize(CustomLcdDisplay* display) {
     if (!g_registry.Register(&home_page)) {
         ESP_LOGE(TAG, "home 页注册失败");
     }
-    // AI 对话页（工单 06）：工单 43 起被主页升格替代——保留注册（框架测试 +
-    // `screen chat` 兼容入口），主菜单隐藏名单（MenuModel::IsMenuHidden）。
-    static ChatPage chat_page(ctx);
-    if (!g_registry.Register(&chat_page)) {
-        ESP_LOGE(TAG, "chat 页注册失败");
-    }
+    // AI 对话页（工单 06）：工单 47 R3 拆除——工单 43 起主页三位一体承载对话呈现，
+    // 本页零运行时消费（串口 screen chat 亦退役；对话演示走 home 对话态）。
     // 设置页（工单 07）：注册即点亮主菜单 "settings" 槽位（README §2.7 契约）
     static SettingsPage settings_page(ctx);
     if (!g_registry.Register(&settings_page)) {

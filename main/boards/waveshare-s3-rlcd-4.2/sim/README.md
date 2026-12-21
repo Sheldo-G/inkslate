@@ -99,10 +99,10 @@ pwsh -File main/boards/waveshare-s3-rlcd-4.2/ui/tests/run_tests.ps1        # 框
 ```powershell
 cd main/boards/waveshare-s3-rlcd-4.2/sim
 cmake --build build/native --target rlcd_sim_shots
-.\build\native\rlcd_sim_shots.exe <输出目录>     # 33 张 400×300 PNG
+.\build\native\rlcd_sim_shots.exe <输出目录>     # 32 张 400×300 PNG
 ```
 
-`sim/tools/screenshot_dump.cc`：脚本化走查全部 16 个注册页 + 关键状态（主页两态 / 删除节奏
+`sim/tools/screenshot_dump.cc`：脚本化走查全部 15 个注册页 + 关键状态（主页两态 / 删除节奏
 闪烁反白半周期截帧 / 天气极值 / 月历 imminent 反白 / 日视图时间线常规+滚动 /
 音乐本地+推流双模式 / 录音
 电平条 / QR 页 / 按键反馈瞬时态：长按词牌与双击脉冲定格），Mock 注入与渲染测试同源；时区固定 CST-8 保证月历确定性。
@@ -271,8 +271,8 @@ WiFi 已连接 / 固件 2.2.2-sim，工单 07）+ 动作计数（`MockSystem::ap
   关键差异敏感项：`LV_COLOR_DEPTH 16`、`LV_COLOR_MIX_ROUND_OFS 128`（抗锯齿→阈值边界）、
   `LV_FONT_FMT_TXT_LARGE 1`（大 CJK 字体）、widget/主题逐项一致。
   **改设备 sdkconfig 的 CONFIG_LV_* 必须同步改这里**，否则模拟器与真机渲染漂移。
-- 字体同源：`assets/fonts/alibaba_puhui_48.c`（仓库内）+ `78__xiaozhi-fonts/src/font_puhui_16_4.c`
-  （managed_components，与固件同一份 C 数组）。
+- 字体同源：`assets/fonts/font_uni16_global.c` + 预生成变体（仓库内；47 R3 B6 起
+  PuHui 清零）+ `78__xiaozhi-fonts/src/emoji/*_32.c`（managed_components，mock 契约）。
 - SDL2 开发库（如启用）解压到 `third_party/SDL2-<ver>/`（含 `x86_64-w64-mingw32/`），
   CMake 自动探测；gitignored。
 

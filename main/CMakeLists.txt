@@ -144,7 +144,6 @@ if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
         "boards/waveshare-s3-rlcd-4.2/ui/apps/wav_format.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/recorder_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/chat_model.cc"
-        "boards/waveshare-s3-rlcd-4.2/ui/apps/chat_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/settings_model.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/settings_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/webcfg_model.cc"

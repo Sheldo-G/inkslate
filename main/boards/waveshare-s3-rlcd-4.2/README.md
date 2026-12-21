@@ -235,8 +235,8 @@ USB-Serial-JTAG 口静默行监听：直接发命令行，回显以 `ControlPlan
 （框架/模型 1338 checks + include 审计 + contract 审计）。
 
 **截图集导出工具（工单 18）**：`cmake --build sim/build/native --target rlcd_sim_shots`
-后 `rlcd_sim_shots.exe <输出目录>`——脚本化走查 16 页 + 关键状态（主页两态/删除节奏闪烁/
-天气极值/月历反白/日视图时间线/音乐双模式/备忘列表/按键反馈瞬时态）导出 33 张 400×300 PNG；设计基线入库于
+后 `rlcd_sim_shots.exe <输出目录>`——脚本化走查 15 页 + 关键状态（主页两态/删除节奏闪烁/
+天气极值/月历反白/日视图时间线/音乐双模式/备忘列表/按键反馈瞬时态）导出 32 张 400×300 PNG；设计基线入库于
 [`docs/screenshots/`](../../../docs/screenshots/)（源码 `sim/tools/screenshot_dump.cc`）。
 
 ---

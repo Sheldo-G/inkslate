@@ -55,7 +55,7 @@ private:
     lv_obj_t* extra_obj_ = nullptr;   // 点缀圆 1（泪/汗/心主体）
     lv_obj_t* extra_obj2_ = nullptr;  // 点缀圆 2（心左瓣）
     lv_obj_t* extra_obj3_ = nullptr;  // 点缀圆 3（心右瓣）
-    lv_obj_t* extra_label_ = nullptr; // 点缀文本（z 睡符）
+    // 工单 47 R3 B6：zzz 改三黑块物件组合，文本点缀成员退役（PuHui 清零）
 
     int x_ = 0, y_ = 0, box_ = 0;
     std::string emotion_;  // 当前情绪（"变化才写"缓存）

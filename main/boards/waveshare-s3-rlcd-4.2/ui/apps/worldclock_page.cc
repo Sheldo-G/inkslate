@@ -1,6 +1,6 @@
 // 世界时钟页渲染（工单 11；工单 45 v2：昼夜晨昏线地图 + 三城市列 + UTC 行）。
 // 布局/键位/刷新策略契约见 worldclock_page.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4（体积零增长，与 hello/listdemo/menu/settings 同款）。
+// 字体复用固件已链接的 font_uni16_global（体积零增长，与 hello/listdemo/menu/settings 同款）。
 // 昼夜合成 = worldclock_model 纯函数（ComposeNightMap，宿主已断言）+ lv_canvas
 // 运行时缓冲（pics 页同模式：stride 运行时计算、改缓冲后 invalidate；真机大块
 // 自动落 PSRAM，内存红线不占内部 SRAM）。
@@ -9,8 +9,9 @@
 #include <cstdio>
 #include <cstring>
 
-LV_FONT_DECLARE(font_puhui_16_4);
-LV_FONT_DECLARE(font_wc_uni16);  // 工单 45 R3：GNU Unifont 16 子集 1bpp（底部信息区）
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B1：统一全局 Unifont 资产
+// 工单 45 R3：GNU Unifont 16 子集 1bpp（底部信息区）
 LV_IMAGE_DECLARE(ui_img_world_map);
 // 工单 45 R2：出/落/昼长 12×10 白-on-黑小图标（scripts/generate_wc_sun_icons.py）
 LV_IMAGE_DECLARE(ui_img_wc_sunrise);
@@ -109,29 +110,29 @@ void WorldClockPage::Build(lv_obj_t* parent) {
     for (int i = 0; i < 3; ++i) {
         const int x = kColX[i];
         name_labels_[i] = MakeCellLabel(root_, x, kRowName, kColW, 20,
-                                        &font_puhui_16_4, LV_TEXT_ALIGN_LEFT);
+                                        &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         time_labels_[i] = MakeCellLabel(root_, x, kRowTime, 44, 16,
-                                        &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                        &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         dst_labels_[i] = MakeCellLabel(root_, x + 48, kRowTime, 40, 16,
-                                       &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                       &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         sr_imgs_[i] = MakeIcon(root_, &ui_img_wc_sunrise, x, kRowSr + kIconDY);
         sr_labels_[i] = MakeCellLabel(root_, x + 14, kRowSr, 44, 16,
-                                      &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                      &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         ss_imgs_[i] = MakeIcon(root_, &ui_img_wc_sunset, x, kRowSs + kIconDY);
         ss_labels_[i] = MakeCellLabel(root_, x + 14, kRowSs, 44, 16,
-                                      &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                      &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         span_labels_[i] = MakeCellLabel(root_, x, kRowSr, kColW, 16,
-                                        &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                        &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         lv_obj_add_flag(span_labels_[i], LV_OBJ_FLAG_HIDDEN);  // 正常态隐藏
         dl_imgs_[i] = MakeIcon(root_, &ui_img_wc_daylen, x, kRowLen + kIconDY);
         len_labels_[i] = MakeCellLabel(root_, x + 14, kRowLen, 44, 16,
-                                       &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                       &font_uni16_global, LV_TEXT_ALIGN_LEFT);
         offset_labels_[i] = MakeCellLabel(root_, x + 58, kRowLen, 70, 16,
-                                          &font_wc_uni16, LV_TEXT_ALIGN_LEFT);
+                                          &font_uni16_global, LV_TEXT_ALIGN_LEFT);
     }
 
     // UTC 行（Unifont 居中，y272..287）
-    utc_label_ = MakeCellLabel(root_, 0, kUtcY, 400, 16, &font_wc_uni16,
+    utc_label_ = MakeCellLabel(root_, 0, kUtcY, 400, 16, &font_uni16_global,
                                LV_TEXT_ALIGN_CENTER);
 
     // 首帧合成：标点位置 + 昼夜叠加（未同步 = 纯底图）

@@ -127,8 +127,7 @@ void SimApp::Init(uint32_t wall_ms) {
     // b2 状态行条件图标数据源 = MockPomodoro/MockRecorder（与真机同款注入）
     home_ = std::make_unique<rlcd_ui::HomePage>(ctx, &mocks_.pomodoro, &mocks_.recorder);
     registry_.Register(home_.get());
-    chat_ = std::make_unique<rlcd_ui::ChatPage>(ctx);
-    registry_.Register(chat_.get());
+    // 47 R3：旧 ChatPage 拆除（对话呈现 = 主页对话态；ChatFeed mock 仍注入 ctx）
     hello_ = std::make_unique<rlcd_ui::HelloPage>(ctx);
     registry_.Register(hello_.get());
     listdemo_ = std::make_unique<rlcd_ui::ListDemoPage>(ctx);

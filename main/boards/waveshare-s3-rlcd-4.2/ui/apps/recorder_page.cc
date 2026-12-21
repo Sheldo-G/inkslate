@@ -4,14 +4,14 @@
 //
 // 字体复用固件已链接的字体（体积零增长）：
 // - alibaba_black_64：录音走时数字（番茄钟页同款，symbols 0-9 : -）
-// - font_puhui_16_4：常用汉字全量（hello/listdemo/menu 同款）
+// - font_uni16_global：GB2312 一级∪UI 补字（工单 47 全局资产）
 #include "ui/apps/recorder_page.h"
 
 #include <cstdio>
 #include <cstring>
 
 LV_FONT_DECLARE(alibaba_black_64);
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -81,7 +81,7 @@ void RecorderPage::Build(lv_obj_t* parent) {
     // 工单 46：标题"录音机"迁到 PageChrome 状态栏中区，顶带让位反色状态栏。
     for (int i = 0; i < kMaxRows; ++i) {
         lv_obj_t* label = lv_label_create(list_root_);
-        lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(label, &font_uni16_global, 0);
         lv_obj_set_size(label, kRowW, kRowH);
         lv_obj_set_pos(label, kRowX, kFirstRowY + kRowH * i);
         lv_obj_set_style_pad_hor(label, 6, 0);
@@ -92,7 +92,7 @@ void RecorderPage::Build(lv_obj_t* parent) {
         row_labels_[i] = label;
     }
 
-    status_label_ = MakeLabel(list_root_, &font_puhui_16_4, " ");
+    status_label_ = MakeLabel(list_root_, &font_uni16_global, " ");
     lv_obj_set_size(status_label_, 380, 20);
     lv_obj_set_pos(status_label_, 10, 204);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_CLIP);
@@ -107,12 +107,12 @@ void RecorderPage::Build(lv_obj_t* parent) {
     lv_obj_remove_flag(rec_root_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(rec_root_, LV_OBJ_FLAG_HIDDEN);
 
-    rec_state_label_ = MakeLabel(rec_root_, &font_puhui_16_4, "录音中");
+    rec_state_label_ = MakeLabel(rec_root_, &font_uni16_global, "录音中");
     lv_obj_set_width(rec_state_label_, kScrW);
     lv_obj_set_style_text_align(rec_state_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(rec_state_label_, 0, 36);
 
-    rec_rec_label_ = MakeLabel(rec_root_, &font_puhui_16_4, "REC");
+    rec_rec_label_ = MakeLabel(rec_root_, &font_uni16_global, "REC");
     lv_obj_set_pos(rec_rec_label_, 30, 70);
 
     rec_time_label_ = MakeLabel(rec_root_, &alibaba_black_64, "00:00");
@@ -120,7 +120,7 @@ void RecorderPage::Build(lv_obj_t* parent) {
     lv_obj_set_style_text_align(rec_time_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(rec_time_label_, 0, 84);
 
-    rec_cap_label_ = MakeLabel(rec_root_, &font_puhui_16_4, "上限 10:00 · 到时自动保存");
+    rec_cap_label_ = MakeLabel(rec_root_, &font_uni16_global, "上限 10:00 · 到时自动保存");
     lv_obj_set_width(rec_cap_label_, kScrW);
     lv_obj_set_style_text_align(rec_cap_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(rec_cap_label_, 0, 160);
@@ -141,7 +141,7 @@ void RecorderPage::Build(lv_obj_t* parent) {
     lv_obj_set_style_bg_opa(rec_level_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_radius(rec_level_bar_, 1, LV_PART_INDICATOR);
 
-    rec_status_label_ = MakeLabel(rec_root_, &font_puhui_16_4, " ");
+    rec_status_label_ = MakeLabel(rec_root_, &font_uni16_global, " ");
     lv_obj_set_size(rec_status_label_, 380, 20);
     lv_obj_set_pos(rec_status_label_, 10, 204);
     lv_label_set_long_mode(rec_status_label_, LV_LABEL_LONG_CLIP);

@@ -24,16 +24,15 @@ namespace rlcd_ui {
 //   y 160      1px 分隔线；
 //   y 161..288 底部信息区（R3 重排——用户 round2 批注"空间挤"：删日期行、
 //              出/落各占一行、行距放宽到 22px）：三城市列（x=4/136/268，宽 128）：
-//                y162 h20 行1 城市名（font_puhui_16_4；用户配置保留中文）
+//                y162 h20 行1 城市名（font_uni16_global；用户配置保留中文）
 //                y186 h16 行2 HH:MM + DST
 //                y208 h16 行3 [出图标]HH:MM（极区/无效整行 POLAR DAY/NIGHT/--）
 //                y230 h16 行4 [落图标]HH:MM
 //                y252 h16 行5 [昼长图标]HH:MM + UTC±X
-//              除城市名外全部文本 = GNU Unifont 16 子集字体 font_wc_uni16
-//              （1bpp 8×16 原生位图，assets/fonts/font_wc_uni16.c，生成脚本
-//              scripts/generate_unifont_glyphs.py；来源/许可 GPLv2+font exception
-//              或 OFL-1.1 见 assets/unifont/README.md）——修复 font_puhui_16_4
-//              （4bpp 抗锯齿）在 1-bit 阈值管线下细笔画被侵蚀的"显示不全"；
+//              全部文本 = 工单 47 R1/R2 全局资产 font_uni16_global（1bpp 原生位图，
+//              含城市名 CJK；生成脚本 scripts/generate_unifont_glyphs.py；来源/许可
+//              GPLv2+font exception 或 OFL-1.1 见 assets/unifont/README.md）——修复
+//              font_puhui_16_4（4bpp 抗锯齿）在 1-bit 阈值管线下细笔画被侵蚀的历史问题；
 //              图标 12×10 白-on-黑（assets/icons/ui_img_wc_sunrise/sunset/
 //              daylen.c，scripts/generate_wc_sun_icons.py 可复现生成）；
 //   y 272..288 UTC 行（Unifont 居中："UTC 12:00 07-01 Wed"）；

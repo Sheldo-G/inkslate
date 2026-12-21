@@ -606,93 +606,12 @@ int main() {
         }
     }
 
-    // ---------- 9. AI 对话页（工单 06）：状态/情绪/转录渲染 + 滚动窗口 + 自动进出 ----------
-    // 工单 43 起对话页 = 主页（chat flow 自动进入 home）：本段是 ChatPage **视图**
-    // 断言（旧页保留注册），暂断对话流防自动进入把载页拉走；段末恢复接线。
-    app.router().SetChatFlow(nullptr);
-    app.router().NavigateTo("chat");
-    PumpFrames(app, t, 3);
-    CHECK(app.router().current_page() == &app.chat());
-    auto& chat = app.chat();
-    auto& feed = app.mocks().chat;
-
-    // 9.1 待机态：大表情（twemoji 32px ×3 放大）+ 48px 状态字 + 占位提示都有白像素
-    PixelStats emoji0 = CountRegion(fb, 10, 10, 106, 106);
-    CHECK(emoji0.white > 200);
-    PixelStats status0 = CountRegion(fb, 118, 16, 390, 64);
-    CHECK(status0.white > 50);
-    PixelStats trans0 = CountRegion(fb, 8, 116, 392, 268);
-    CHECK(trans0.white > 50);
-    CHECK(chat.following());
-
-    // 9.2 状态可区分：切聆听态 → 帧像素变化（状态文字区非空）
-    std::vector<uint8_t> frame_idle(fb, fb + kPixels);
-    feed.SetState(rlcd_ui::ChatState::kListening);
-    PumpFrames(app, t, 12);  // >250ms 轮询定时器
-    CHECK(std::memcmp(frame_idle.data(), fb, kPixels) != 0);
-    PixelStats status1 = CountRegion(fb, 118, 16, 390, 64);
-    CHECK(status1.white > 50);
-
-    // 9.3 情绪切换：neutral → happy → 表情区像素变化
-    std::vector<uint8_t> frame_neutral(fb, fb + kPixels);
-    feed.SetEmotion("happy");
-    PumpFrames(app, t, 12);
-    CHECK(std::memcmp(frame_neutral.data(), fb, kPixels) != 0);
-
-    // 9.4 转录上屏 + 保尾滚动窗口：注入超窗对话，最旧丢弃、最新可见、贴底跟随
-    feed.SetState(rlcd_ui::ChatState::kSpeaking);
-    feed.PushMessage("user", "给我讲讲反射式液晶屏的原理吧");
-    feed.PushMessage("assistant", "反射式液晶屏利用环境光反射成像，不需要背光，阳光下反而更清楚。");
-    for (int i = 0; i < 10; ++i) {
-        feed.PushMessage("assistant",
-                         "第" + std::to_string(i) + "段补充说明，内容逐渐变长以触发滚动窗口截断策略。");
-    }
-    PumpFrames(app, t, 12);
-    PixelStats trans1 = CountRegion(fb, 8, 116, 392, 268);
-    CHECK(trans1.white > 200);
-    CHECK(chat.transcript_text().size() <= rlcd_ui::ChatPage::kTranscriptBudgetBytes);
-    CHECK(chat.transcript_text().find("第9段") != std::string::npos);   // 最新在窗口内
-    CHECK(chat.transcript_text().find("反射式") == std::string::npos);  // 最旧已丢弃
-    CHECK(chat.following());   // 新文本到达后贴底
-    CHECK(chat.scroll_top() > 0);
-
-    // 9.5 手动翻页：BOOT 短按=上翻（退出跟随）；KEY 短按连按=回底部（恢复跟随）
-    const int top_before = chat.scroll_top();
-    t += 10; app.PressDown(rlcd_ui::Key::kBoot, t);
-    t += 60; app.PressUp(rlcd_ui::Key::kBoot, t);
-    PumpFrames(app, t, 15);  // ~500ms：双击窗口期满，短按生效
-    CHECK(!chat.following());
-    CHECK(chat.scroll_top() < top_before);
-    for (int i = 0; i < 8 && !chat.following(); ++i) {
-        t += 10; app.PressDown(rlcd_ui::Key::kUser, t);
-        t += 60; app.PressUp(rlcd_ui::Key::kUser, t);
-        PumpFrames(app, t, 15);
-    }
-    CHECK(chat.following());
-
-    // 对话页可视化产物（人工走查用，非断言）
-    {
-        char chat_png[512];
-        std::snprintf(chat_png, sizeof(chat_png), "%s\\rlcd_sim_chat_snapshot.png",
-                      tmp ? tmp : ".");
-        if (rlcd_sim::WritePngFile(chat_png, fb, SimApp::kWidth, SimApp::kHeight)) {
-            std::printf("chat 快照已写出：%s\n", chat_png);
-        }
-    }
-
-    // 手动进页（非自动）→ BOOT 长按返回主菜单；待机不触发自动导航
-    feed.SetState(rlcd_ui::ChatState::kIdle);
-    feed.SetEmotion("neutral");
-    app.PressDown(rlcd_ui::Key::kBoot, t);
-    PumpFrames(app, t, 30);  // ~1s > 550ms（统一阈值）
-    app.PressUp(rlcd_ui::Key::kBoot, t);
-    PumpFrames(app, t, 3);
-    CHECK(app.router().current_page() == &app.menu());
-
-    // 9.6 脚本化演示对话全流程（交付物 8）：menu 双击 → 自动进主页（对话页，
-    //     工单 43）→ 脚本推进（状态迁移+情绪切换+消息序列）→ 播报中 →
-    //     结束宽限后**粘性留守主页**（不跳页，Q6-A 两态过渡）
+    // 9. 脚本化演示对话全流程（交付物 8；47 R3 旧 ChatPage 拆除后本段 = 主页
+    //    对话态唯一渲染断言段）：menu 双击 → 自动进主页（对话页，工单 43）→
+    //    脚本推进（状态迁移+情绪切换+消息序列）→ 播报中 →
+    //    结束宽限后**粘性留守主页**（不跳页，Q6-A 两态过渡）
     app.router().SetChatFlow(&app.mocks().chat, rlcd_ui::HomePage::kPageId, true);
+    auto& feed = app.mocks().chat;
     feed.Clear();
     const int toggles9 = app.mocks().audio.toggle_count();
     t += 10; app.PressDown(rlcd_ui::Key::kBoot, t);
@@ -732,6 +651,29 @@ int main() {
     PixelStats srow1 = CountRegion(fb, 32, 81, 368, 103);
     CHECK(srow1.black > srow1.white * 3);
     CHECK(srow1.white > 50);  // 行文本可见
+    // 9.1b 工单 47 R0：试点字体 Unifont CJK 字形逐像素断言——标题"设置" @ (30,30)，
+    //      16×16 全角盒与 subset-cjk.hex 源位图逐位一致（SPARSE_TINY cmap 路径实证）
+    {
+        auto check_glyph16 = [&](int x0, int y0, const uint8_t* rows) {
+            for (int r = 0; r < 16; ++r) {
+                for (int b = 0; b < 16; ++b) {
+                    const int expect =
+                        (rows[r * 2 + b / 8] >> (7 - b % 8)) & 1 ? 255 : 0;
+                    CHECK_EQ_int(Px(fb, x0 + b, y0 + r), expect);
+                }
+            }
+        };
+        static const uint8_t kUniShe[32] = {  // 设 U+8BBE
+            0x00, 0x00, 0x21, 0xF0, 0x11, 0x10, 0x11, 0x10, 0x01, 0x10, 0x02, 0x0E,
+            0xF4, 0x00, 0x13, 0xF8, 0x11, 0x08, 0x11, 0x10, 0x10, 0x90, 0x14, 0xA0,
+            0x18, 0x40, 0x10, 0xA0, 0x03, 0x18, 0x0C, 0x06};
+        static const uint8_t kUniZhi[32] = {  // 置 U+7F6E
+            0x7F, 0xFC, 0x44, 0x44, 0x44, 0x44, 0x7F, 0xFC, 0x01, 0x00, 0xFF, 0xFE,
+            0x02, 0x00, 0x1F, 0xF0, 0x10, 0x10, 0x1F, 0xF0, 0x10, 0x10, 0x1F, 0xF0,
+            0x10, 0x10, 0x1F, 0xF0, 0x10, 0x10, 0xFF, 0xFE};
+        check_glyph16(30, 30, kUniShe);
+        check_glyph16(46, 30, kUniZhi);
+    }
     {
         char png[512];
         std::snprintf(png, sizeof(png), "%s\\rlcd_sim_settings_list_snapshot.png",
@@ -814,8 +756,8 @@ int main() {
     LongPress(app, t, rlcd_ui::Key::kUser);   // 进入（单选项）→ 执行
     CHECK_EQ_int(app.mocks().system.sd_remount_count(), 1);
     CHECK(settings.status_text().find("失败") != std::string::npos);
-    // 错误提示行渲染证据：状态行区域（y=226..246）出现白字
-    PixelStats err_line = CountRegion(fb, 10, 226, 390, 246);
+    // 错误提示行渲染证据：状态行区域（47 R0 行高栅格后 y=246..261）出现白字
+    PixelStats err_line = CountRegion(fb, 10, 246, 390, 261);
     CHECK(err_line.white > 50);
     app.mocks().system.SetSdRemountFails(false);
 
@@ -824,7 +766,7 @@ int main() {
     LongPress(app, t, rlcd_ui::Key::kUser);
     CHECK(settings.model().state() == SettingsState::kInfo);
     CHECK(settings.info_view_visible());
-    PixelStats info_area = CountRegion(fb, 20, 42, 380, 250);
+    PixelStats info_area = CountRegion(fb, 20, 42, 380, 260);
     CHECK(info_area.white > 500);              // 信息文本行（CPU/SRAM/电池/WiFi）
     CHECK(info_area.black > info_area.white);  // 黑底为主
     {
@@ -868,6 +810,30 @@ int main() {
     PixelStats plain_cell = CountRegion(fb, 4 * 57 + 3, 43, 5 * 57 - 4, 77);
     CHECK(plain_cell.black > plain_cell.white * 2);
     CHECK(plain_cell.white > 20);  // 日号 + 农历标签文字可见
+
+    // 10.1c 工单 47 R1：月历农历标签 CJK 逐位断言——今天格（反白=黑字）农历
+    //      "廿七" @ (297,61)/(313,61)（格5 居中 32px 文本、tier0 行容器 pad2+格 pad3
+    //      第二行顶 y61），与 subset-cjk3500.hex 源位图逐位一致（反白区期望取反）。
+    {
+        auto check_cjk_inv = [&](int x0, int y0, const uint8_t* rows) {
+            for (int r = 0; r < 16; ++r) {
+                for (int b = 0; b < 16; ++b) {
+                    const int bit = (rows[r * 2 + b / 8] >> (7 - b % 8)) & 1;
+                    CHECK_EQ_int(Px(fb, x0 + b, y0 + r), bit ? 0 : 255);
+                }
+            }
+        };
+        static const uint8_t kUniNian[32] = {  // 廿 U+5EFF
+            0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0xFF, 0xFE,
+            0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0x08, 0x10, 0x08, 0x10,
+            0x08, 0x10, 0x08, 0x10, 0x0F, 0xF0, 0x08, 0x10};
+        static const uint8_t kUniQi[32] = {  // 七 U+4E03（2026-12-05 农历=廿七）
+            0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x3c,
+            0x07, 0xc0, 0xfa, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x04,
+            0x02, 0x04, 0x02, 0x04, 0x01, 0xfc, 0x00, 0x00};
+        check_cjk_inv(297, 61, kUniNian);
+        check_cjk_inv(313, 61, kUniQi);
+    }
 
     // 10.1b 农历/节气标签完整渲染（工单 41 R2 需求 1）：格高 41px = 16px 字体两行
     //       （line_height 20×2）+ 1px 余量。格7（大雪，row1 col0，y81..121）农历墨迹
@@ -1883,7 +1849,9 @@ int main() {
         bare.icon_code = 100;
         bare.update_time = "07:55";
         app.mocks().weather.SetNow(bare);
-        PumpFrames(app, t, 40);
+        // 47 R3：pump 覆盖 ≥1 个 1Hz OnRedraw（SetCenterText 清缓存后由 Refresh
+        // 回填 center_cache_；旧 §9 拆除后定时器相位变化，40 帧可能踩空）
+        PumpFrames(app, t, 120);
         CHECK_EQ_str(wx.temp_text().c_str(), "40°");
         CHECK_EQ_str(wx.city_text().c_str(), "内蒙古自治区呼和浩特市赛罕区");
         CHECK_EQ_str(wx.chrome().center_text().c_str(),
@@ -2307,7 +2275,7 @@ int main() {
         CHECK(rec_page.in_recording_view());
         CHECK(rec_src.GetSnapshot().state == rlcd_ui::RecorderState::kRecording);
         PumpFrames(app, t, 3);
-        // 走时大字区（alibaba_black_64，y=84..148）白字像素
+        // 走时大字区（alibaba_black_64，47 R4 回退 B5 后 ink y85..129）白字像素
         PixelStats rec_time = CountRegion(fb, 80, 84, 320, 148);
         CHECK(rec_time.white > 200);
         CHECK(rec_time.black > rec_time.white);  // 黑底为主
@@ -3102,6 +3070,8 @@ int main() {
         CHECK(!home.weather_chip().empty());
         PixelStats bigclock = CountRegion(fb, 100, 8, 300, 60);
         CHECK(bigclock.white > 500);                        // 64px 大字笔画
+        // 47 R4：B5 回退（用户批注"保留原来的大字字体"）——4× 逐位断言随变体退役；
+        // 52/53 终态几何零漂移基线由 bigclock/sep_idle/带高断言继续承载。
         PixelStats sep_idle = CountRegion(fb, 0, 137, 399, 137);
         CHECK(sep_idle.white > 300);                        // 大钟态分隔线 y137
         CHECK(home.schedule_line(0).find("开会") != std::string::npos);
@@ -3127,7 +3097,9 @@ int main() {
         CHECK(home.center_mode() == rlcd_ui::HomeCenterMode::kChat);
         CHECK(home.clock_text().find("14:30") == 0);        // 单行小态含时间
         PixelStats sep_chat = CountRegion(fb, 0, 137, 399, 137);
-        CHECK(sep_chat.white < 50);                         // 大钟态分隔线已收起
+        // 工单 47 R2：分隔线=整行 ~400 白像素；Unifont 行距 16px 后对话文字带跨
+        // y137（墨迹 ~50-100），阈值 50→300 仍严格捕获"分隔线未收起"回归。
+        CHECK(sep_chat.white < 300);                        // 大钟态分隔线已收起
         PixelStats sep_chat2 = CountRegion(fb, 0, 21, 399, 21);
         CHECK(sep_chat2.white > 300);                       // 小态分隔线 y21
         CHECK(home.transcript().find("开会") != std::string::npos);

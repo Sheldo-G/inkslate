@@ -22,7 +22,9 @@ endif()
 get_filename_component(RLCD_BOARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 get_filename_component(RLCD_REPO_DIR "${RLCD_BOARD_DIR}/../../.." ABSOLUTE)
 
-# ---- 外部源：LVGL 与 xiaozhi 字体（gitignored managed_components，参数化 + 仓库相对路径）----
+# ---- 外部源：LVGL（gitignored managed_components，参数化 + 仓库相对路径）----
+# 47 R3 B6：xiaozhi-fonts 的 PuHui 家族 sim 依赖解除（全 UI 零 PuHui）；
+# emoji_*_32 编译期数组仍编（mock_services 情绪→表情表契约，真机走 theme 集合）。
 if(NOT RLCD_LVGL_SRC)
     set(RLCD_LVGL_SRC "${RLCD_REPO_DIR}/managed_components/lvgl__lvgl")
 endif()
@@ -32,7 +34,7 @@ endif()
 if(NOT EXISTS "${RLCD_LVGL_SRC}/lvgl.h")
     message(FATAL_ERROR "LVGL 源未找到：${RLCD_LVGL_SRC}（-DRLCD_LVGL_SRC=... 指定）")
 endif()
-if(NOT EXISTS "${RLCD_FONTS_SRC}/src/font_puhui_16_4.c")
+if(NOT EXISTS "${RLCD_FONTS_SRC}/src/emoji")
     message(FATAL_ERROR "xiaozhi-fonts 未找到：${RLCD_FONTS_SRC}（-DRLCD_FONTS_SRC=... 指定）")
 endif()
 message(STATUS "LVGL_SRC  = ${RLCD_LVGL_SRC}")
@@ -53,8 +55,6 @@ else()
 endif()
 
 # ---- 模拟器核心：ui/framework + ui/apps + sim/core + 板级字体（全部与真机同源）----
-# 表情图 C 数组（emoji_*_32，工单 06 对话页/状态呈现）：与真机 assets 分区同源
-# twemoji，模拟器直接编 xiaozhi-fonts 的编译期数组（真机走 theme emoji_collection）。
 file(GLOB RLCD_EMOJI_32_SOURCES "${RLCD_FONTS_SRC}/src/emoji/emoji_*_32.c")
 add_library(sim_core STATIC
     "${RLCD_BOARD_DIR}/ui/framework/page_registry.cc"
@@ -79,7 +79,6 @@ add_library(sim_core STATIC
     "${RLCD_BOARD_DIR}/ui/apps/wav_format.cc"
     "${RLCD_BOARD_DIR}/ui/apps/recorder_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/chat_model.cc"
-    "${RLCD_BOARD_DIR}/ui/apps/chat_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/settings_model.cc"
     "${RLCD_BOARD_DIR}/ui/apps/settings_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/webcfg_model.cc"
@@ -181,9 +180,14 @@ add_library(sim_core STATIC
 "${RLCD_BOARD_DIR}/assets/icons/ui_img_met_cloud_inv.c"
     # 底部提示行 5×7 单像素笔画 ASCII 字体（工单 35，scripts/generate_hint_font.py）
     "${RLCD_BOARD_DIR}/assets/fonts/font_hint_5x7.c"
-    # 世界时钟底部信息区 GNU Unifont 16 子集 1bpp 字体（工单 45 R3，
-    # scripts/generate_unifont_glyphs.py；来源/许可 assets/unifont/README.md）
-    "${RLCD_BOARD_DIR}/assets/fonts/font_wc_uni16.c"
+    # GNU Unifont 16 全局子集 1bpp 字体（工单 47 R1：ASCII+增补+GB2312 一级∪UI
+    # 补字 3763 全角；scripts/generate_unifont_glyphs.py；来源/许可 assets/unifont/）。
+    # 45 font_wc_uni16 / 47R0 font_uni16_set 闭集资产已退役合并入本资产。
+    # 47 R4（用户批注回退 B5）：大字号恢复板级 alibaba 资产（小字域仍全 Unifont）
+    "${RLCD_BOARD_DIR}/assets/fonts/alibaba_puhui_48.c"
+    "${RLCD_BOARD_DIR}/assets/fonts/alibaba_black_64.c"
+    "${RLCD_BOARD_DIR}/assets/fonts/font_uni16_global.c"
+    "${RLCD_BOARD_DIR}/assets/fonts/font_uni_d32_temp.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/mock_services.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/sim_app.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/png_writer.cc"
@@ -191,11 +195,9 @@ add_library(sim_core STATIC
     # TJpgDec = LVGL 树内 src/libs/tjpgd，需 lv_conf.h LV_USE_TJPGD=1）
     "${CMAKE_CURRENT_SOURCE_DIR}/core/pic_fixtures.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/pic_decoder.cc"
-    # hello 页声明的两个字体 + 番茄钟页倒计时数字字体（固件已链接同款，模拟器直接编 C 数组）
-    "${RLCD_BOARD_DIR}/assets/fonts/alibaba_puhui_48.c"
-    "${RLCD_BOARD_DIR}/assets/fonts/alibaba_black_64.c"
-    "${RLCD_FONTS_SRC}/src/font_puhui_16_4.c"
     ${RLCD_EMOJI_32_SOURCES})
+    # 47 R3 B6：PuHui 家族（font_puhui_16_4/alibaba_puhui_48/alibaba_black_64/
+    # alibaba_puhui_16/24）sim 与真机同源清零；缺字回退链收尾 fallback=NULL（决策 c）。
 target_include_directories(sim_core PUBLIC
     "${RLCD_BOARD_DIR}"              # "ui/framework/..." / "sim/core/..." 的根
     "${RLCD_BOARD_DIR}/../.."        # main/："lunar/lunar_calendar.h" 的根
@@ -230,7 +232,7 @@ else()
     target_link_libraries(rlcd_sim_tests PRIVATE sim_core)
     add_test(NAME sim_render COMMAND rlcd_sim_tests)
 
-    # ---- 截图集导出工具（工单 18）：16 页 + 关键状态 → docs/screenshots/ ----
+    # ---- 截图集导出工具（工单 18）：15 页 + 关键状态 → docs/screenshots/ ----
     add_executable(rlcd_sim_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/screenshot_dump.cc")
     target_link_libraries(rlcd_sim_shots PRIVATE sim_core)
 

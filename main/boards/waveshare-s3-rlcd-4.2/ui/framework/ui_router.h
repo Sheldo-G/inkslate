@@ -107,7 +107,7 @@ public:
     //（压返回栈）；对话结束宽限期满 → 自动 GoBack 回拉起前页面。
     // 覆盖两条触发路径：BOOT 双击兜底 ToggleChat 与唤醒词（同一状态源）。
     // 不注入（nullptr）= 行为与工单 05 前完全一致（零回归）。
-    // chat_page_id 默认 "chat"（§2.7 槽位注册契约）。
+    // chat_page_id 默认 "chat"（框架测试 FakePage 口径；真机/sim 注入 home）。
     // sticky_chat_page（工单 43）：对话页 = 主页（常驻根页）时置 true——
     // 对话结束不跳页（kExitChat 被抑制），页面自身做两态过渡（清文字/
     // 头像缩小/时钟带展开）；从其它页自动进入对话页的语义保持不变。
@@ -163,7 +163,7 @@ private:
     KeyObserver* key_observer_ = nullptr;     // 仅 UI 线程访问（工单 54 按键视觉反馈）
     ChatFeed* chat_feed_ = nullptr;           // 仅 UI 线程访问（工单 06 对话流）
     ChatFlowPolicy chat_flow_;                // 仅 UI 线程访问
-    std::string chat_page_id_ = "chat";       // §2.7 槽位注册契约
+    std::string chat_page_id_ = "chat";       // 47 R3：旧 chat 页拆除后仅测试口径
 
     std::atomic<Page*> current_page_{nullptr};  // 唯一跨线程状态（指针原子读写）
     std::vector<std::string> back_stack_;       // 仅 UI 线程访问

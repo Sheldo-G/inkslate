@@ -24,8 +24,8 @@ std::string Utf8Tail(const std::string& text, size_t max_bytes) {
 }  // namespace
 
 const char* ChatViewModel::StateText(ChatState state) {
-    // 省略号用 ASCII "..."：48px 大字字体（alibaba_puhui_48）无 U+2026 字形，
-    // 会渲染成豆腐块；ASCII 点与 legacy 状态文案（"聆听中..."）同款。
+    // 省略号用 ASCII "..."：历史 48px 大字字体无 U+2026 字形（47 R3 起 … 已入
+    // 全局资产）；ASCII 点与 legacy 状态文案（"聆听中..."）同款。
     switch (state) {
         case ChatState::kConnecting: return "连接中...";
         case ChatState::kListening:  return "聆听中...";

@@ -6,7 +6,8 @@
 // 半径 = min(w,h)/2 → 方形对象承载半圆弧，几何换算见 Apply）。
 #include "ui/apps/face_view.h"
 
-LV_FONT_DECLARE(font_puhui_16_4);
+// 工单 47 R3 B6：PuHui 家族清零——zzz 点缀改三黑块物件组合（连续尺寸自适应），
+// 本文件不再引用任何字体资产。
 
 namespace rlcd_ui {
 namespace {
@@ -115,11 +116,6 @@ void FaceView::Build(lv_obj_t* parent, int x, int y, int box_size) {
     StyleBlackShape(extra_obj2_);
     extra_obj3_ = lv_obj_create(parent);
     StyleBlackShape(extra_obj3_);
-    extra_label_ = lv_label_create(parent);
-    lv_obj_set_style_text_font(extra_label_, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(extra_label_, lv_color_black(), 0);
-    lv_label_set_text(extra_label_, "z");
-    lv_obj_remove_flag(extra_label_, LV_OBJ_FLAG_CLICKABLE);
 
     Apply();
 }
@@ -156,7 +152,6 @@ void FaceView::Destroy() {
     extra_obj_ = nullptr;
     extra_obj2_ = nullptr;
     extra_obj3_ = nullptr;
-    extra_label_ = nullptr;
     emotion_.clear();
 }
 
@@ -245,8 +240,8 @@ void FaceView::Apply() {
     Show(mouth_obj_, shape_used);
     Show(tongue_obj_, tongue_used);
 
-    // 点缀（泪/汗 = 圆；心 = 菱形 + 双圆瓣；z = 文本；无 = 全隐藏）
-    bool e1 = false, e2 = false, e3 = false, el = false;
+    // 点缀（泪/汗 = 圆；心 = 菱形 + 双圆瓣；z = 三黑块组合；无 = 全隐藏）
+    bool e1 = false, e2 = false, e3 = false;
     switch (spec.extra) {
         case FaceExtra::kTear:
         case FaceExtra::kSweat:
@@ -276,14 +271,29 @@ void FaceView::Apply() {
             lv_obj_set_style_radius(extra_obj3_, LV_RADIUS_CIRCLE, 0);
             break;
         }
-        case FaceExtra::kZzz:
-            el = true;
-            lv_obj_set_pos(extra_label_, x_ + g.extra_x, y_ + g.extra_y);
-            // 16px 字体缩放到点缀尺寸（transform ×N/256；1-bit 最近邻边缘干脆）
-            lv_obj_set_style_transform_scale(extra_label_, 256 * g.extra_size / 14, 0);
-            lv_obj_set_style_transform_pivot_x(extra_label_, 0, 0);
-            lv_obj_set_style_transform_pivot_y(extra_label_, 0, 0);
+        case FaceExtra::kZzz: {
+            // 工单 47 R3 B6：PuHui 清零——zzz 由 16px 字体缩放改为三黑块组合
+            // （顶横+旋转斜杠+底横，与心心菱形/圆瓣同款物件组合先例）；连续尺寸
+            // 自适应、零字体零 transform（旧 ×N/14 非整数倍缩放白名单随之退役）。
+            const int s = g.extra_size;
+            const int t = std::max(2, s / 6);
+            e1 = e2 = e3 = true;
+            lv_obj_set_style_radius(extra_obj_, 0, 0);
+            lv_obj_set_style_transform_rotation(extra_obj_, 0, 0);
+            lv_obj_set_size(extra_obj_, s, t);
+            lv_obj_set_pos(extra_obj_, x_ + g.extra_x, y_ + g.extra_y);
+            const int len = (s * 141) / 100 - t;  // hypot(s, s-2t) 近似
+            lv_obj_set_size(extra_obj2_, len, t);
+            lv_obj_set_pos(extra_obj2_, x_ + g.extra_x + (s - len) / 2,
+                           y_ + g.extra_y + (s - t) / 2);
+            lv_obj_set_style_radius(extra_obj2_, 0, 0);
+            lv_obj_set_style_transform_rotation(extra_obj2_, -450 * (s - 3 * t) / (s - t), 0);
+            lv_obj_set_style_radius(extra_obj3_, 0, 0);
+            lv_obj_set_style_transform_rotation(extra_obj3_, 0, 0);
+            lv_obj_set_size(extra_obj3_, s, t);
+            lv_obj_set_pos(extra_obj3_, x_ + g.extra_x, y_ + g.extra_y + s - t);
             break;
+        }
         case FaceExtra::kNone:
         default:
             break;
@@ -291,7 +301,6 @@ void FaceView::Apply() {
     Show(extra_obj_, e1);
     Show(extra_obj2_, e2);
     Show(extra_obj3_, e3);
-    Show(extra_label_, el);
 }
 
 }  // namespace rlcd_ui

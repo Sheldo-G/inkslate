@@ -1,7 +1,7 @@
 // 模拟器截图集导出工具（工单 18）：逐页 + 关键状态导出 400×300 PNG 到指定目录。
 //
 // 与渲染快照测试（tests/test_sim_render.cc）同源：SimApp + Mock 注入 + 同一份
-// 页面源码；差异是本工具不断言，只按脚本走查全部 16 个注册页与关键状态
+// 页面源码；差异是本工具不断言，只按脚本走查全部 15 个注册页与关键状态
 //（主页两态 / 删除节奏闪烁 / 天气极值 / 月历反白 / 日视图时间线 / 音乐双模式 /
 // 备忘列表 / 按键反馈瞬时态），供 docs/screenshots/ 设计基线存档（v1.2 起含工单
 // 43/44/45/46/48 视觉演化：主页仪表盘、天气 v2 折线图、世界时钟昼夜地图、全页
@@ -101,18 +101,7 @@ int main(int argc, char** argv) {
     app.menu().ReloadLayoutFromSettings();
     Pump(app, 10);
 
-    // ---- 03 AI 对话页（播报中 + 表情 + 两条转录）----
-    {
-        auto& feed = app.mocks().chat;
-        feed.Clear();
-        feed.PushMessage("user", "今天天气怎么样？");
-        feed.PushMessage("assistant", "上海今天多云，12℃，体感 4℃，东北风 33 公里/时。");
-        feed.SetEmotion("happy");
-        feed.SetState(rlcd_ui::ChatState::kSpeaking);
-        app.router().NavigateTo("chat");
-        Shot(app, "03_chat.png");
-        feed.SetState(rlcd_ui::ChatState::kIdle);
-    }
+    // ---- 03 号位退役（工单 47 R3：旧 AI 对话页拆除；对话呈现走 30_home_chat）----
 
     // ---- 04/05/06 天气（默认数据 / 极值 / 未配 Key 引导页）----
     app.router().NavigateTo("weather");

@@ -94,7 +94,7 @@ REQUIRED_SURVIVORS = [
 
 UI_HOST_CC = os.path.join("ui", "host", "ui_host.cc")
 REQUIRED_PAGES = [
-    "MenuPage", "HomePage", "MemoPage", "ChatPage", "SettingsPage", "CalendarPage",
+    "MenuPage", "HomePage", "MemoPage", "SettingsPage", "CalendarPage",
     "DayViewPage", "WorldClockPage", "WeatherPage", "PomodoroPage", "RecorderPage",
     "WebConfigPage", "HelloPage", "ListDemoPage", "MusicPage", "PicsPage",
 ]

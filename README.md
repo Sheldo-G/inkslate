@@ -23,6 +23,7 @@
 - **音乐/录音机/图片浏览/番茄钟/设置**：SD 卡本地播放（mp3/wav）+ AI 推流歌词页；统一删除节奏（待删闪烁→确认/取消/4s 超时）
 - **Web 配置页**：配网 QR 码、天气 API、备忘管理，手机浏览器全搞定
 - **1-bit 渲染纪律**：全部页面局部刷新（分钟跳字不整屏闪）、反射屏抖动算法（照片 Floyd-Steinberg/图形 Bayer 自动判别）
+- **Unifont 全局字体体系**：小字域（状态栏/提示行/内容/词牌）统一 GNU Unifont 16 1bpp 点阵（3500 常用中文 + GB2312 全角标点），大字号保留原厂字体；固件较 v1.2 反瘦 855KB
 
 ## 🖥️ 没有硬件？浏览器直接玩
 
@@ -77,7 +78,7 @@ idf.py -p COMx flash
 - [main/boards/waveshare-s3-rlcd-4.2/README.md](main/boards/waveshare-s3-rlcd-4.2/README.md) —— 板级开发文档
 - [main/boards/waveshare-s3-rlcd-4.2/ui/README.md](main/boards/waveshare-s3-rlcd-4.2/ui/README.md) —— UI 框架架构（页面契约/锁模型/新增 App 指南）
 - [main/boards/waveshare-s3-rlcd-4.2/sim/README.md](main/boards/waveshare-s3-rlcd-4.2/sim/README.md) —— 模拟器（WASM/SDL、测试体系）
-- [docs/screenshots/](docs/screenshots/) —— 全部 33 张页面截图（基线含 52/53/54 终态：主页九格阵 + 按键反馈瞬时态）
+- [docs/screenshots/](docs/screenshots/) —— 全部 32 张页面截图（v1.3 基线：Unifont 点阵小字 + 按键反馈瞬时态）
 - [AGENTS.md](AGENTS.md) —— AI 辅助开发（agent）约定
 
 ## 🧪 测试

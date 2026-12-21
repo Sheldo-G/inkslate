@@ -160,7 +160,7 @@ private:
     lv_obj_t* root_ = nullptr;
     // a. 时钟带（两态控件一次建齐，ApplyBandMode 显隐/重摆）
     lv_obj_t* band_bg_ = nullptr;        // 反色横幅白底（终选形态常显，两端圆角）
-    lv_obj_t* big_time_label_ = nullptr;   // HH:MM（alibaba_black_64）
+    lv_obj_t* big_time_label_ = nullptr;   // HH:MM（alibaba_black_64；47 R4 用户批注回退 B5）
     lv_obj_t* date_label_ = nullptr;       // "Sun 2026-12-13"
     lv_obj_t* weather_img_ = nullptr;      // 48×48 天气图标（黑-on-白反色变体）
     lv_obj_t* temp_label_ = nullptr;       // 温度（16px ×2 变换 ≈32px 视觉）

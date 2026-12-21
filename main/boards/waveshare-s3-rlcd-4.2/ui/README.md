@@ -48,8 +48,7 @@ ui/
 │   ├── key_feedback_overlay.h/.cc # 按键视觉反馈覆盖层（工单 54：顶部凸起+文字牌+双击反馈，PageChrome 同层）
 │   ├── menu_model.h/.cc        # 主菜单纯逻辑（工单 05：注册表→条目/环绕/置灰/布局持久化）
 │   ├── menu_page.h/.cc         # 主菜单页（工单 05：滑动弹簧动画 + 网格排布）
-│   ├── chat_model.h/.cc        # 对话页纯逻辑（工单 06：保尾滚动窗口/UTF-8 截断/状态映射）
-│   ├── chat_page.h/.cc         # AI 对话页（工单 06：大表情 + 转录滚动 + 250ms 轮询）
+│   ├── chat_model.h/.cc          # 对话视图模型（工单 06；chat_page 已于 47 R3 拆除）
 │   ├── pomodoro_model.h/.cc    # 番茄钟纯逻辑（工单 13：PomodoroSource 抽象 + 文案/进度/格式化映射）
 │   ├── pomodoro_page.h/.cc     # 番茄钟页（工单 13：业务内核复用 managers/pomodoro_manager）
 │   ├── music_model.h/.cc       # 音乐双源纯逻辑（工单 15：MusicEngine 状态机 + MusicSource/Feed 抽象 + 歌词/格式化）
@@ -380,11 +379,11 @@ SD 失败/快照内容）。开机恢复：对比度在 ui_host::Initialize（�
 - y160 1px 分隔线；
 - y161..288 **底部信息区**（R3 重排——用户 round2 批注"空间挤/显示不全"：删日期行、
   出/落各占一行、行距 22px、文本换 Unifont 1bpp）：三城市列（x=4/136/268，宽 128）：
-  行1 y162 h20 城市名（`font_puhui_16_4`，用户配置保留中文）/ 行2 y186 h16 `HH:MM`+`DST` /
+  行1 y162 h20 城市名（`font_uni16_global`，工单 47 R2；用户配置保留中文）/ 行2 y186 h16 `HH:MM`+`DST` /
   行3 y208 h16 [出图标]`HH:MM`（极区/无效整行 `POLAR DAY`/`POLAR NIGHT`/`--`）/
   行4 y230 h16 [落图标]`HH:MM` / 行5 y252 h16 [昼长图标]`HH:MM`+`UTC±X`。
-  除城市名外全部文本 = **GNU Unifont 16.0.04 子集字体** `font_wc_uni16`
-  （`assets/fonts/font_wc_uni16.c`：1bpp 8×16/adv 8/line_height 16；源
+  除城市名外全部文本 = **GNU Unifont 16.0.04 子集字体** `font_uni16_global`
+  （`assets/fonts/font_uni16_global.c`：1bpp 8×16/adv 8/line_height 16；源
   `assets/unifont/unifont-16.0.04-subset.hex` ASCII 95 行原样抽取 + 工单 48 R2
   ↑/↓ 两字形增补（上游 subset 无码点、自绘 Unifont 视觉语言，脚本 EXTRA_GLYPHS
   显式声明，主页日出日落文字行消费）；生成脚本
@@ -458,22 +457,18 @@ key=`clock.city1` / `clock.city2` / `clock.city3`，值=城市规范中文名；
 
 ---
 
-### 2.10 AI 对话页（工单 06）
+### 2.10 AI 对话呈现（工单 06 → 43 三位一体 → 47 R3 旧页拆除）
 
-`apps/chat_page.*`（渲染）+ `apps/chat_model.*`（纯逻辑，宿主可测）+
-`framework/chat_flow_policy.*`（自动进出策略，纯逻辑）。注册 id `"chat"`
-（§2.7 槽位表首位，注册即点亮）。
+**工单 47 R3 拆除**：legacy `apps/chat_page.*` 自 43 起零运行时消费（主页对话态
+承载全部对话呈现；串口 `screen chat` 与菜单隐藏槽位一并退役），页面/注册/sim 视图
+断言/截图 03 号位全移除——纠缠盘点结论：仅注册表+串口别名+隐藏名单+sim 直构+
+审计清单五处浅引用，无组件借用（歌词/表情/策略均不依赖本页），干净拆除。
+幸存件：`apps/chat_model.*`（ChatViewModel 纯逻辑，主页对话态消费 StateText/
+EmotionText）+ `framework/chat_flow_policy.*`（粘性根页策略，chat_page_id=home）。
 
-**布局（400×300 黑底白字）**：顶部大表情（xiaozhi twemoji 32px 资产 ×3 整数倍
-放大到 96×96，最近邻无抗锯齿——1-bit 阈值管线下边缘干脆）+ 48px 状态大字
-（待机/连接中.../聆听中.../思考中.../播报中...，ASCII 省略号——48px 字体无
-U+2026 字形）+ 情绪中文；中部转录滚动区
-（384×152，16px 字体）；底部键位提示行。
-
-**长文本策略（保尾滚动窗口，ChatViewModel 纯函数）**：转录按字节预算
+**长文本策略（保尾滚动窗口，主页转录同款）**：转录按字节预算
 （768B ≈13 行）从最旧一条整条丢弃；仅剩一条仍超预算时头部截断加 `…`；
-所有截断落 UTF-8 字符边界（中文不切半字）。新文本到达自动贴底跟随；
-BOOT 短按上翻一页（退出跟随）、KEY 短按下翻（翻到底恢复跟随）。
+所有截断落 UTF-8 字符边界（中文不切半字）。新文本到达自动贴底跟随。
 
 **数据源 = ChatFeed 服务**（services.h 第 8 个服务，接口只扩展不破坏）：
 `GetState/GetEmotion/GetMessages/GetEmotionImage(默认 nullptr)`。页面 250ms
@@ -716,7 +711,7 @@ esp_ae_rate_cvt 重采样（16k→codec 24k）→ `codec->OutputData`（番茄�
 OutputData 内部 data_if_mutex_ 串行化 I2S 写；录音页 OnLeave 即停回放。
 录音与回放互斥（录音中拒播、播放中拒录）。
 
-**页面布局/键位**（400×300 黑底白字，font_puhui_16_4 + alibaba_black_64 走时大字）：
+**页面布局/键位**（400×300 黑底白字，font_uni16_global（工单 47 R2）+ alibaba_black_64 走时大字（47 R4 用户批注回退保留））：
 - 列表视图：标题（条数）→ 动作行"开始录音" + 6 文件行滚动窗口
   （`rec_NNNN.wav MM:SS 大小`，选中反白）→ 状态行（待删提示/播放进度/消息/
   无卡引导）→ 键位提示两行；
@@ -943,8 +938,8 @@ PageTickTimer（1s，工单 34 组件）+ 1Hz OnRedraw 双保险**，绝对分�
 终选形态两态全景与角部特写见 evidence/t43/round4 验收页。）
 
 - **a 时钟带两态**（工单 48 R2 终选 = 两行分置 + 日出落文字行）：大钟态 = 64px
-  HH:MM（alibaba_black_64）+ 日期星期行 + 天气行（weather App 同源 48px 反色图标
-  + 气温 16px×2 变换）+ **日出日落文字行 "↑06:32 ↓17:45"**（font_wc_uni16 Unifont
+  HH:MM（alibaba_black_64；47 R4 用户批注回退 B5 保留原大字）+ 日期星期行 + 天气行（weather App 同源 48px 反色图标
+  + 气温原生 32px 变体 font_uni_d32_temp（工单 47 R2，scale 2 预生成））+ **日出日落文字行 "↑06:32 ↓17:45"**（font_uni16_global Unifont
   1bpp 逐像素精确，↑/↓ 为 48 R2 增补字形；天气行与日出落行垂直分行 = 用户选定
   候选①，旧同带同行重叠缺陷根除）；小态 = 单行 `HH:MM 周缩 MM-DD 现象 温度`
   （日出落让位）。几何常量收敛 `HomeGeometry`（kIdleBandH=137 / kChatBandH=21）。
@@ -1076,7 +1071,7 @@ PostKey → ExecuteKey）。覆盖层挂 `lv_screen_active()`（宿主壳 ui_roo
 
 **渲染与局部刷新纪律**：凸起 = 400×14 `lv_canvas`（ARGB8888，**二值 alpha**——
 1-bit 阈值管线对中间灰不可控，禁用半透）逐列抛物线剖面 d(x)=D·(1-t²) + Bayer 4×4
-抖动边；文字牌 = 独立 label（font_wc_uni16）。两者各自小脏区 invalidate，
+抖动边；文字牌 = 独立 label（font_uni16_global）。两者各自小脏区 invalidate，
 反馈带（y0..40）外零像素变化（sim §22 断言）；帧定时器 33ms 按需启停
 （静息暂停，对位真机按键 Tick 零唤醒纪律）；静息态覆盖层**零像素**
 （开/关两帧逐字节相等 = 全页无回归前提）。
@@ -1352,10 +1347,27 @@ listdemo 页（`screen listdemo` / MCP navigate 进入）键位见 §2.5 与页�
   **仅在激活时才 Build 分配 LVGL 对象**，且常驻预算 `kMaxResidentPages=1`（离页即销毁、
   退出框架全量销毁，§2.1）——稳态常驻 = 当前页一棵树。新增 App 必须覆写 `Destroy()`，
   单页 Build 增量参考：月历 ~17KB（55 对象，最大页）、菜单 ~10KB（44 对象）。
-- **字体**：英文/数字/符号状态文本优先 `font_wc_uni16`（GNU Unifont 16 1bpp，逐像素精确——
-  工单 45 实证：PuHui 4bpp 抗锯齿轮廓的灰阶笔画经 1-bit 阈值管线细边被侵蚀）；中文大字仍用
-  `alibaba_puhui_*`/`font_puhui_16_4`。新字体资产走 `scripts/generate_unifont_glyphs.py` 式确定性
-  抽取（码点集最小化、来源+许可+校验和入库 assets/）；全局 Unifont 推广见工单 47。
+- **字体**：英文/数字/符号与中文正文统一走 **`font_uni16_global`**（GNU Unifont 16 1bpp，
+  逐像素精确——工单 45 实证：PuHui 4bpp 抗锯齿轮廓的灰阶笔画经 1-bit 阈值管线细边被
+  侵蚀；工单 47 R1 起为全局唯一 Unifont 资产：ASCII+增补+GB2312 一级∪UI 补字∪GB2312
+  行1-5 全角标点 = 4061 全角（47 R3 B6 扩标点：fallback=NULL 后全角逗号句号等不再靠
+  PuHui 兜底），SPARSE_TINY（汉字 ≥0x4E00）+ FORMAT0_TINY 连续段（标点/半角增补）双
+  cmap。**47 R3 B6 收尾**：`.fallback=NULL`（决策 c 终态）+ `LV_USE_FONT_PLACEHOLDER=y`
+  （缺字 = tofu 可见 cues，非静默跳过）；**PuHui 正文字体清零**——font_puhui_16_4/
+  alibaba_puhui_16/24 全删（zzz 点缀改三黑块物件组合后零引用）；**大字库保留**：
+  alibaba_black_64/alibaba_puhui_48 按 47 R4 用户批注回退 B5 后继续承载六大字点位；
+  twemoji emoji_*_32 仅 sim mock 契约保留编译，真机无消费方
+  （xiaozhi LvglTheme 集合为上游组件资产，另票评估）。**大字号预生成变体（决策 a 管线保留）**：
+  `font_uni_d32_temp`（scale 2：home 温度 chip，R2 验收保留）；**47 R4 用户批注回退**：
+  64/48px 六大字点位（home 大钟/番茄倒计时/录音走时/天气大温度/hello 标题/音乐已播时长）
+  恢复 alibaba_black_64/alibaba_puhui_48 原字体原几何（批注原话"保留原来的大字字体，
+  新的字体在小字上用就好"）——`--scale K` 预生成管线与逐位断言能力保留在生成器/历史提交，
+  大字替换不再推进。**行高栅格规则
+  （47 决策 d）**：16px 交换 label h16 + y+2 保墨迹中心；行容器型 label 保高度加 PAD_TOP+2；
+  K× 变体 line_height=16K、墨迹中心守恒逐点校准（d32 的 y 偏移见 home 注释）。
+  提示行 5×7（font_hint_5x7）本身 1bpp crisp，白名单保留不换。
+  新字体资产走 `scripts/generate_unifont_glyphs.py` 确定性抽取（码点集最小化、
+  来源+许可+校验和入库 assets/unifont/）；铺开批次与验收见工单 47 Comments。
 - **分区**：`partitions/v2/16m.csv` app 槽 6MiB，v1.2 时基线 ~4.85MiB（余量 18%）。
 - **页面语义不变量**（工单 50 教训）：合并/重命名页面或改变其语义（如 43 起主页即对话页）时，
   必须审计所有依赖该语义的策略（`ChatFlowPolicy` 自动进入/回弹判定、nav 别名、LRU 驻留等）——

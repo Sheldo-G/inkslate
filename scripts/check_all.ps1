@@ -35,10 +35,39 @@ foreach ($v in 'LC_CTYPE', 'LC_ALL', 'LANG', 'TMPDIR') {
         Remove-Item "Env:$v"
     }
 }
+# 3) 其余 locale 变量兜底清除（2026-12-20 用户现场复发：as.exe 无法创建 cc*.o 而上四变量均未设置
+#    ⇒ 触发源不止四个；部分工具链读其它 LC_ 类目 / LANGUAGE 切 UTF-8，全清）
+Get-ChildItem Env: | Where-Object { $_.Name -like 'LC_*' -or $_.Name -eq 'LANGUAGE' } | ForEach-Object {
+    Write-Host "[WARN] 检测到 locale 环境变量 $($_.Name)=[$($_.Value)]，已清除" -ForegroundColor Yellow
+    Remove-Item "Env:$($_.Name)"
+}
+# 4) IDF export 残留自愈：IDF 环境内 host/sim 段会因工具链 DLL entry-point 冲突误报 0xC0000139
+#    （Phase D 与工单 49 两次实证）——非 -WithDeviceBuild 时剥离 IDF_PATH/IDF_TOOLS_PATH 下的 PATH 条目，
+#    不再依赖"必须换 clean shell"的人工纪律。
+if (-not $WithDeviceBuild -and ($env:IDF_PATH -or $env:IDF_TOOLS_PATH)) {
+    $dropRoots = @($env:IDF_PATH, $env:IDF_TOOLS_PATH) | Where-Object { $_ }
+    $env:PATH = (($env:PATH -split ';') | Where-Object {
+        $p = $_; $p -and -not ($dropRoots | Where-Object { $p.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) })
+    }) -join ';'
+    Write-Host "[WARN] 检测到 IDF export 环境（非 -WithDeviceBuild），已剥离 IDF PATH 条目（避免宿主段 DLL 冲突）" -ForegroundColor Yellow
+}
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $boardDir = Join-Path $repoRoot 'main\boards\waveshare-s3-rlcd-4.2'
-$logDir = Join-Path $env:TEMP 'rlcd_check_all'
+$origTemp = $env:TEMP
+# 5) ASCII 临时目录（根治）：中文用户名 TEMP 一旦遇上任何 UTF-8 locale 触发源，MinGW as/g++ 便无法
+#    创建 cc*.o（工单 36 与 2026-12-20 两次现场同款）——TMP/TEMP 统一改指 C:\Users\Public（纯 ASCII），
+#    工具链临时文件不再经过用户名路径；日志仍落原 %TEMP%（pwsh 读写中文路径无碍，文档约定不变）。
+$asciiTmp = Join-Path $env:PUBLIC 'rlcd_check_tmp'
+New-Item -ItemType Directory -Force -Path $asciiTmp | Out-Null
+$env:TMP = $asciiTmp
+$env:TEMP = $asciiTmp
+# 6) 工具链解析探测：g++ 命中路径含非 ASCII 即告警（工单 36 另一风险因子：中文路径下安装工具链）
+$gppCmd = Get-Command g++ -ErrorAction SilentlyContinue
+if ($gppCmd -and ($gppCmd.Source -match '[^\x20-\x7E]')) {
+    Write-Host "[WARN] g++ 解析路径含非 ASCII：$($gppCmd.Source)（编码故障风险，建议迁纯 ASCII 路径）" -ForegroundColor Yellow
+}
+$logDir = Join-Path $origTemp 'rlcd_check_all'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $psExe = (Get-Process -Id $PID).Path
 $results = [System.Collections.Generic.List[object]]::new()
@@ -161,7 +190,19 @@ $results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 $failed = @($results | Where-Object { $_.状态 -eq 'FAIL' })
 $skipped = @($results | Where-Object { $_.状态 -eq 'SKIP' })
 if ($failed.Count -gt 0) {
-    Write-Host "存在失败段：$($failed.段 -join ', ') —— 详见 %TEMP%\rlcd_check_all\ 对应日志" -ForegroundColor Red
+    # 失败自动落环境诊断（2026-12-20 现场排查教训：触发源在用户会话里不可见，必须留证）
+    $diag = Join-Path $logDir 'diag.log'
+    @(
+        "== check_all 失败环境诊断 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') =="
+        "g++ : $((Get-Command g++ -ErrorAction SilentlyContinue).Source)"
+        "as  : $((Get-Command as -ErrorAction SilentlyContinue).Source)"
+        "git : $((Get-Command git -ErrorAction SilentlyContinue).Source)"
+        "pwsh: $psExe"
+        "origTEMP: $origTemp | asciiTEMP: $env:TEMP"
+        "locale vars: $((Get-ChildItem Env: | Where-Object { $_.Name -match '^(LC_|LANG|LANGUAGE|TMPDIR)' } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; ')"
+        "PATH top 10: $(($env:PATH -split ';' | Select-Object -First 10) -join ' | ')"
+    ) | Set-Content -Path $diag -Encoding UTF8
+    Write-Host "存在失败段：$($failed.段 -join ', ') —— 详见 %TEMP%\rlcd_check_all\ 对应日志与 diag.log（环境诊断）" -ForegroundColor Red
     exit 1
 }
 $skipNote = if ($skipped.Count -gt 0) { "（跳过 $($skipped.Count) 段：$($skipped.段 -join ', ')）" } else { '' }

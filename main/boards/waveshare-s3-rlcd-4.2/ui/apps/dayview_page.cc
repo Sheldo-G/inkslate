@@ -1,5 +1,5 @@
 // 日视图页实现（工单 41）。布局/键位/刷新策略契约见 dayview_page.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4 + font_hint_5x7（提示行，工单 35 先例），
+// 字体复用固件已链接的 font_uni16_global + font_hint_5x7（提示行，工单 35 先例），
 // 体积零增长。内存纪律沿工单 25：静态视觉属性全部烘入编译期 const 样式
 // （.rodata，零堆零 .bss），控件一次建齐零创建销毁；仅块池 20 个 label 携带
 // 位置/尺寸本地属性（布局随日程动，无法烘死；上限 20 × ~64B，预算见工单 41）。
@@ -9,7 +9,7 @@
 
 #include "lunar/lunar_calendar.h"
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B2
 LV_FONT_DECLARE(font_hint_5x7);
 
 namespace rlcd_ui {
@@ -84,7 +84,8 @@ const lv_style_t* const kSepBandStyles[2] = {&kStSepBand_0, &kStSepBand_1};
         {.prop = LV_STYLE_Y, .value = {.num = kAllDayY0 + (IDX)*kAllDayRowH}},\
         {.prop = LV_STYLE_WIDTH, .value = {.num = 384}},                      \
         {.prop = LV_STYLE_HEIGHT, .value = {.num = kAllDayRowH}},             \
-        {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},     \
+        {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},   \
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 2}},     \
         {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = kWhite}},            \
         {.prop = LV_STYLE_BG_OPA, .value = {.num = LV_OPA_TRANSP}},           \
         {.prop = LV_STYLE_BORDER_WIDTH, .value = {.num = 0}},                 \
@@ -146,7 +147,8 @@ LV_STYLE_CONST_INIT(kStContent, kContentProps);
         {.prop = LV_STYLE_Y, .value = {.num = (H) * DayViewModel::kHourH}},   \
         {.prop = LV_STYLE_WIDTH, .value = {.num = 400}},                      \
         {.prop = LV_STYLE_HEIGHT, .value = {.num = DayViewModel::kHourH}},    \
-        {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},     \
+        {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},   \
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 2}},     \
         {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = kWhite}},            \
         {.prop = LV_STYLE_BG_OPA, .value = {.num = LV_OPA_TRANSP}},           \
         {.prop = LV_STYLE_BORDER_WIDTH, .value = {.num = 1}},                 \
@@ -195,14 +197,14 @@ const lv_style_t* const kHourStyles[24] = {
 // ---- 日程块视觉态 ×2：普通（黑底白框白字）/ 1 小时内开始反白（白底黑字，
 // spec 用户故事 27 语义，判定复用 CalendarModel::IsImminent）----
 #define RLCD_DAYVIEW_BLOCK_PROPS(TEXT_COLOR, BG_COLOR, BORDER_W)              \
-    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},         \
+    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},       \
     {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = TEXT_COLOR}},            \
     {.prop = LV_STYLE_BG_OPA, .value = {.num = LV_OPA_COVER}},                \
     {.prop = LV_STYLE_BG_COLOR, .value = {.color = BG_COLOR}},                \
     {.prop = LV_STYLE_BORDER_WIDTH, .value = {.num = BORDER_W}},              \
     {.prop = LV_STYLE_BORDER_COLOR, .value = {.color = kWhite}},              \
     {.prop = LV_STYLE_RADIUS, .value = {.num = 2}},                           \
-    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 1}},                          \
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 3}},                          \
     {.prop = LV_STYLE_PAD_BOTTOM, .value = {.num = 0}},                       \
     {.prop = LV_STYLE_PAD_LEFT, .value = {.num = 4}},                         \
     {.prop = LV_STYLE_PAD_RIGHT, .value = {.num = 2}}
@@ -223,14 +225,14 @@ const lv_style_const_prop_t kNowChipProps[] = {
     {.prop = LV_STYLE_X, .value = {.num = 0}},
     {.prop = LV_STYLE_WIDTH, .value = {.num = DayViewModel::kGutterW}},
     {.prop = LV_STYLE_HEIGHT, .value = {.num = 18}},
-    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},
+    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},
     {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = kBlack}},
     {.prop = LV_STYLE_TEXT_ALIGN, .value = {.num = LV_TEXT_ALIGN_CENTER}},
     {.prop = LV_STYLE_BG_OPA, .value = {.num = LV_OPA_COVER}},
     {.prop = LV_STYLE_BG_COLOR, .value = {.color = kWhite}},
     {.prop = LV_STYLE_BORDER_WIDTH, .value = {.num = 0}},
     {.prop = LV_STYLE_RADIUS, .value = {.num = 2}},
-    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 0}},
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 2}},
     {.prop = LV_STYLE_PAD_BOTTOM, .value = {.num = 0}},
     {.prop = LV_STYLE_PAD_LEFT, .value = {.num = 0}},
     {.prop = LV_STYLE_PAD_RIGHT, .value = {.num = 0}},

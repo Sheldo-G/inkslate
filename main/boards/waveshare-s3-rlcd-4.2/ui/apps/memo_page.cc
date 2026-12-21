@@ -10,7 +10,7 @@
 
 #include "ui/apps/memo_model.h"
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -55,7 +55,7 @@ void MemoPage::Build(lv_obj_t* parent) {
     // 8 行全量列表（kMaxItems 上限 = 行数上限，零滚动窗口逻辑）
     for (size_t i = 0; i < kVisibleRows; ++i) {
         lv_obj_t* row = lv_label_create(root_);
-        lv_obj_set_style_text_font(row, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(row, &font_uni16_global, 0);
         lv_obj_set_style_text_color(row, lv_color_white(), 0);
         lv_obj_set_size(row, 384, kRowH - 4);
         lv_obj_set_pos(row, 8, kRowY0 + static_cast<int>(i) * kRowH);
@@ -71,7 +71,7 @@ void MemoPage::Build(lv_obj_t* parent) {
 
     // 空态引导（两键打不了字：新增走语音/Web）
     empty_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(empty_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(empty_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(empty_label_, lv_color_white(), 0);
     lv_obj_set_size(empty_label_, 384, 64);
     lv_obj_set_pos(empty_label_, 8, 90);
@@ -82,7 +82,7 @@ void MemoPage::Build(lv_obj_t* parent) {
 
     // 状态行（待删提示 / 操作结果文案）
     status_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_white(), 0);
     lv_obj_set_size(status_label_, 384, 20);
     lv_obj_set_pos(status_label_, 8, 240);

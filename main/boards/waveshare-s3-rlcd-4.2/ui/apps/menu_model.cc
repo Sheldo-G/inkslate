@@ -43,7 +43,7 @@ const MenuModel::Slot MenuModel::kSlots[] = {
 // - listdemo：列表删除节奏演示页（工单 43 决策：备忘 App 顶替其菜单位置；
 //   保留注册，框架渲染测试仍用）。
 // 保持 12 条：网格排布 4×3 单页不翻页（工单 35 视觉验收基线）。
-const char* const kMenuHiddenIds[] = {"dayview", "chat", "listdemo"};
+const char* const kMenuHiddenIds[] = {"dayview", "listdemo"};  // 47 R3：chat 页拆除除名
 
 bool MenuModel::IsMenuHidden(const std::string& page_id) {
     for (const char* id : kMenuHiddenIds) {

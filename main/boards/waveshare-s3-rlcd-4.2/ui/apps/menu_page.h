@@ -43,7 +43,7 @@ namespace rlcd_ui {
 // 图标资产（scripts/generate_menu_icons.py 生成，A8 二值掩模）：大 64×64 配滑动
 // 排布、小 32×32 配网格排布；渲染色经 image_recolor 样式（选中反白卡=黑、常态=白、
 // 置灰=黑），一套资产两色复用（lv_draw_sw_img.c A8 快速路径 blend color=recolor）。
-// 字体复用固件已链接的 font_puhui_16_4（状态栏/卡片文字）+ 自制 font_hint_5x7
+// 字体复用固件已链接的 font_uni16_global（状态栏/卡片文字）+ 自制 font_hint_5x7
 // （scripts/generate_hint_font.py，提示行单像素笔画）。
 //
 // SRAM 预算（工单 19 硬指标：minimal internal ≥20KB）：LVGL 小对象在

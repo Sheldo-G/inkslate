@@ -15,7 +15,7 @@
 //
 // 字体全部复用固件中已链接的字体（体积零增长）：
 // - alibaba_puhui_48：ASCII（板级 assets，天气站大字钟同款）
-// - font_puhui_16_4：常用汉字全量（xiaozhi-fonts，AI 对话区同款）
+// - font_uni16_global：GB2312 一级∪UI 补字（工单 47 全局资产）
 #include "ui/apps/hello_page.h"
 
 #include <cstdio>
@@ -24,7 +24,7 @@
 
 // 声明固件中已存在的字体（不新增字体链接 = 固件体积零增长）
 LV_FONT_DECLARE(alibaba_puhui_48);
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -73,7 +73,7 @@ void HelloPage::Build(lv_obj_t* parent) {
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
 
     // 副标题（汉字，16px）
-    lv_obj_t* subtitle = MakeLabel(root_, &font_puhui_16_4, lv_color_white(),
+    lv_obj_t* subtitle = MakeLabel(root_, &font_uni16_global, lv_color_white(),
                                    0, 74, "页面框架示范 · 工单 02");
     lv_obj_align(subtitle, LV_ALIGN_TOP_MID, 0, 74);
 
@@ -89,15 +89,15 @@ void HelloPage::Build(lv_obj_t* parent) {
     lv_obj_set_style_pad_all(card, 8, 0);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
-    counter_label_ = MakeLabel(card, &font_puhui_16_4, lv_color_black(), 8, 6, "计数: 0");
-    last_key_label_ = MakeLabel(card, &font_puhui_16_4, lv_color_black(), 8, 36, "按键: 无");
-    uptime_label_ = MakeLabel(card, &font_puhui_16_4, lv_color_black(), 8, 66, "开机: - 秒");
+    counter_label_ = MakeLabel(card, &font_uni16_global, lv_color_black(), 8, 6, "计数: 0");
+    last_key_label_ = MakeLabel(card, &font_uni16_global, lv_color_black(), 8, 36, "按键: 无");
+    uptime_label_ = MakeLabel(card, &font_uni16_global, lv_color_black(), 8, 66, "开机: - 秒");
 
     // 底部键位提示（两行）
-    lv_obj_t* hint1 = MakeLabel(root_, &font_puhui_16_4, lv_color_white(), 0, 228,
+    lv_obj_t* hint1 = MakeLabel(root_, &font_uni16_global, lv_color_white(), 0, 228,
                                 "BOOT短按+1  KEY短按-1  BOOT长按返回");
     lv_obj_align(hint1, LV_ALIGN_TOP_MID, 0, 228);
-    lv_obj_t* hint2 = MakeLabel(root_, &font_puhui_16_4, lv_color_white(), 0, 254,
+    lv_obj_t* hint2 = MakeLabel(root_, &font_uni16_global, lv_color_white(), 0, 254,
                                 "BOOT双击=AI对话  KEY双击=预留");
     lv_obj_align(hint2, LV_ALIGN_TOP_MID, 0, 254);
 

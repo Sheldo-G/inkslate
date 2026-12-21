@@ -1366,7 +1366,7 @@ void TestPomodoroCardStatus() {
     auto idle = MakeSnap(PomodoroState::kIdle, 0, 0, 25, true);
     CHECK_EQ_str(PomodoroModel::CardStatus(idle, true, true).c_str(), "AI 对话中…");
     CHECK_EQ_str(PomodoroModel::CardStatus(idle, true, false).c_str(),
-                 "说「开始番茄钟」启动，或长按KEY直接开始");
+                 "说「开始番茄钟」启动，或长按KEY");
 }
 
 void TestPomodoroInfoText() {
@@ -2988,7 +2988,8 @@ void TestMenuModelHiddenDayview() {
     // screen）但菜单不追加——保持 12 条（9 槽位 + hello/memo/webcfg），
     // 网格排布 4×3 单页不翻页。
     CHECK(MenuModel::IsMenuHidden("dayview"));
-    CHECK(MenuModel::IsMenuHidden("chat"));
+    // 47 R3：chat 页拆除——隐藏名单除名（页本身已不在注册表）
+    CHECK(!MenuModel::IsMenuHidden("chat"));
     CHECK(MenuModel::IsMenuHidden("listdemo"));
     CHECK(!MenuModel::IsMenuHidden("hello"));
     CHECK(!MenuModel::IsMenuHidden("memo"));
@@ -6104,7 +6105,7 @@ void TestWeatherMetricCells() {
 }
 
 // 主页时钟带文案：日出日落行终选 = Unifont 箭头文字形态（工单 48 R2 用户批注：
-// 候选①布局 + 日出落改文字；↑/↓ = font_wc_uni16 增补字形，1bpp 逐像素精确）
+// 候选①布局 + 日出落改文字；↑/↓ = font_uni16_global 增补字形，1bpp 逐像素精确）
 void TestHomeClockSunFields() {
     using namespace rlcd_ui;
     struct tm t {};

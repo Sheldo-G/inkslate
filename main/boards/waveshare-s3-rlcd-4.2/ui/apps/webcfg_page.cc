@@ -1,10 +1,10 @@
 // Web 配置框架页实现（工单 08）。布局/键位契约见 webcfg_page.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4（体积零增长，与 settings/menu 同款）。
+// 字体复用固件已链接的 font_uni16_global（体积零增长，与 settings/menu 同款）。
 #include "ui/apps/webcfg_page.h"
 
 #include <cstdio>
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B2
 
 namespace rlcd_ui {
 namespace {
@@ -43,9 +43,9 @@ void WebConfigPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 
     title_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(title_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(title_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(title_label_, lv_color_white(), 0);
-    lv_obj_set_pos(title_label_, 30, 28);  // 工单 46：让位反色状态栏（y0..23）
+    lv_obj_set_pos(title_label_, 30, 30);  // 47 R1 行高栅格 y+2  // 工单 46：让位反色状态栏（y0..23）
     lv_label_set_text(title_label_, "Web 配置页");
 
     // QR 白底静区 + 二维码（LV_USE_QRCODE 未开的构建优雅降级：只留白底框）
@@ -67,13 +67,13 @@ void WebConfigPage::Build(lv_obj_t* parent) {
 
     // 右列：访问地址 / URL / 状态 / 倒计时 / 脚注
     url_caption_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(url_caption_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(url_caption_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(url_caption_label_, lv_color_white(), 0);
-    lv_obj_set_pos(url_caption_label_, kRightX, 56);
+    lv_obj_set_pos(url_caption_label_, kRightX, 58);  // 47 R1 y+2
     lv_label_set_text(url_caption_label_, "手机扫码 / 浏览器打开：");
 
     url_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(url_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(url_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(url_label_, lv_color_white(), 0);
     lv_obj_set_size(url_label_, 190, 48);
     lv_obj_set_pos(url_label_, kRightX, 80);
@@ -81,19 +81,19 @@ void WebConfigPage::Build(lv_obj_t* parent) {
     lv_label_set_text(url_label_, "");
 
     status_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_white(), 0);
-    lv_obj_set_pos(status_label_, kRightX, 136);
+    lv_obj_set_pos(status_label_, kRightX, 138);  // 47 R1 y+2
     lv_label_set_text(status_label_, "");
 
     remain_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(remain_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(remain_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(remain_label_, lv_color_white(), 0);
-    lv_obj_set_pos(remain_label_, kRightX, 162);
+    lv_obj_set_pos(remain_label_, kRightX, 164);  // 47 R1 y+2
     lv_label_set_text(remain_label_, "");
 
     note_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(note_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(note_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(note_label_, lv_color_white(), 0);
     lv_obj_set_size(note_label_, 190, 48);
     lv_obj_set_pos(note_label_, kRightX, 188);

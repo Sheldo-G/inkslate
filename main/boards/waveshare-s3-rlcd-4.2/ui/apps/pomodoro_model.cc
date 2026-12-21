@@ -80,7 +80,7 @@ std::string PomodoroModel::CardStatus(const PomodoroSnapshot& snap, bool noise_a
         case PomodoroState::kIdle:
         default:
             if (chat_active) return "AI 对话中…";
-            return "说「开始番茄钟」启动，或长按KEY直接开始";
+            return "说「开始番茄钟」启动，或长按KEY";  // 47 R2 B4 审视：修剪孤行换行
     }
 }
 

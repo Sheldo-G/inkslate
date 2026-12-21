@@ -137,8 +137,8 @@ struct HomeGeometry {
     static constexpr int kSunW = 110;
     static constexpr int kWeatherY = 14;       // 48px 反色图标（右区行1）
     static constexpr int kWeatherIconX = 200;
-    static constexpr int kTempX = 255;         // 温度 chip（16px ×2 变换，只含温度）
-    static constexpr int kTempY = 20;
+    static constexpr int kTempX = 255;         // 温度 chip（47 R2 原生 32px 变体，只含温度）
+    static constexpr int kTempY = 22;          // 47 R2 行高栅格 +2（旧 ×2 变换墨迹守恒）
     static constexpr int kPhenX = 322;         // 现象中文 label（工单 53 R2 固化：行1 chip
     static constexpr int kPhenY = 28;          // 右侧让位位；内容数据；3×3 格阵腾出行3）
     static constexpr int kPhenW = 70;

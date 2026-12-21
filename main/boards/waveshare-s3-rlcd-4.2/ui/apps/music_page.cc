@@ -3,7 +3,7 @@
 // "工单 15" 节，渲染快照断言见 sim/tests/test_sim_render.cc）。
 //
 // 字体复用固件已链接的字体（体积零增长）：
-// - font_puhui_16_4：全部中文（hello/listdemo/settings 同款）
+// - font_uni16_global：GB2312 一级∪UI 补字（工单 47 全局资产）
 // - alibaba_puhui_48：本地播放视图的已播时长数字（hello/weather 页同款）
 #include "ui/apps/music_page.h"
 
@@ -11,7 +11,7 @@
 #include <cstring>
 
 LV_FONT_DECLARE(alibaba_puhui_48);
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -35,7 +35,7 @@ lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, lv_color_t color,
 }
 
 lv_obj_t* MakeCenterLine(lv_obj_t* parent, int y, const char* text) {
-    lv_obj_t* label = MakeLabel(parent, &font_puhui_16_4, lv_color_white(), text);
+    lv_obj_t* label = MakeLabel(parent, &font_uni16_global, lv_color_white(), text);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(label, kScrW);
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
@@ -110,7 +110,7 @@ void MusicPage::Build(lv_obj_t* parent) {
     list_view_ = MakeView(root_);
     for (int i = 0; i < kMaxRows; ++i) {
         lv_obj_t* label = lv_label_create(list_view_);
-        lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(label, &font_uni16_global, 0);
         lv_obj_set_size(label, kRowW, kRowH);
         lv_obj_set_pos(label, kPad, kRowY0 + (kRowH + kRowGap) * i);
         lv_obj_set_style_pad_hor(label, 6, 0);
@@ -128,24 +128,24 @@ void MusicPage::Build(lv_obj_t* parent) {
 
     // ===== ② 本地播放视图 =====
     local_view_ = MakeView(root_);
-    local_name_label_ = MakeLabel(local_view_, &font_puhui_16_4, lv_color_white(), "");
+    local_name_label_ = MakeLabel(local_view_, &font_uni16_global, lv_color_white(), "");
     lv_obj_set_size(local_name_label_, kRowW, 24);
     lv_obj_set_pos(local_name_label_, kPad, 44);
     lv_label_set_long_mode(local_name_label_, LV_LABEL_LONG_DOT);
     local_pos_label_ = MakeLabel(local_view_, &alibaba_puhui_48, lv_color_white(), "00:00");
     lv_obj_align(local_pos_label_, LV_ALIGN_TOP_LEFT, 56, 76);
-    local_dur_label_ = MakeLabel(local_view_, &font_puhui_16_4, lv_color_white(), "/ --:--");
+    local_dur_label_ = MakeLabel(local_view_, &font_uni16_global, lv_color_white(), "/ --:--");
     lv_obj_align(local_dur_label_, LV_ALIGN_TOP_LEFT, 244, 104);
     local_bar_ = MakeProgressBar(local_view_, 32, 146, 336);
     local_state_label_ = MakeCenterLine(local_view_, 170, "");
 
     // ===== ③ 推流歌词视图 =====
     stream_view_ = MakeView(root_);
-    stream_title_label_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_white(), "");
+    stream_title_label_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_white(), "");
     lv_obj_set_size(stream_title_label_, kRowW, 22);
     lv_obj_set_pos(stream_title_label_, kPad, 36);
     lv_label_set_long_mode(stream_title_label_, LV_LABEL_LONG_DOT);
-    stream_artist_label_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_white(), "");
+    stream_artist_label_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_white(), "");
     lv_obj_set_size(stream_artist_label_, kRowW, 22);
     lv_obj_set_pos(stream_artist_label_, kPad, 60);
     lv_label_set_long_mode(stream_artist_label_, LV_LABEL_LONG_DOT);
@@ -157,12 +157,12 @@ void MusicPage::Build(lv_obj_t* parent) {
     lv_obj_set_style_border_width(sep, 0, 0);
     lv_obj_set_style_radius(sep, 0, 0);
     lv_obj_remove_flag(sep, LV_OBJ_FLAG_SCROLLABLE);
-    stream_lyric_prev_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_white(), "");
+    stream_lyric_prev_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_white(), "");
     lv_obj_set_size(stream_lyric_prev_, kRowW, 24);
     lv_obj_set_pos(stream_lyric_prev_, kPad, 96);
     lv_label_set_long_mode(stream_lyric_prev_, LV_LABEL_LONG_DOT);
     // 当前句反白条（1-bit 屏"醒目"语义 = 白底黑字，与选中行/今天格同款）
-    stream_lyric_cur_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_black(), "");
+    stream_lyric_cur_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_black(), "");
     lv_obj_set_size(stream_lyric_cur_, kScrW, 30);
     lv_obj_set_pos(stream_lyric_cur_, 0, 122);
     lv_obj_set_style_bg_color(stream_lyric_cur_, lv_color_white(), 0);
@@ -171,12 +171,12 @@ void MusicPage::Build(lv_obj_t* parent) {
     lv_obj_set_style_pad_ver(stream_lyric_cur_, 5, 0);
     lv_obj_set_style_radius(stream_lyric_cur_, 0, 0);
     lv_label_set_long_mode(stream_lyric_cur_, LV_LABEL_LONG_DOT);
-    stream_lyric_next_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_white(), "");
+    stream_lyric_next_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_white(), "");
     lv_obj_set_size(stream_lyric_next_, kRowW, 24);
     lv_obj_set_pos(stream_lyric_next_, kPad, 156);
     lv_label_set_long_mode(stream_lyric_next_, LV_LABEL_LONG_DOT);
     stream_bar_ = MakeProgressBar(stream_view_, kPad, 192, 250);
-    stream_time_label_ = MakeLabel(stream_view_, &font_puhui_16_4, lv_color_white(), "00:00");
+    stream_time_label_ = MakeLabel(stream_view_, &font_uni16_global, lv_color_white(), "00:00");
     lv_obj_set_pos(stream_time_label_, 276, 190);
     stream_status_label_ = MakeCenterLine(stream_view_, 244, "AI 推流播放中");
 

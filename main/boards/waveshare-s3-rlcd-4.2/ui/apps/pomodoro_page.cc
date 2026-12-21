@@ -4,14 +4,14 @@
 //
 // 字体复用固件已链接的字体（体积零增长）：
 // - alibaba_black_64：倒计时数字（旧番茄钟页同款，symbols 0-9 : -）
-// - font_puhui_16_4：常用汉字全量（hello/listdemo/menu 同款）
+// - font_uni16_global：GB2312 一级∪UI 补字（工单 47 全局资产）
 #include "ui/apps/pomodoro_page.h"
 
 #include <cstdio>
 #include <cstring>
 
 LV_FONT_DECLARE(alibaba_black_64);
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -43,7 +43,7 @@ lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, lv_color_t color,
 
 // 居中整行标签（状态行/信息行/键位提示同款）
 lv_obj_t* MakeCenterLine(lv_obj_t* parent, int y, const char* text) {
-    lv_obj_t* label = MakeLabel(parent, &font_puhui_16_4, lv_color_white(), text);
+    lv_obj_t* label = MakeLabel(parent, &font_uni16_global, lv_color_white(), text);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(label, kScrW);
     lv_obj_align(label, LV_ALIGN_TOP_MID, 0, y);
@@ -116,7 +116,7 @@ void PomodoroPage::Build(lv_obj_t* parent) {
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_clip_corner(card, true, 0);
 
-    card_emotion_label_ = MakeLabel(card, &font_puhui_16_4, lv_color_black(), "待命");
+    card_emotion_label_ = MakeLabel(card, &font_uni16_global, lv_color_black(), "待命");
     lv_obj_set_style_text_align(card_emotion_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(card_emotion_label_, kCardEmotionW);
     lv_label_set_long_mode(card_emotion_label_, LV_LABEL_LONG_WRAP);
@@ -131,7 +131,7 @@ void PomodoroPage::Build(lv_obj_t* parent) {
     lv_obj_align(divider, LV_ALIGN_LEFT_MID, kCardEmotionW + 10, 0);
     lv_obj_remove_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
 
-    card_status_label_ = MakeLabel(card, &font_puhui_16_4, lv_color_black(), "");
+    card_status_label_ = MakeLabel(card, &font_uni16_global, lv_color_black(), "");
     lv_obj_set_width(card_status_label_, kCardW - kCardEmotionW - 30);
     lv_label_set_long_mode(card_status_label_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(card_status_label_, 3, 0);

@@ -1,5 +1,9 @@
 // 设置页实现（工单 07）。布局/键位/生效路径契约见 settings_page.h 头注释。
-// 字体复用固件已链接的 font_puhui_16_4（体积零增长，与 hello/listdemo/menu 同款）。
+// 工单 47 R0 试点页：全文本换 GNU Unifont 16 子集 1bpp 字体 font_uni16_set
+// （ASCII+增补+设置页 CJK 闭集 114 字；47 R3 B6 起缺字回退链收尾 NULL——lv_font.c
+// 回退链源码核实；assets/unifont/README.md 许可与来源）。行高栅格规则（票 47
+// 决策 d）：16px 交换 label h=16、y+2 保墨迹中心（PuHui line20/base5 墨迹中心
+// ≈ y+10 vs Unifont line16/base0 ≈ y+8）。
 #include "ui/apps/settings_page.h"
 
 #include <cstdio>
@@ -8,7 +12,7 @@
 
 #include "ui/apps/webcfg_page.h"  // textcfg 动作跳转目标（工单 08）
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R1：闭集资产退役，换全局 3500 资产
 
 namespace rlcd_ui {
 namespace {
@@ -41,19 +45,19 @@ void SettingsPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 
     title_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(title_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(title_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(title_label_, lv_color_white(), 0);
-    lv_obj_set_pos(title_label_, 30, 28);  // 工单 46：让位反色状态栏（y0..23）
+    lv_obj_set_pos(title_label_, 30, 30);  // 工单 46 让位 + 47 R0 行高栅格 y+2
     lv_label_set_text(title_label_, "设置");
 
     // 标题右侧时钟：时区/小时制修改的即时可视反馈（1Hz OnRedraw 刷新，变化才写）。
     // 工单 46：保留本页专属时钟——它反映 hour_format(12/24) 设置，是工单 07 的即时
     // 反馈面（chrome 状态栏左区恒 24h，两者互补：栏=绝对时间基准，此处=用户小时制）。
     clock_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(clock_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(clock_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(clock_label_, lv_color_white(), 0);
-    lv_obj_set_size(clock_label_, 120, 20);
-    lv_obj_set_pos(clock_label_, 270, 28);
+    lv_obj_set_size(clock_label_, 120, 16);
+    lv_obj_set_pos(clock_label_, 270, 30);
     lv_obj_set_style_text_align(clock_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_text(clock_label_, "");
 
@@ -70,28 +74,28 @@ void SettingsPage::Build(lv_obj_t* parent) {
         row_objs_[i] = row;
 
         lv_obj_t* name = lv_label_create(row);
-        lv_obj_set_style_text_font(name, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(name, &font_uni16_global, 0);
         lv_obj_set_style_text_color(name, lv_color_white(), 0);
-        lv_obj_set_size(name, 170, 22);
-        lv_obj_set_pos(name, 8, 2);
+        lv_obj_set_size(name, 170, 16);
+        lv_obj_set_pos(name, 8, 4);
         lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
         row_names_[i] = name;
 
         lv_obj_t* value = lv_label_create(row);
-        lv_obj_set_style_text_font(value, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(value, &font_uni16_global, 0);
         lv_obj_set_style_text_color(value, lv_color_white(), 0);
-        lv_obj_set_size(value, 150, 22);
-        lv_obj_set_pos(value, 182, 2);
+        lv_obj_set_size(value, 150, 16);
+        lv_obj_set_pos(value, 182, 4);
         lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(value, LV_LABEL_LONG_CLIP);
         row_values_[i] = value;
     }
 
     status_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_white(), 0);
-    lv_obj_set_size(status_label_, 380, 20);
-    lv_obj_set_pos(status_label_, 10, 244);  // 工单 46：列表下移后随之下移
+    lv_obj_set_size(status_label_, 380, 16);
+    lv_obj_set_pos(status_label_, 10, 246);  // 工单 46 下移 + 47 R0 行高栅格
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_CLIP);
     lv_label_set_text(status_label_, " ");
 
@@ -109,17 +113,17 @@ void SettingsPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(info_root_, LV_OBJ_FLAG_HIDDEN);
 
     info_title_label_ = lv_label_create(info_root_);
-    lv_obj_set_style_text_font(info_title_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(info_title_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(info_title_label_, lv_color_white(), 0);
-    lv_obj_set_pos(info_title_label_, 30, 30);  // 工单 46：让位反色状态栏
+    lv_obj_set_pos(info_title_label_, 30, 32);  // 工单 46 让位 + 47 R0 行高栅格 y+2
     lv_label_set_text(info_title_label_, "");
 
     for (int i = 0; i < kInfoLines; ++i) {
         lv_obj_t* line = lv_label_create(info_root_);
-        lv_obj_set_style_text_font(line, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(line, &font_uni16_global, 0);
         lv_obj_set_style_text_color(line, lv_color_white(), 0);
-        lv_obj_set_size(line, 360, 24);
-        lv_obj_set_pos(line, 20, 56 + 26 * i);  // 工单 46：整体下移让位状态栏
+        lv_obj_set_size(line, 360, 16);
+        lv_obj_set_pos(line, 20, 58 + 26 * i);  // 工单 46 下移 + 47 R0 行高栅格
         lv_label_set_long_mode(line, LV_LABEL_LONG_CLIP);
         lv_label_set_text(line, "");
         info_line_labels_[i] = line;

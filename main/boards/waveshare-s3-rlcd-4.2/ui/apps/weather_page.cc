@@ -5,7 +5,7 @@
 
 #include <cstdio>
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 LV_FONT_DECLARE(alibaba_puhui_48);
 LV_IMAGE_DECLARE(ui_img_weather_clear);
 LV_IMAGE_DECLARE(ui_img_weather_partly);
@@ -146,11 +146,11 @@ void WeatherPage::Build(lv_obj_t* parent) {
     lv_image_set_src(now_icon_img_, IconImage(WeatherIcon::kOvercast, true));
     temp_label_ = MakeBlackLabel(now_block_, kTempX, kTempY, 112, 52, &alibaba_puhui_48, false);
     status_label_ = MakeBlackLabel(now_block_, kStampX, kStampY, kStampW, 20,
-                                   &font_puhui_16_4, true);
+                                   &font_uni16_global, true);
     text_label_ = MakeBlackLabel(now_block_, kTextX, kTextY, kTextW, 20,
-                                 &font_puhui_16_4, false);
+                                 &font_uni16_global, false);
     feels_label_ = MakeBlackLabel(now_block_, kFeelsX, kFeelsY, kFeelsW, 20,
-                                  &font_puhui_16_4, false);
+                                  &font_uni16_global, false);
 
     // 工单 48 R2 终选：图标化指标格（湿度/UV/风/日出/日落；逐项缺数据逐项
     // 隐藏；顺序 = met_* 数组下标契约；label = icon + (+14,-3)）
@@ -165,7 +165,7 @@ void WeatherPage::Build(lv_obj_t* parent) {
             lv_obj_set_pos(met_icons_[i], kMetX[i], kMetY[i]);
             lv_obj_add_flag(met_icons_[i], LV_OBJ_FLAG_HIDDEN);
             met_labels_[i] = MakeBlackLabel(now_block_, kMetX[i] + 14, kMetY[i] - 3,
-                                            kMetW[i], 16, &font_puhui_16_4, false);
+                                            kMetW[i], 16, &font_uni16_global, false);
             lv_obj_add_flag(met_labels_[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -173,21 +173,22 @@ void WeatherPage::Build(lv_obj_t* parent) {
     // ---- ② 5 列预报（星期/图标/高低温合并行/现象文案）----
     for (int i = 0; i < kCols; ++i) {
         const int x0 = i * kColW;
-        day_labels_[i] = MakeLabel(root_, x0, kDayY, kColW, 16, &font_puhui_16_4, false, true);
+        day_labels_[i] = MakeLabel(root_, x0, kDayY, kColW, 16, &font_uni16_global, false, true);
         col_icon_imgs_[i] = MakeIcon(root_, x0 + (kColW - kIconSize) / 2, kColIconY);
         lv_image_set_src(col_icon_imgs_[i], IconImage(WeatherIcon::kOvercast, false));
-        temps_labels_[i] = MakeLabel(root_, x0, kTempsY, kColW, 17, &font_puhui_16_4, false, true);
-        ft_labels_[i] = MakeLabel(root_, x0, kFtY, kColW, 17, &font_puhui_16_4, false, true);
+        temps_labels_[i] =
+            MakeLabel(root_, x0, kTempsY, kColW, 17, &font_uni16_global, false, true);
+        ft_labels_[i] = MakeLabel(root_, x0, kFtY, kColW, 17, &font_uni16_global, false, true);
     }
 
     // ---- ③ 24h 折线图区（HourChart 组件；无数据自动隐藏；绘图区 52px）----
     chart_.Build(root_, kChartX, kChartY, kChartW, kChartH);
 
     // ---- 引导/降级模式（居中四行）----
-    guide_title_ = MakeLabel(root_, 0, 110, 400, 26, &font_puhui_16_4, false, true);
-    guide_l1_ = MakeLabel(root_, 0, 150, 400, 20, &font_puhui_16_4, false, true);
-    guide_l2_ = MakeLabel(root_, 0, 174, 400, 20, &font_puhui_16_4, false, true);
-    guide_l3_ = MakeLabel(root_, 0, 198, 400, 20, &font_puhui_16_4, false, true);
+    guide_title_ = MakeLabel(root_, 0, 110, 400, 26, &font_uni16_global, false, true);
+    guide_l1_ = MakeLabel(root_, 0, 150, 400, 20, &font_uni16_global, false, true);
+    guide_l2_ = MakeLabel(root_, 0, 174, 400, 20, &font_uni16_global, false, true);
+    guide_l3_ = MakeLabel(root_, 0, 198, 400, 20, &font_uni16_global, false, true);
 
     SetMode(true);  // 初始引导态，OnEnter 首次刷新后按状态切换
 

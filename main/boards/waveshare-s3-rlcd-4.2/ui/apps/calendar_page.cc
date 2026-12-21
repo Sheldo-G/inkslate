@@ -1,6 +1,6 @@
 // 月历页实现（工单 10；工单 25 内存水位瘦身；工单 41 R2 用户驱动修订：
 // 农历完整格高 / 底部按键提示行 / 日程条按键开关两档几何）。布局/键位/刷新
-// 策略契约见 calendar_page.h 头注释。字体复用固件已链接的 font_puhui_16_4 +
+// 策略契约见 calendar_page.h 头注释。字体复用固件已链接的 font_uni16_global +
 // font_hint_5x7（提示行，工单 35/41 先例），体积零增长。
 //
 // ===== 工单 25 瘦身设计（目标：常驻 16.9KB → ~11KB，回收 ≥5KB）=====
@@ -19,7 +19,7 @@
 
 #include "ui/apps/dayview_page.h"  // 工单 41：KEY 长按跳转日视图（kPageId/SetTargetDate）
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B2：农历/节气/日程动态中文
 LV_FONT_DECLARE(font_hint_5x7);
 
 namespace rlcd_ui {
@@ -75,7 +75,7 @@ LV_STYLE_CONST_INIT(kStRoot, kRootProps);
     {.prop = LV_STYLE_Y, .value = {.num = kWeekdayY}},                      \
     {.prop = LV_STYLE_WIDTH, .value = {.num = kCellW}},                     \
     {.prop = LV_STYLE_HEIGHT, .value = {.num = 16}},                        \
-    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},       \
+    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},     \
     {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = kWhite}},              \
     {.prop = LV_STYLE_TEXT_ALIGN, .value = {.num = LV_TEXT_ALIGN_CENTER}}
 
@@ -145,7 +145,7 @@ const lv_style_t* const kRowStyles[12] = {
 // ---- 格子视觉态 ×2 档 ×4 态（工单 10 契约）：反白=白底黑字；高亮=2px 描边。
 //      态编码 bit0=今天反白，bit1=日程描边；档1 单行公历日垂直居中（pad_top 5）。
 #define RLCD_CALENDAR_CELL_PROPS(TIER, TEXT_COLOR, BG_OPA, BORDER_W, BORDER_C) \
-    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},       \
+    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},     \
     {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = TEXT_COLOR}},          \
     {.prop = LV_STYLE_TEXT_ALIGN, .value = {.num = LV_TEXT_ALIGN_CENTER}},  \
     {.prop = LV_STYLE_BG_OPA, .value = {.num = BG_OPA}},                    \
@@ -153,7 +153,7 @@ const lv_style_t* const kRowStyles[12] = {
     {.prop = LV_STYLE_BORDER_WIDTH, .value = {.num = BORDER_W}},            \
     {.prop = LV_STYLE_BORDER_COLOR, .value = {.color = BORDER_C}},          \
     {.prop = LV_STYLE_RADIUS, .value = {.num = 4}},                         \
-    {.prop = LV_STYLE_PAD_TOP, .value = {.num = (TIER) == 0 ? 0 : 5}},      \
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = (TIER) == 0 ? 3 : 6}},      \
     {.prop = LV_STYLE_PAD_BOTTOM, .value = {.num = 0}},                     \
     {.prop = LV_STYLE_PAD_LEFT, .value = {.num = 0}},                       \
     {.prop = LV_STYLE_PAD_RIGHT, .value = {.num = 0}},                      \
@@ -206,12 +206,12 @@ LV_STYLE_CONST_INIT(kStSep, kSepProps);
     {.prop = LV_STYLE_Y, .value = {.num = kBarY + (IDX) * kBarH}},          \
     {.prop = LV_STYLE_WIDTH, .value = {.num = 384}},                        \
     {.prop = LV_STYLE_HEIGHT, .value = {.num = kBarH}},                     \
-    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_puhui_16_4}},       \
+    {.prop = LV_STYLE_TEXT_FONT, .value = {.ptr = &font_uni16_global}},     \
     {.prop = LV_STYLE_TEXT_COLOR, .value = {.color = TEXT_COLOR}},          \
     {.prop = LV_STYLE_BG_OPA, .value = {.num = BG_OPA}},                    \
     {.prop = LV_STYLE_BG_COLOR, .value = {.color = kWhite}},                \
     {.prop = LV_STYLE_RADIUS, .value = {.num = 3}},                         \
-    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 0}},                        \
+    {.prop = LV_STYLE_PAD_TOP, .value = {.num = 2}},                        \
     {.prop = LV_STYLE_PAD_BOTTOM, .value = {.num = 0}},                     \
     {.prop = LV_STYLE_PAD_LEFT, .value = {.num = 6}},                       \
     {.prop = LV_STYLE_PAD_RIGHT, .value = {.num = 0}}

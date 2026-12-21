@@ -11,7 +11,7 @@
 
 #include "sim/core/mock_services.h"
 #include "ui/apps/calendar_page.h"
-#include "ui/apps/chat_page.h"
+#include "ui/apps/calendar_page.h"
 #include "ui/apps/dayview_page.h"
 #include "ui/apps/hello_page.h"
 #include "ui/apps/home_page.h"
@@ -90,7 +90,6 @@ public:
     rlcd_ui::MenuPage& menu() { return *menu_; }
     rlcd_ui::HomePage& home() { return *home_; }
     rlcd_ui::MemoPage& memo() { return *memo_; }
-    rlcd_ui::ChatPage& chat() { return *chat_; }
     rlcd_ui::HelloPage& hello() { return *hello_; }
     rlcd_ui::ListDemoPage& listdemo() { return *listdemo_; }
     rlcd_ui::MusicPage& music() { return *music_; }
@@ -139,7 +138,6 @@ private:
     std::unique_ptr<rlcd_ui::MenuPage> menu_;
     std::unique_ptr<rlcd_ui::HomePage> home_;
     std::unique_ptr<rlcd_ui::MemoPage> memo_;
-    std::unique_ptr<rlcd_ui::ChatPage> chat_;
     std::unique_ptr<rlcd_ui::HelloPage> hello_;
     std::unique_ptr<rlcd_ui::ListDemoPage> listdemo_;
     std::unique_ptr<rlcd_ui::MusicPage> music_;

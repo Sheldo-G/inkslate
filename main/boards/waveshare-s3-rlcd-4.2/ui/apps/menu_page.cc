@@ -23,7 +23,7 @@
 
 #include "ui/apps/home_model.h"  // WeekAbbr（全仓唯一星期表，pre-v1.2 清理轮去重）
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B2：菜单中文项名换 Unifont
 LV_FONT_DECLARE(font_hint_5x7);
 
 // 菜单图标（生成脚本产物，勿手改）：12 App + 通用兜底，各双尺寸
@@ -190,20 +190,20 @@ void MenuPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 
     // ===== 顶部常驻状态栏（工单 35：三区，全栏无中文） =====
-    sbar_left_ = MakeLabel(root_, lv_color_white(), "--:-- --- --", &font_puhui_16_4);
-    lv_obj_set_size(sbar_left_, 150, 20);
-    lv_obj_set_pos(sbar_left_, 6, 2);
+    sbar_left_ = MakeLabel(root_, lv_color_white(), "--:-- --- --", &font_uni16_global);
+    lv_obj_set_size(sbar_left_, 150, 16);
+    lv_obj_set_pos(sbar_left_, 6, 4);
     lv_label_set_long_mode(sbar_left_, LV_LABEL_LONG_CLIP);
 
-    sbar_mid_ = MakeLabel(root_, lv_color_white(), "--.-C --%", &font_puhui_16_4);
-    lv_obj_set_size(sbar_mid_, 150, 20);
-    lv_obj_set_pos(sbar_mid_, 125, 2);
+    sbar_mid_ = MakeLabel(root_, lv_color_white(), "--.-C --%", &font_uni16_global);
+    lv_obj_set_size(sbar_mid_, 150, 16);
+    lv_obj_set_pos(sbar_mid_, 125, 4);
     lv_obj_set_style_text_align(sbar_mid_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(sbar_mid_, LV_LABEL_LONG_CLIP);
 
-    sbar_right_ = MakeLabel(root_, lv_color_white(), "", &font_puhui_16_4);
-    lv_obj_set_size(sbar_right_, 64, 20);
-    lv_obj_set_pos(sbar_right_, 330, 2);
+    sbar_right_ = MakeLabel(root_, lv_color_white(), "", &font_uni16_global);
+    lv_obj_set_size(sbar_right_, 64, 16);
+    lv_obj_set_pos(sbar_right_, 330, 4);
     lv_obj_set_style_text_align(sbar_right_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_long_mode(sbar_right_, LV_LABEL_LONG_CLIP);
 
@@ -257,9 +257,9 @@ void MenuPage::Build(lv_obj_t* parent) {
     lv_obj_remove_flag(dot_capsule_, LV_OBJ_FLAG_SCROLLABLE);
 
     // 置灰拒绝提示行（16px，仅拒绝时出现；两排布共用位置）
-    status_label_ = MakeLabel(root_, lv_color_white(), " ", &font_puhui_16_4);
-    lv_obj_set_size(status_label_, 400, 18);
-    lv_obj_set_pos(status_label_, 0, kStatusY);
+    status_label_ = MakeLabel(root_, lv_color_white(), " ", &font_uni16_global);
+    lv_obj_set_size(status_label_, 400, 16);
+    lv_obj_set_pos(status_label_, 0, kStatusY + 2);  // 47 R1 行高栅格 y+2
     lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_CLIP);
 
@@ -450,14 +450,14 @@ void MenuPage::BuildSlideEntries() {
 
         // 下文字（16px CJK 字体，居中）
         refs.title = lv_label_create(refs.obj);
-        lv_obj_set_style_text_font(refs.title, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(refs.title, &font_uni16_global, 0);
         lv_obj_set_width(refs.title, kCardW - 16);
         lv_label_set_long_mode(refs.title, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_align(refs.title, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(refs.title, LV_ALIGN_CENTER, 0, 28);
 
         refs.sub = lv_label_create(refs.obj);
-        lv_obj_set_style_text_font(refs.sub, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(refs.sub, &font_uni16_global, 0);
         lv_label_set_text(refs.sub, "未上线");
         lv_obj_align(refs.sub, LV_ALIGN_BOTTOM_MID, 0, -31);
 

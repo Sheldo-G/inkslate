@@ -377,11 +377,11 @@ int Combo1Geometry::StatusTextY(bool chat_mode) {
 }
 
 int Combo1Geometry::EmotionTextY(bool chat_mode) {
-    return chat_mode ? CenterTop(true) + 44 : 0;
+    return chat_mode ? CenterTop(true) + 46 : 0;  // 47 R2 行高栅格 +2（Unifont 墨迹守恒）
 }
 
 int Combo1Geometry::TranscriptY(bool chat_mode) {
-    return chat_mode ? CenterTop(true) + 108 : 0;
+    return chat_mode ? CenterTop(true) + 110 : 0;  // 47 R2 行高栅格 +2
 }
 
 // ==================== 时钟带文案 ====================

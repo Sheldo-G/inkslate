@@ -3,7 +3,7 @@
 // 反色状态栏取样式基准 = 主菜单状态栏（menu_page.cc RefreshStatusBar，工单 35），
 // 配色整体反转（黑底白字 → 白底黑字）。三区数据同源、"文本变化才写"、电量 10s
 // 页面侧缓存、WiFi/电池图标档位变化才换 src——全部沿用主菜单已验证的刷新纪律。
-// 字体复用固件已链接的 font_puhui_16_4（状态栏）+ font_hint_5x7（提示行），体积零增长。
+// 字体复用固件已链接的 font_uni16_global（状态栏）+ font_hint_5x7（提示行），体积零增长。
 // 图标复用 assets/icons 既有 24×24 RGB565 黑-on-白资产（wifi/wifi_low/wifi_off +
 // battery_full/medium/low/charging），天然适配白底反色栏，无需 recolor。
 #include "ui/apps/page_chrome.h"
@@ -14,7 +14,7 @@
 
 #include "ui/apps/home_model.h"  // WeekAbbr（全仓唯一星期表，pre-v1.2 清理轮去重）
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B1：Unifont 全局资产
 LV_FONT_DECLARE(font_hint_5x7);
 
 // WiFi 三态图标（24×24 RGB565，黑-on-白；assets/icons，与反色栏白底无缝融合）
@@ -67,7 +67,7 @@ const lv_image_dsc_t* BattIconFor(int icon) {
 
 lv_obj_t* MakeBarLabel(lv_obj_t* parent, int x, int w, lv_text_align_t align) {
     lv_obj_t* label = lv_label_create(parent);
-    lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(label, &font_uni16_global, 0);
     lv_obj_set_style_text_color(label, lv_color_black(), 0);  // 反色：黑字
     lv_obj_set_size(label, w, kTextH);
     lv_obj_set_pos(label, x, kTextY);

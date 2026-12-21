@@ -132,9 +132,11 @@
  *====================*/
 #define LV_FONT_MONTSERRAT_14   1
 #define LV_FONT_DEFAULT         &lv_font_montserrat_14
-/* 大 CJK 字体必需（font_puhui_16_4 / alibaba_puhui_48 为 4bpp 大字符集） */
+/* 大 CJK 字体必需（font_uni16_global 4061 全角 1bpp；47 R3 B6 后 PuHui 清零） */
 #define LV_FONT_FMT_TXT_LARGE   1
 #define LV_USE_FONT_COMPRESSED  0
+/* 47 R3 B6（决策 c 收尾）：fallback=NULL 后缺字 = tofu 占位框（可见 cues），非静默跳过 */
+#define LV_USE_FONT_PLACEHOLDER 1
 
 /*====================
  * TEXT

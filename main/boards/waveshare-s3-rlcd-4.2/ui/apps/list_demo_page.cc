@@ -10,14 +10,14 @@
 // │  BOOT短按=下一项 KEY短按=上一项        │
 // │  KEY长按=删除 BOOT长按=回主菜单 双击=对话│
 // └────────────────────────────────────┘
-// 字体复用固件已链接的 font_puhui_16_4（体积零增长，与 hello 页同款）。
+// 字体复用固件已链接的 font_uni16_global（体积零增长，与 hello 页同款）。
 #include "ui/apps/list_demo_page.h"
 
 #include <cstdio>
 
 #include "ui/framework/key_semantics.h"
 
-LV_FONT_DECLARE(font_puhui_16_4);
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
 namespace {
@@ -51,7 +51,7 @@ void ListDemoPage::Build(lv_obj_t* parent) {
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 
     title_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(title_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(title_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(title_label_, lv_color_white(), 0);
     lv_obj_set_pos(title_label_, 30, 10);
     lv_label_set_text(title_label_, "列表演示");
@@ -59,7 +59,7 @@ void ListDemoPage::Build(lv_obj_t* parent) {
     // 固定 5 行槽位：行高 26、间距 2；列表变短时多余槽位清空
     for (int i = 0; i < kMaxRows; ++i) {
         lv_obj_t* label = lv_label_create(root_);
-        lv_obj_set_style_text_font(label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_font(label, &font_uni16_global, 0);
         lv_obj_set_size(label, 340, 26);
         lv_obj_set_pos(label, 30, 40 + 28 * i);
         lv_obj_set_style_pad_hor(label, 6, 0);
@@ -71,20 +71,20 @@ void ListDemoPage::Build(lv_obj_t* parent) {
     }
 
     status_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(status_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(status_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_white(), 0);
     lv_obj_set_size(status_label_, 380, 20);
     lv_obj_set_pos(status_label_, 10, 190);
     lv_label_set_text(status_label_, " ");
 
     lv_obj_t* hint1 = lv_label_create(root_);
-    lv_obj_set_style_text_font(hint1, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(hint1, &font_uni16_global, 0);
     lv_obj_set_style_text_color(hint1, lv_color_white(), 0);
     lv_obj_set_pos(hint1, 30, 232);
     lv_label_set_text(hint1, "BOOT短按=下一项  KEY短按=上一项");
 
     lv_obj_t* hint2 = lv_label_create(root_);
-    lv_obj_set_style_text_font(hint2, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(hint2, &font_uni16_global, 0);
     lv_obj_set_style_text_color(hint2, lv_color_white(), 0);
     lv_obj_set_pos(hint2, 30, 258);
     lv_label_set_text(hint2, "KEY长按=删除  BOOT长按=回主菜单  双击=对话");
@@ -217,7 +217,8 @@ void ListDemoPage::RefreshList() {
     }
 
     if (rhythm_.pending()) {
-        lv_label_set_text(status_label_, "待删：再长按KEY=确认  BOOT短按=取消  4秒自动取消");
+        // 47 R2 B4 审视：修剪孤行换行（旧串 384px 顶满容器宽，"消"落第二行）
+        lv_label_set_text(status_label_, "待删：再长按KEY=确认 BOOT=取消 4s自动取消");
     } else if (items_.empty()) {
         lv_label_set_text(status_label_, "列表已空");
     } else {

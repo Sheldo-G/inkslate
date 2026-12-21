@@ -18,8 +18,10 @@
 #include "ui/apps/weather_model.h"  // 天气图标映射/温度文案（weather App 同源）
 
 LV_FONT_DECLARE(alibaba_black_64);  // 大钟 HH:MM（稀疏子集 0-9 : -，与走时大字同款）
-LV_FONT_DECLARE(font_puhui_16_4);
-LV_FONT_DECLARE(font_wc_uni16);  // 日出日落文字行（工单 48 R2：1bpp 逐像素精确，↑/↓ 增补字形）
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
+LV_FONT_DECLARE(font_uni_d32_temp);  // 47 R2：温度 32px（scale 2 预生成，决策 a）
+LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B1：统一全局 Unifont 资产
+// 日出日落文字行（工单 48 R2：1bpp 逐像素精确，↑/↓ 增补字形）
 
 // 天气图标（48×48 RGB565）：终选 C-round 反色横幅用**黑-on-白反色变体**
 //（generate_weather_icons.py 同源生成；白底横幅上的黑色图形，PageChrome 图标同款配色）
@@ -173,7 +175,7 @@ void HomePage::Build(lv_obj_t* parent) {
 
     // 工单 52 R2 终排（候选①时钟左置）：日期 = Unifont 左列第二行
     date_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(date_label_, &font_wc_uni16, 0);
+    lv_obj_set_style_text_font(date_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(date_label_, lv_color_white(), 0);
     lv_obj_set_size(date_label_, HomeGeometry::kDateW, 16);
     lv_obj_set_pos(date_label_, HomeGeometry::kDateX, HomeGeometry::kDateY);
@@ -184,21 +186,18 @@ void HomePage::Build(lv_obj_t* parent) {
     weather_img_ = lv_image_create(root_);
     lv_obj_set_pos(weather_img_, HomeGeometry::kWeatherIconX, HomeGeometry::kWeatherY);
 
-    // 温度：16px 全字库字体 ×2 变换 ≈32px 视觉（chat_page 状态大字同款手法；
-    // 稀疏 48px 字体缺"°"等字形，不用）
+    // 温度：工单 47 R2 原生 32px 预生成变体 font_uni_d32_temp（scale 2 最近邻，
+    // 闭集 0-9 - °，缺字回退 uni16_global），替代旧 16px×2 transform（决策 a）
     temp_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(temp_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(temp_label_, &font_uni_d32_temp, 0);
     lv_obj_set_style_text_color(temp_label_, lv_color_white(), 0);
-    lv_obj_set_style_transform_scale(temp_label_, 256 * 2, 0);
-    lv_obj_set_style_transform_pivot_x(temp_label_, 0, 0);
-    lv_obj_set_style_transform_pivot_y(temp_label_, 0, 0);
     lv_obj_set_pos(temp_label_, HomeGeometry::kTempX, HomeGeometry::kTempY);
     lv_label_set_text(temp_label_, "");
 
     // 日出日落文字行（工单 48 R2 终选文字形态 / R3 并入信息行右端右对齐：
     // 日期左 + 日出落右；Unifont "↑06:32 ↓17:45"，1bpp 逐像素精确）
     sun_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(sun_label_, &font_wc_uni16, 0);
+    lv_obj_set_style_text_font(sun_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(sun_label_, lv_color_white(), 0);
     lv_obj_set_size(sun_label_, HomeGeometry::kSunW, 16);
     lv_obj_set_pos(sun_label_, HomeGeometry::kSunX, HomeGeometry::kSunY);
@@ -208,7 +207,7 @@ void HomePage::Build(lv_obj_t* parent) {
 
     // 工单 52 R1：现象独立 label（候选档消费；档 0 隐藏——chip 含现象文案）
     phen_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(phen_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(phen_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(phen_label_, lv_color_black(), 0);
     lv_obj_set_size(phen_label_, HomeGeometry::kPhenW, 18);
     lv_obj_set_pos(phen_label_, HomeGeometry::kPhenX, HomeGeometry::kPhenY);
@@ -231,7 +230,7 @@ void HomePage::Build(lv_obj_t* parent) {
             lv_obj_set_pos(met_icons_[i], kMetX[i], kMetY[i]);
             lv_obj_add_flag(met_icons_[i], LV_OBJ_FLAG_HIDDEN);
             met_labels_[i] = lv_label_create(root_);
-            lv_obj_set_style_text_font(met_labels_[i], &font_wc_uni16, 0);
+            lv_obj_set_style_text_font(met_labels_[i], &font_uni16_global, 0);
             lv_obj_set_style_text_color(met_labels_[i], lv_color_black(), 0);
             lv_obj_set_size(met_labels_[i], w, 16);
             lv_obj_set_pos(met_labels_[i], kMetX[i] + 14, kMetY[i] - 3);
@@ -242,7 +241,7 @@ void HomePage::Build(lv_obj_t* parent) {
     }
 
     small_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(small_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(small_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(small_label_, lv_color_white(), 0);
     lv_obj_set_size(small_label_, 388, 18);
     lv_obj_set_pos(small_label_, 6, 2);
@@ -278,7 +277,7 @@ void HomePage::Build(lv_obj_t* parent) {
         lv_obj_set_style_image_recolor_opa(status_img_[i], LV_OPA_COVER, 0);
     }
     batt_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(batt_label_, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_font(batt_label_, &font_uni16_global, 0);
     lv_obj_set_style_text_color(batt_label_, lv_color_white(), 0);
     lv_obj_set_size(batt_label_, 40, 16);
     lv_obj_set_pos(batt_label_, 0, HomeGeometry::kStatusRowY + 4);
