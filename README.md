@@ -39,6 +39,18 @@ main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/index.html
 
 [Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.net/wiki/ESP32-S3-RLCD-4.2)：ESP32-S3 16MB Flash / 8MB PSRAM，4.2" 400×300 单色反射屏（ST7305），双麦 ES7210 + 喇叭 ES8311，BOOT/KEY 两键，TF 卡座（音乐/录音/图片可选）。
 
+### 真机实拍
+
+照片中的开发板装在 3D 打印保护壳内（带折叠支架）。反射屏无背光，以下为室内自然光下的实际显示效果：
+
+| 主页仪表盘 | 天气页 | 世界时钟 |
+|:---:|:---:|:---:|
+| ![主页仪表盘](docs/screenshots/hw_front_home.jpg) | ![天气页](docs/screenshots/hw_front_weather.jpg) | ![世界时钟](docs/screenshots/hw_front_worldclock.jpg) |
+
+| 背面（喇叭孔 + 折叠支架） | 侧面（TF 卡座 / USB-C） |
+|:---:|:---:|
+| ![背面](docs/screenshots/hw_back.jpg) | ![侧面](docs/screenshots/hw_side.jpg) |
+
 ## 🚀 构建与烧录
 
 依赖：**ESP-IDF v5.5.6**、Windows + PowerShell（脚本为 pwsh；Linux/macOS 可参照手动步骤）。
@@ -78,7 +90,7 @@ idf.py -p COMx flash
 - [main/boards/waveshare-s3-rlcd-4.2/README.md](main/boards/waveshare-s3-rlcd-4.2/README.md) —— 板级开发文档
 - [main/boards/waveshare-s3-rlcd-4.2/ui/README.md](main/boards/waveshare-s3-rlcd-4.2/ui/README.md) —— UI 框架架构（页面契约/锁模型/新增 App 指南）
 - [main/boards/waveshare-s3-rlcd-4.2/sim/README.md](main/boards/waveshare-s3-rlcd-4.2/sim/README.md) —— 模拟器（WASM/SDL、测试体系）
-- [docs/screenshots/](docs/screenshots/) —— 全部 32 张页面截图（v1.3 基线：Unifont 点阵小字 + 按键反馈瞬时态）
+- [docs/screenshots/](docs/screenshots/) —— 全部 32 张页面截图（v1.3 基线：Unifont 点阵小字 + 按键反馈瞬时态）+ 5 张真机实拍（`hw_*.jpg`）
 - [AGENTS.md](AGENTS.md) —— AI 辅助开发（agent）约定
 
 ## 🧪 测试
