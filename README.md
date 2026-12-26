@@ -51,7 +51,13 @@ main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/index.html
 |:---:|:---:|
 | ![背面](docs/screenshots/hw_back.jpg) | ![侧面](docs/screenshots/hw_side.jpg) |
 
-## 🚀 构建与烧录
+## 🚀 烧录与构建
+
+### 在线烧录（免构建，推荐）
+
+打开 [鹿戴马固件中心 · InkSlate 页面](https://www.16302.com/firmwarehub/zyTYq4n)，选择版本 →「单设备烧录」→ 按提示选串口连接（桌面版 Chrome / Edge）；自备本地 bin 走 [本地烧录](https://www.16302.com/localinit)，识别不到串口用 [烧写诊断向导](https://www.16302.com/flashdoctor)。
+
+### 源码构建（开发者）
 
 依赖：**ESP-IDF v5.5.6**、Windows + PowerShell（脚本为 pwsh；Linux/macOS 可参照手动步骤）。
 
