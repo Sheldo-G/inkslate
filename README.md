@@ -73,7 +73,25 @@ idf.py -p COMx flash
 
 本板 USB-Serial-JTAG 有已知怪癖：烧录报 `Could not open COMx` 时用兜底脚本 `python scripts/rlcd_flash.py --port COMx`；烧完停在下载模式（屏不亮）时断电重上电。串口验证用 `scripts/rlcd_serial_capture.py`（不要用 `idf.py monitor`）。详见 [AGENTS.md](AGENTS.md) 与板级 [README](main/boards/waveshare-s3-rlcd-4.2/README.md)。
 
-首次开机：屏幕出配网 QR 码 → 手机扫码进 Web 配置页 → 填 WiFi → 激活小智账号（跟随 xiaozhi 官方流程）。
+首次开机：屏幕出配网 QR 码 → 手机扫码进 Web 配置页 → 填 WiFi → 待命可用（语音对话无需注册；定制模型/音色见下节）。
+
+## 🔑 服务申请（均可免费）
+
+### 天气数据 · 和风天气 QWeather
+
+1. 在 [和风天气开发平台](https://dev.qweather.com/) 注册账号（免费订阅即可）
+2. 控制台 → 项目管理 → 创建项目，获得 **API Key**；同时记下账号专属的 **API Host**（形如 `xxxx.qweatherapi.com`）
+3. 免费订阅覆盖本固件用到的全部接口：实时天气、7 天预报、24 小时逐小时，以及气压/能见度/云量等扩展指标
+4. 填入设备：开机扫配网 QR 码进 Web 配置页 →「天气」栏填 Key/Host/城市（存 NVS，重刷不丢）；填写细节见 [USER_MANUAL §7](docs/USER_MANUAL.md)
+5. 不填也能用：天气区显示申请引导，其余功能不受影响
+
+### 小智 AI · 注册与设备绑定
+
+- **不注册直接用**：配网后设备自动连 [小智官方服务器](https://xiaozhi.me)，语音对话开箱即用
+- **注册解锁定制**：在 xiaozhi.me 注册并登录控制台，绑定设备后可按设备修改**大模型、音色、记忆与角色设定**等
+- **绑定方式（4 位激活码）**：设备处于未绑定状态时，开机会在屏幕显示并语音播报 4 位激活码；在官网输入该码即完成绑定
+- **看不到激活码？** 激活码是"未绑定设备"的一次性绑定仪式：设备若已绑定（或想换绑定账号），先在控制台解绑该设备，或重置设备身份（擦除 NVS 后重刷，见 [AGENTS.md](AGENTS.md)），下次开机即重新弹码
+- **自建服务器**（开发者可选）：部署 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) 后，把设备 OTA 地址指向自建端点（NVS `wifi.ota_url`，开发向操作），走 websocket 协议、无需激活码
 
 ## 🎛️ 按键
 
