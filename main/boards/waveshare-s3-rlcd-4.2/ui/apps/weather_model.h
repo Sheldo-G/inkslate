@@ -36,7 +36,8 @@ enum class WeatherIcon : uint8_t {
 constexpr int kWeatherIconCount = 6;
 
 // QWeather condition.code（天气现象代码 100..999，官方"天气现象"表）→ 6 类。
-// 归并规则（工单 12 验收项）：
+// 归并规则（工单 12 验收项；工单 58 三查② 确认 v1 condition.code 与 v7 icon
+// 为同一码表——逐码一致，本映射表平移零修改）：
 //   100→晴；101/102/103→多云；104→阴；
 //   300..318/399→雨（雷阵雨 302/303/304、冻雨 313 归雨）；
 //   400..410/499→雪（雨夹雪 404、雨雪天气 405、阵雨夹雪 406 归雪）；
@@ -93,7 +94,8 @@ std::string FormatForecastWeekday(int days_from_today, int weekday);  // weekday
 struct WeatherMetricCells {
     std::string humidity;  // "62%"；<0 → "--"
     std::string uv;        // "UV5"；<0 → "UV--"
-    std::string wind;      // "东北风33"（v7 windDir 自带"风"字）；仅风向 → 原样；
+    std::string wind;      // "东北风33"（中文风向自带"风"字；v1 起解析层经
+                           // WindDirCnFromCompass 映射保持该形态）；仅风向 → 原样；
                            // 仅风速 → "33km/h"；均缺 → "--"
     std::string sunrise;   // "06:32"；缺 → ""
     std::string sunset;    // "16:51"；缺 → ""
@@ -122,36 +124,76 @@ std::string WeatherCityOr(SettingsStore* store);
 // ==================== QWeather 响应解析（纯函数，宿主可测，交付物 1） ====================
 //
 // 手写最小 JSON 解析器（weather_model.cc 内部；零外部依赖，宿主/模拟器/设备
-// 同一份源码，不引 cJSON）。对应和风 WebAPI **v7**（选型理由见工单 12 Comments：
-// v7 字段与 services.h 契约 1:1，无需单位换算；官方标注 v7"即将弃用"但当前仍
-// 可用，且 API Host + X-QW-Api-Key 鉴权对 v7/v1 一致）：
-//   GET /v7/weather/now      → ParseWeatherNow
-//   GET /v7/weather/7d       → ParseWeather7d
-//   GET /geo/v2/city/lookup  → ParseCityLookup
-// 约定：顶层 code!="200" 或结构缺失/JSON 非法 → 返回 false，out 参数不修改。
+// 同一份源码，不引 cJSON）。对应和风**天气 API v1**（工单 58 自 WebAPI v7 迁移，
+// v7 于 2027-08-31 停服、2026-12-20 起新用户不可用；三查结论/字段映射决策见
+// 工单 58 票面 Comments 与 ui/README §2.13）：
+//   GET /weather/v1/current/{lat}/{lon}  → ParseWeatherCurrent
+//   GET /weather/v1/daily/{lat}/{lon}    → ParseWeatherDaily
+//   GET /weather/v1/hourly/{lat}/{lon}   → ParseWeatherHourly
+//   GET /geo/v2/city/lookup              → ParseCityLookup（不在停服清单，不动）
+// v1 契约要点（与 v7 的三大差异，官方文档 2026-12-26 核对）：
+//   1. **无 code 信封**——成功 = HTTP 200 + 数据结构就绪；错误走 HTTP 状态码 +
+//      problem+json body（无 current/days/hours 结构 → 自然拒绝）。约定：结构
+//      缺失/关键字段缺失/JSON 非法 → 返回 false，out 参数不修改（v7 同款纪律）。
+//   2. **嵌套 .value/.unit + 单位换算入解析层**——v1 仅公制：风速 m/s（×3.6 →
+//      km/h，按 .unit 校验）、能见度 m（→ km）、湿度/云量/pop 为 [0,1] 比率
+//      （→ %）、温度 °C 两位小数浮点、气压为海平面 hPa（v1 无站点气压字段）。
+//   3. **风向为 16 方位代码**（compass "ne"/"nne"/…）——WindDirCnFromCompass
+//      映射回中文八向，保持 services.h wind_dir 中文契约（消费端零改动）。
+// 请求侧配套纪律（qweather_client.cc）：localTime=true（本地时间形态——
+// update_time/日期/日出日落语义依赖）+ lang=zh（condition.text 本地化）。
 
-// 实况：填 text/temp_c/feels_like_c/humidity_percent/wind_dir/wind_speed_kmh/
-// icon_code/update_time("HH:MM")/valid=true。city 由调用方填（配置城市）；
-// uv_index/sunrise/sunset 不在 now 响应，由 ParseWeather7d 从今天条目补。
-bool ParseWeatherNow(const std::string& json, WeatherNow* out);
+// 16 方位代码 → 中文八向风向（"东北风"；services.h wind_dir 契约）。
+// 半向归邻近主向（nne→东北风、ene→东风、sse→南风、wsw→西风、nnw→北风，
+// 与 wind.direction.degree 45° 扇区四舍五入等价）；none/vrb/未知/空 → ""
+// （无风向：FormatWeatherWind 退化为仅风速，v7 "无风向"语义同款）。
+std::string WindDirCnFromCompass(const char* compass);
 
-// 7 日预报：取前 max_days 天填 out_days（fxDate→y/m/d、tempMax/tempMin、
-// iconDay→icon_code、textDay→text_day）；today_supplement 非空时回填今天
-// （首条）的 uvIndex→uv_index、sunrise/sunset→"HH:MM"。
-bool ParseWeather7d(const std::string& json, int max_days,
-                    std::vector<WeatherForecastDay>* out_days,
-                    WeatherNow* today_supplement);
+// 实况：/weather/v1/current → 填 text(condition.text)/temp_c(temperature.value)/
+// feels_like_c/humidity_percent([0,1]→%)/wind_dir(compass→中文八向)/
+// wind_speed_kmh(m/s→km/h)/icon_code(condition.code)/uv_index(**current 直填**，
+// 工单 58 撤销 v7"借 7d 回填"路径)/pressure_hpa(pressure.value 海平面)/
+// visibility_km(visibility 米→km)/cloud_percent(cloudCover [0,1]→%)/
+// update_time(validTime 的 HH:MM)/valid=true。city 由调用方填（配置城市）；
+// sunrise/sunset 不在 current 响应，由 ParseWeatherDaily 从今天条目补。
+// 关键字段 = temperature.value + condition.text，缺失整体判失败。
+bool ParseWeatherCurrent(const std::string& json, WeatherNow* out);
 
-// 24h 逐小时预报（工单 44）：GET /v7/weather/24h → hourly[]。
-// 每条取 fxTime 的本地小时→hour、temp→temp_c（缺失该条跳过，温度是折线图
-// 必要字段）、pop→pop（缺失按 0，夹取 0..100）、icon→icon_code、text→text。
-// 取前 max_hours 条；hourly 缺失/空数组/code!="200"/JSON 非法 → false，out 不修改
-//（免费订阅档不含 24h 时的 402/403 走该分支，页面折线图区优雅降级隐藏）。
-bool ParseWeather24h(const std::string& json, int max_hours,
-                     std::vector<WeatherHour>* out_hours);
+// 每日预报：/weather/v1/daily → days[] 取前 max_days 天填 out_days
+// （forecastStartTime 首 10 字符→y/m/d【localTime=true 本地日期】、
+// temperatureMax/Min.value 全全天极值【票 58 决策：白天/夜间分段不采用——
+// v7 tempMax/Min 即全全天语义，daytime [07:00,19:00) 分段会丢早晚极值】、
+// daytime.condition.code→icon_code、daytime.condition.text→text_day）；
+// today_supplement 非空时回填今天（首条）astro.sunrise/sunset→"HH:MM"
+// （UV 已由 ParseWeatherCurrent 直填，不再经本函数——工单 58）。
+bool ParseWeatherDaily(const std::string& json, int max_days,
+                       std::vector<WeatherForecastDay>* out_days,
+                       WeatherNow* today_supplement);
+
+// 逐小时预报（工单 44 折线图数据源）：/weather/v1/hourly → hours[]。
+// 每条取 forecastTime 的本地小时→hour、temperature.value→temp_c（缺失该条
+// 跳过，温度是折线图必要字段）、precipitation.probability([0,1]→%，缺失按 0，
+// 夹取 0..100)、condition.code→icon_code、condition.text→text。取前 max_hours
+// 条；hours 缺失/空数组/JSON 非法 → false，out 不修改（HTTP 层 402/403/4xx 由
+// HttpGet 拒绝不到达本函数——折线图区降级隐藏语义与 v7 时代一致，票 44/53 契约）。
+bool ParseWeatherHourly(const std::string& json, int max_hours,
+                        std::vector<WeatherHour>* out_hours);
+
+// ---------- v7 遗留解析（test-only 参照，工单 58 迁移期保留） ----------
+// 新旧并行验证（公告迁移建议第 3 条）需要 v7 旧样例 × 旧解析器与 v1 新样例 ×
+// 新解析器同二进制共存对照；设备代码零调用（qweather_client.cc 已切 v1）。
+// 退役时点：Phase D 真机 v1 实调验证绿后由后续清理票删除（票 58 Comments 落档）。
+// 契约与 v7 时代一致：顶层 code 非 "200" 或结构缺失/JSON 非法 → false，out 不修改。
+bool ParseWeatherNowV7(const std::string& json, WeatherNow* out);
+bool ParseWeather7dV7(const std::string& json, int max_days,
+                      std::vector<WeatherForecastDay>* out_days,
+                      WeatherNow* today_supplement);
+bool ParseWeather24hV7(const std::string& json, int max_hours,
+                       std::vector<WeatherHour>* out_hours);
 
 // 城市搜索：location 数组首个匹配 → lat/lon（度）、name（规范名）、id（LocationID）。
-// 任一 out 可为 nullptr（跳过该字段）。
+// 任一 out 可为 nullptr（跳过该字段）。（GeoAPI v2 不在 v7 停服清单——票 58 不动；
+// v1 天气端点消费其 lat/lon 两位小数，LocationID 退役为 NVS 缓存参照不再进 URL。）
 bool ParseCityLookup(const std::string& json, double* out_lat, double* out_lon,
                      std::string* out_name, std::string* out_id);
 

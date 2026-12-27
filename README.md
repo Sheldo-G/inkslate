@@ -91,6 +91,8 @@ idf.py -p COMx flash
 4. 填入设备：开机扫配网 QR 码进 Web 配置页 →「天气」栏填 Key/Host/城市（存 NVS，重刷不丢）；填写细节见 [USER_MANUAL §7](docs/USER_MANUAL.md)
 5. 不填也能用：天气区显示申请引导，其余功能不受影响
 
+> 注：v1.4 起固件使用 QWeather **v1 API**（`/weather/v1/current|daily|hourly`）；旧 v7 API 将于 2027-08-31 停服、2026-12-20 起新注册账号不可用——本仓库实现即 v1，申请 Key 后无需额外操作。
+
 ### 小智 AI · 注册与设备绑定
 
 - **不注册直接用**：配网后设备自动连 [小智官方服务器](https://xiaozhi.me)，语音对话开箱即用

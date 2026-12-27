@@ -120,7 +120,7 @@ QWeatherClient::QWeatherClient() {
         return;
     }
     rlcd_ui::host::LogHeapProbe("qweather_task_created");  // 工单 25：栈 10KB 内部 SRAM 归因点
-    ESP_LOGI(TAG, "天气后台任务启动：%lu 分钟周期 + 手动触发（和风 v7 直连，X-QW-Api-Key）",
+    ESP_LOGI(TAG, "天气后台任务启动：%lu 分钟周期 + 手动触发（和风 v1 直连，X-QW-Api-Key）",
              static_cast<unsigned long>(kRefreshCycleMs / 60000));
 }
 
@@ -309,12 +309,13 @@ QWeatherClient::Config QWeatherClient::LoadConfig() {
 std::string QWeatherClient::ResolveLocation(const Config& cfg) {
     SettingsStore* store = DeviceSettings();
     const std::string cached_city = store->GetString("ui", "weather.lcity", "");
-    const std::string loc_id = store->GetString("ui", "weather.locid", "");
     const std::string loc_lat = store->GetString("ui", "weather.loclat", "");
     const std::string loc_lon = store->GetString("ui", "weather.loclon", "");
-    if (cached_city == cfg.city &&
-        (!loc_id.empty() || (!loc_lat.empty() && !loc_lon.empty()))) {
-        return loc_id.empty() ? (loc_lon + "," + loc_lat) : loc_id;
+    // 工单 58：v1 路径式经纬度定位——缓存命中条件收紧为 lat+lon 双非空
+    //（v7 时代仅存 locid 的旧缓存自动触发 geo 重解析补存；locid 继续落 NVS
+    // 作缓存参照，不再进请求 URL）。返回 "{lat}/{lon}" 路径段（两位小数）。
+    if (cached_city == cfg.city && !loc_lat.empty() && !loc_lon.empty()) {
+        return loc_lat + "/" + loc_lon;
     }
     const std::string url = "https://" + cfg.host +
                             "/geo/v2/city/lookup?location=" + UrlEncode(cfg.city) +
@@ -332,7 +333,7 @@ std::string QWeatherClient::ResolveLocation(const Config& cfg) {
         return "";
     }
     char lat_s[16], lon_s[16];
-    std::snprintf(lat_s, sizeof(lat_s), "%.2f", lat);
+    std::snprintf(lat_s, sizeof(lat_s), "%.2f", lat);  // v1 路径参数：最多两位小数
     std::snprintf(lon_s, sizeof(lon_s), "%.2f", lon);
     store->SetString("ui", "weather.locid", id);
     store->SetString("ui", "weather.loclat", lat_s);
@@ -340,7 +341,7 @@ std::string QWeatherClient::ResolveLocation(const Config& cfg) {
     store->SetString("ui", "weather.lcity", cfg.city);
     ESP_LOGI(TAG, "GeoAPI 定位: %s -> %s (%s,%s) id=%s", cfg.city.c_str(), name.c_str(),
              lat_s, lon_s, id.c_str());
-    return id.empty() ? (std::string(lon_s) + "," + lat_s) : id;
+    return std::string(lat_s) + "/" + lon_s;
 }
 
 bool QWeatherClient::HttpGet(const std::string& url, const std::string& api_key,
@@ -402,18 +403,20 @@ bool QWeatherClient::HttpGet(const std::string& url, const std::string& api_key,
 }
 
 bool QWeatherClient::RunFetchCycle(const Config& cfg) {
-    const std::string location = ResolveLocation(cfg);
+    const std::string location = ResolveLocation(cfg);  // "{lat}/{lon}" 路径段
     if (location.empty()) {
         return false;
     }
-    const std::string enc_loc = UrlEncode(location);
+    // 工单 58：v1 路径式 URL（localTime=true 本地时间形态——update_time/日期/
+    // 日出日落语义依赖；lang=zh 现象文案本地化）。路径段为纯数字无需编码。
+    const std::string base = "https://" + cfg.host + "/weather/v1/";
 
     WeatherNow now;
     bool now_ok = false;
     std::string body;
-    if (HttpGet("https://" + cfg.host + "/v7/weather/now?location=" + enc_loc + "&lang=zh",
+    if (HttpGet(base + "current/" + location + "?lang=zh&localTime=true",
                 cfg.key, &body)) {
-        now_ok = ParseWeatherNow(body, &now);
+        now_ok = ParseWeatherCurrent(body, &now);
         if (!now_ok) {
             std::lock_guard<std::mutex> lock(mutex_);
             last_error_ = "实况响应解析失败";
@@ -422,27 +425,28 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
     }
     std::vector<WeatherForecastDay> days;
     bool days_ok = false;
-    if (HttpGet("https://" + cfg.host + "/v7/weather/7d?location=" + enc_loc + "&lang=zh",
+    if (HttpGet(base + "daily/" + location + "?days=5&lang=zh&localTime=true",
                 cfg.key, &body)) {
-        days_ok = ParseWeather7d(body, 5, &days, now_ok ? &now : nullptr);
+        days_ok = ParseWeatherDaily(body, 5, &days, now_ok ? &now : nullptr);
         if (!days_ok) {
-            ESP_LOGW(TAG, "7 日预报解析失败/为空 (len=%zu)", body.size());
+            ESP_LOGW(TAG, "每日预报解析失败/为空 (len=%zu)", body.size());
         }
     }
-    // 工单 44：24h 逐小时（折线图数据源）。独立请求、独立成败——失败/订阅档不含
-    // （402/403 → ParseWeather24h 拒绝）只影响折线图区：保留上次成功的 hourly
-    // 缓存（与 forecast_ 同款"成功才覆盖"纪律），now/7d 区完全不受影响。
+    // 工单 44（票 58 切 v1）：逐小时（折线图数据源）。独立请求、独立成败——
+    // 失败/HTTP 4xx（403 额度/429 限流 → HttpGet 拒绝，Parse 不触及）只影响
+    // 折线图区：保留上次成功的 hourly 缓存（与 forecast_ 同款"成功才覆盖"
+    // 纪律），current/daily 区完全不受影响。
     std::vector<WeatherHour> hours;
     bool hours_ok = false;
-    if (HttpGet("https://" + cfg.host + "/v7/weather/24h?location=" + enc_loc + "&lang=zh",
+    if (HttpGet(base + "hourly/" + location + "?hours=24&lang=zh&localTime=true",
                 cfg.key, &body)) {
-        hours_ok = ParseWeather24h(body, 24, &hours);
+        hours_ok = ParseWeatherHourly(body, 24, &hours);
         if (!hours_ok) {
-            ESP_LOGW(TAG, "24h 逐小时解析失败/为空 (len=%zu)：折线图区维持缓存/隐藏",
+            ESP_LOGW(TAG, "逐小时解析失败/为空 (len=%zu)：折线图区维持缓存/隐藏",
                      body.size());
         }
     } else {
-        ESP_LOGW(TAG, "24h 逐小时请求失败：折线图区维持缓存/隐藏（不影响 now/7d）");
+        ESP_LOGW(TAG, "逐小时请求失败：折线图区维持缓存/隐藏（不影响 current/daily）");
     }
     if (!now_ok) {
         return false;
@@ -452,6 +456,9 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
     // 日志计数在 move 前取（moved-from vector 的 size 不可依赖）
     const int days_n = days_ok ? static_cast<int>(days.size()) : 0;
     const int hours_n = hours_ok ? static_cast<int>(hours.size()) : 0;
+    // 工单 58 Phase D：v1 复核四项的首条值同样在 move 前取（拷贝小结构，成本可忽略）
+    const WeatherForecastDay d0 = (days_n > 0) ? days[0] : WeatherForecastDay();
+    const WeatherHour h0 = (hours_n > 0) ? hours[0] : WeatherHour();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         now_ = now;
@@ -473,6 +480,21 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
     // 工单 53 Phase D 真凭据实调留证：三字段非空+量级核对（-1 = 缺字段/null，逐项降级）
     ESP_LOGI(TAG, "天气三字段: 气压=%dhPa 能见度=%dkm 云量=%d%%", now.pressure_hpa,
              now.visibility_km, now.cloud_percent);
+    // 工单 58 Phase D 真凭据实调留证（v1 复核四项，对照 R1 文档构造样）：
+    // ① 更新=validTime 本地形态 HH:MM（localTime=true；空串 = ExtractHHMM 不兼容现网形态）
+    // ② 首条日期 vs 今日=daily 本地日界（localTime=true 下首条应=设备当天，时区 +8）
+    // ③ 现象码三段（current/daily 首条/hourly 首条）=condition.code 值域抽样，应落
+    //    61 码映射表（100..999）；首时 vs 现时=hourly 本地小时对齐（差 0..1h 正常）
+    // ④ UV=current.uvIndex 直填（-1=缺字段；v1 起不依赖 daily 成功，票 58 路径简化）
+    std::time_t now_t = std::time(nullptr);
+    struct tm lt = {};
+    localtime_r(&now_t, &lt);
+    ESP_LOGI(TAG,
+             "天气v1复核: UV=%d 更新=%s 现象码=%d/%d/%d 首条=%04d-%02d-%02d(今日%04d-%02d-%02d)"
+             " 首时=%d(现%d时)",
+             now.uv_index, now.update_time.c_str(), now.icon_code, d0.icon_code,
+             h0.icon_code, d0.year, d0.month, d0.day, lt.tm_year + 1900, lt.tm_mon + 1,
+             lt.tm_mday, h0.hour, lt.tm_hour);
     return true;
 }
 

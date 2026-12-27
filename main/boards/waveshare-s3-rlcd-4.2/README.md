@@ -243,8 +243,10 @@ USB-Serial-JTAG 口静默行监听：直接发命令行，回显以 `ControlPlan
 
 ## 天气数据（和风直连）
 
-- **数据源**：设备直连和风天气 WebAPI v7（GeoAPI 城市解析 + 实况 + 7 日预报取 5 天），
-  鉴权 header `X-QW-Api-Key`，TLS + gzip；后台任务 30 分钟周期 + 手动触发，不阻塞 UI。
+- **数据源**：设备直连和风天气 API v1（工单 58 自 WebAPI v7 迁移——v7 于 2027-08-31
+  停服、2026-12-20 起新用户不可用）：GeoAPI 城市解析（经纬度）+ current 实况 +
+  daily 预报取 5 天 + hourly 逐小时，鉴权 header `X-QW-Api-Key`，TLS + gzip；后台任务
+  30 分钟周期 + 手动触发，不阻塞 UI。
   **开机首刷错峰（工单 18）**：首拉延迟到开机后约 45s（原 15s+5s），避开激活 TLS /
   MCP tools/list 分页 / NTP 的 burst 窗口（实测重叠可把 boot min 打到 11.7K）。
 - **配置链**：NVS（ns=`ui`：`weather.api_key` / `weather.api_host`(物理 key `weather.apihost`，
@@ -322,7 +324,7 @@ EnableInput 补写 30dB）。工单 14 拆除 legacy 天气站再回收常驻对
 
 | 分区 | 大小 | 现状 |
 |---|---|---|
-| ota_0 / ota_1 | 各 6MiB (0x600000) | app 实测 0x4bf730（4.75MiB，工单 33 Wave1 构建），**余量 21%**（0x1408d0）；P3 Outlook 时间线预估增量见 docs/p3-margin-report.md |
+| ota_0 / ota_1 | 各 6MiB (0x600000) | app 实测 0x4bf730（4.75MiB，工单 33 Wave1 构建），**余量 21%**（0x1408d0） |
 | assets | 3.875MiB (0xC20000 @ 0x3E0000) | generated_assets.bin ~2.7MB（emoji 等，运行时 mmap） |
 | nvs / otadata | — | 常规 |
 

@@ -8,19 +8,27 @@
 // - 后台 FreeRTOS 任务拉取（30 分钟周期 + RequestRefresh 手动触发），
 //   **不阻塞 UI 线程**；完成后经 ui_host::RequestRedraw（UiRouter::PostRedraw）
 //   投递 UI 线程即时上屏，页面 1Hz OnRedraw 亦兜底轮询缓存快照；
-// - 请求链（WebAPI v7，选型理由见工单 12 Comments）：
-//     GeoAPI  /geo/v2/city/lookup?location=<城市>&lang=zh   城市名→LocationID
-//             （结果缓存 NVS，城市不变不重复请求）
-//     实况    /v7/weather/now?location=<id|lon,lat>&lang=zh
-//     预报    /v7/weather/7d?location=<...>&lang=zh（取前 5 天 + 今天 UV/日出日落）
-//     逐小时  /v7/weather/24h?location=<...>&lang=zh（工单 44 折线图；取 24 条）
-//   配额记录（工单 44）：周期请求数 2→3（30 分钟周期不变）= 144 次/天/端点组，
-//   免费订阅 1000 次/天额度内余量充足。24h 属标准免费订阅档（72h/168h 才需
-//   高档位）——真 Key 档位实调验证留 Phase D；若返回 402/403（订阅档不含），
-//   ParseWeather24h 走 code!="200" 拒绝分支 → hourly 缓存保持为空 → 页面
-//   折线图区优雅降级隐藏，now/7d 区不受影响。
-//   鉴权 header `X-QW-Api-Key: <key>`（官方当前文档；JWT 需 Ed25519 签名，
-//   ESP32 侧不引入）；TLS 经 esp_crt_bundle；响应 gzip 经 zlib 解压；
+// - 请求链（天气 API v1，工单 58 自 WebAPI v7 迁移——v7 于 2027-08-31 停服、
+//   2026-12-20 起新用户不可用；三查结论见票 58 Comments）：
+//     GeoAPI  /geo/v2/city/lookup?location=<城市>&lang=zh   城市名→经纬度
+//             （不在停服清单不动；结果缓存 NVS loclat/loclon/locid/lcity，
+//             城市不变不重复请求。LocationID 退役为缓存参照——v1 只认经纬度）
+//     实况    /weather/v1/current/{lat}/{lon}?lang=zh&localTime=true
+//     预报    /weather/v1/daily/{lat}/{lon}?days=5&lang=zh&localTime=true
+//             （days 参数化只取所需 5 天；今天条目回填日出日落 astro.*，
+//             UV 已由 current.uvIndex 直填——票 58 撤销 7d 回填路径）
+//     逐小时  /weather/v1/hourly/{lat}/{lon}?hours=24&lang=zh&localTime=true
+//             （工单 44 折线图；localTime=true 必带——小时标签/日期取本地时间）
+//   配额记录（工单 44，票 58 更新）：周期请求数 3（30 分钟周期不变）= 144 次/天
+//   /端点组 ≈ 4.4k 次/月。和风已改按量计费：天气和基础服务每月前 50000 次
+//   = 0 元（三查①），current/hourly/daily 同档无差别——v7 时代"24h 需高档位"
+//   的档位拆分不复存在。HTTP 4xx/5xx（401 鉴权/403 额度/429 限流）由 HttpGet
+//   拒绝 → Parse* 不触及 → 缓存保留/折线图区隐藏，降级语义与 v7 时代一致
+//   （票 44/53 契约）。⚠️ 官方公告 2027-01-01 起限制 API KEY 认证每日请求量
+//   （额度未公布，跟踪项——本项目 ~144 次/天预计远低于限额）。
+//   鉴权 header `X-QW-Api-Key: <key>`（官方 authentication 文档对 v1 端点示例
+//   同款，三查③；JWT 需 Ed25519 签名，ESP32 侧不引入）；TLS 经 esp_crt_bundle；
+//   响应 gzip 经 zlib 解压；
 // - 配置链（交付物 4）：NVS（ns="ui"，weather.api_key/weather.api_host/
 //   weather.city，经 WebConfigModel 文本 key 契约读写）为准；未设置回退编译期
 //   secret_config.h 出厂默认；占位值（your_*）视为未配置 → 页面引导页；
@@ -90,8 +98,9 @@ private:
     static void TaskMain(void* arg);
     Config LoadConfig();
     bool RunFetchCycle(const Config& cfg);
-    // GeoAPI 解析 + NVS 缓存（城市不变零请求）；返回 location 参数值
-    //（LocationID 优先，缺则 "lon,lat"）；失败返回空串。
+    // GeoAPI 解析 + NVS 缓存（城市不变零请求）；返回 v1 路径式定位段
+    // "<lat>/<lon>"（两位小数；NVS loclat/loclon 缺失时触发 geo 重解析补存——
+    // v7 时代仅存 locid 的旧缓存自动升级）；失败返回空串。
     std::string ResolveLocation(const Config& cfg);
     // HTTPS GET + gzip 解压；成功（HTTP 200 且 body 非空）返回 true。
     bool HttpGet(const std::string& url, const std::string& api_key, std::string* body);

@@ -618,11 +618,12 @@ QR 几何契约：box 165px / 画布 125px = v2 25 模块 × 5px / 静区环 20p
 停服会死锁）。HTTP 服务本体不进模拟器：`MockWebConfig` 以占位 URL
 （TEST-NET `http://192.0.2.1/`）渲染 QR，脚注明示"仅真机"。
 
-### 2.13 天气 App（工单 12 创建；工单 44 v2 五段紧凑布局 + 24h 折线图）
+### 2.13 天气 App（工单 12 创建；工单 44 v2 五段紧凑布局 + 24h 折线图；工单 58 API v1 迁移）
 
 `apps/weather_model.*`（纯逻辑，宿主可测：QWeather 现象代码/文案 → 6 类图标
-归并、降级状态机、文案格式化、civil 星期算法、**手写最小 JSON 解析器** +
-v7 四端点解析纯函数）+ `apps/weather_page.*`（注册 id `weather`，槽位自动
+归并、16 方位 compass → 中文八向、降级状态机、文案格式化、civil 星期算法、
+**手写最小 JSON 解析器** + v1 三端点解析纯函数【v7 遗留解析保留为 test-only
+新旧并行验证参照】）+ `apps/weather_page.*`（注册 id `weather`，槽位自动
 点亮）+ `apps/hour_chart_model.*` / `apps/hour_chart.*`（工单 44：24h 温度/
 降水折线图——纯函数几何模型 + LVGL 渲染组件，项目首个图表组件，可复用）+
 `host/qweather_client.*`（真机直连客户端，仅设备编译）+
@@ -641,21 +642,32 @@ y202..287（HourChart：绘图区 52px = 48 R2 增强行让位增益；温度折
 旧版"数据来源"署名行（44）与独立增强信息一行（44②→48 R2 撤除）均已删除。
 
 **直连链路（`QWeatherClient` 后台 FreeRTOS 任务，不阻塞 UI 线程）**：
-GeoAPI `/geo/v2/city/lookup`（城市名→LocationID，**结果缓存 NVS**
-`weather.locid/loclat/loclon/lcity`，城市不变零请求）→ `/v7/weather/now` +
-`/v7/weather/7d`（取前 5 天；今天条目回填 UV/日出日落）+ `/v7/weather/24h`
-（工单 44 折线图数据源，取 24 条；**独立请求独立成败**——失败/订阅档不含
-402/403 只隐藏折线图区，now/7d 不受影响；周期请求数 2→3，30 分钟周期不变）。
-鉴权 header `X-QW-Api-Key`（官方当前文档；JWT 需 Ed25519 签名不引入）；TLS 经
-`esp_crt_bundle`；响应 gzip 经 zlib 解压。30 分钟周期 + `RequestRefresh`
-手动触发（语音 `self.weather.refresh` / 串口 `weather refresh` / 页内 KEY
-长按同入口）；完成经 `RequestRedraw` 投递 UI 线程即时上屏。语音会话期间
-推迟 60s、网络未就绪推迟 30s、从未成功失败 2 分钟短重试。
+GeoAPI `/geo/v2/city/lookup`（城市名→经纬度，**结果缓存 NVS**
+`weather.locid/loclat/loclon/lcity`，城市不变零请求；LocationID 自票 58 起
+退役为缓存参照——v1 只认经纬度）→ `/weather/v1/current/{lat}/{lon}` +
+`/weather/v1/daily/{lat}/{lon}?days=5`（取 5 天；今天条目回填日出日落
+astro.*，UV 由 current.uvIndex 直填）+ `/weather/v1/hourly/{lat}/{lon}?hours=24`
+（工单 44 折线图数据源；**独立请求独立成败**——失败/HTTP 4xx 只隐藏折线图区，
+current/daily 不受影响；周期请求数 3，30 分钟周期不变）。三 URL 均带
+`lang=zh&localTime=true`（本地时间形态——更新戳/日期/日出日落语义依赖）。
+鉴权 header `X-QW-Api-Key`（官方文档对 v1 端点同款示例；JWT 需 Ed25519 签名
+不引入）；TLS 经 `esp_crt_bundle`；响应 gzip 经 zlib 解压。30 分钟周期 +
+`RequestRefresh` 手动触发（语音 `self.weather.refresh` / 串口 `weather refresh` /
+页内 KEY 长按同入口）；完成经 `RequestRedraw` 投递 UI 线程即时上屏。语音会话
+期间推迟 60s、网络未就绪推迟 30s、从未成功失败 2 分钟短重试。
 
-**API 选型**：v7（`/v7/weather/now`、`/v7/weather/7d`）——字段与
-`services.h` 契约 1:1（湿度百分比/风速 km/h/风向中文/日出日落 HH:MM，零换算）；
-官方标注 v7"即将弃用"但当前可用，v1 需单位换算且响应嵌套更深；解析层纯函数
-+ 固定样例宿主测试，未来切 v1 只改 `weather_model.cc` 解析段。
+**API 选型**：**天气 API v1**（`/weather/v1/current|daily|hourly`，工单 58 自
+WebAPI v7 迁移——v7 于 2027-08-31 停服、2026-12-20 起新用户不可用，onboarding
+断裂驱动插队）。v1 差异与对策（票 58 三查结论）：① 按量计费每月前 5 万次免费，
+三端点同档（v7 时代"24h 需高档位"拆分不复存在）；② `condition.code` 与 v7
+`icon` 同一码表——6 类图标归并映射零修改；③ 成功响应无 code 信封（HTTP 状态码 +
+problem+json 错误 body）→ 解析函数改结构校验，HTTP 层拒绝路径不变（票 44/53
+降级契约保持）。单位换算全部入解析层（风速 m/s→km/h、能见度 m→km、湿度/云量/
+pop [0,1]→%、风向 16 方位 compass 代码→中文八向 `WindDirCnFromCompass`），
+`services.h` 展示契约不变，页面/主页横幅消费端零改动。v7 解析函数保留为
+test-only 新旧并行验证参照（Phase D 实调绿后退役）。解析层纯函数 + 固定样例
+宿主测试的架构决策不变（工单 12 选型时预留的"只改 weather_model.cc 解析段"
+路径兑现）。
 
 **降级（交付物 6，状态机 `ClassifyWeatherStatus`）**：无 Key 且无数据 →
 居中引导页（Web 配置页/`webcfg on` 填 Key）；已配置无数据 → "正在获取…/
@@ -1116,7 +1128,7 @@ R1 候选 B（反色白凸+黑描边）/ C（空心拱线）经用户浏览器�
 | `ChatFeed` | 对话状态/转录/情绪/表情图 | `Application` 状态机 + Display 桥接 + theme emoji（工单 06） | ✅ |
 | `SystemControl` | 对比度/时区生效/SD/WiFi/系统信息（工单 07） | `DeviceSystemControl`（需 `DeviceSystemBind` 注入 display/router/registry） | ✅ |
 | `WebConfigControl` | Web 配置服务开关/URL/倒计时（工单 08） | `DeviceWebConfig()` → `WebConfigServer` 单例（需 `Bind(router, display)`，ui_host::Initialize 完成） | ✅ |
-| `WeatherProvider` | 实况/预报/城市/配置态/刷新态 | `QWeatherClient`（`host/qweather_client.*`：和风 v7 直连 + 后台任务 + NVS 缓存，工单 12；工单 14 起为唯一数据源） | ✅ |
+| `WeatherProvider` | 实况/预报/城市/配置态/刷新态 | `QWeatherClient`（`host/qweather_client.*`：和风 v1 直连 + 后台任务 + NVS 缓存，工单 12；工单 14 起为唯一数据源；工单 58 自 v7 迁移） | ✅ |
 | `CalendarStore` | 日程增删查（`Ready()` 就绪探测，工单 08 扩展） | NVS JSON（ns="calendar"，含旧 memo 一次性迁移，工单 10） | ✅ |
 | `PicsProvider` | 图片目录列表/删除/JPEG 解码（工单 17） | `host/pic_store.cc`（SdcardManager + FATFS + esp_new_jpeg，大图按预算解码期降采样） | ✅ |
 

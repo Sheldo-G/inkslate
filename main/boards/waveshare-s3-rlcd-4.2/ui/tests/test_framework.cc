@@ -50,7 +50,7 @@
 #include "ui/framework/ui_router.h"
 #include "ui/host/micmap_policy.h"  // 工单 29：micmap 内存守卫/堆核算纯判定段
 
-#include "qweather_fixtures.h"  // 工单 12：QWeather v7 固定响应样例（同目录）
+#include "qweather_fixtures.h"  // 工单 12/58：QWeather v1+v7 固定响应样例（同目录）
 
 namespace {
 
@@ -3691,16 +3691,23 @@ void TestOtaServerTimeUtcSemantics() {
     CHECK(!ToUtcTimeval(kTsMs, 480, nullptr));
 }
 
-// ==================== 17. 天气模型（工单 12）：图标映射 / 降级状态机 / 文案 / QWeather 解析 ====================
+// ============== 17. 天气模型（工单 12，工单 58 迁移 v1）：图标 / 降级 / 文案 / 解析 ==============
 //
 // 断言接缝（weather_model.h 纯函数，页面/模拟器/设备同源；期望值独立于实现：
 // 官方天气现象代码表 dev.qweather.com/docs/api/weather/weather-conditions/ +
-// spec 用户故事 17-21 + 工单验收清单归并规则）：
+// v1 三端点文档响应示例 + spec 用户故事 17-21 + 工单验收清单归并规则）：
 // - WeatherIconFromCode/Text：现象代码/文案 → 6 类点阵图标（雷阵雨→雨、
-//   雨夹雪→雪、霾/沙尘→雾、未知→阴兜底；范围式映射兼容官方新增代码）；
+//   雨夹雪→雪、霾/沙尘→雾、未知→阴兜底；范围式映射兼容官方新增代码；
+//   工单 58 三查②：v1 condition.code 与 v7 icon 同一码表，本节断言零修改）；
+// - WindDirCnFromCompass：v1 16 方位代码 → 中文八向（工单 58 新增）；
 // - ClassifyWeatherStatus：降级状态机（未配置引导 / 获取中 / 新鲜 / 缓存过期）；
 // - Format*：缺字段 "--" 占位、极值温度、缓存前缀、年龄边界；
-// - Parse*：v7 固定样例（qweather_fixtures.h）端到端解析 + 错误码/非法 JSON 拒绝。
+// - Parse*（v1）：固定样例（qweather_fixtures.h，官方文档形态手工构造）端到端
+//   解析 + problem+json 错误 body/非法 JSON 拒绝 + v7 信封交叉拒绝；
+// - Parse*V7（test-only 参照）：v7 旧样例断言原样保留（新旧并行验证旧侧）；
+// - 新旧并行验证（公告迁移建议第 3 条）：同场景 v7 旧样 × V7 解析器 vs
+//   v1 新样 × v1 解析器 → 展示层关键字段等价（温度/极值/湿度%/风/日出日落/
+//   UV/折线点集），票 58 验收项。
 
 void TestWeatherIconFromCode() {
     using rlcd_ui::WeatherIcon;
@@ -3896,11 +3903,202 @@ void TestWeatherWeekdayAndCity() {
     CHECK_EQ_str(rlcd_ui::WeatherCityOr(&store).c_str(), "苏州");
 }
 
-void TestQWeatherParse() {
+// ---- v1 16 方位代码 → 中文八向（工单 58：wind.direction.compass 映射） ----
+void TestWindDirCnFromCompass() {
+    using rlcd_ui::WindDirCnFromCompass;
+    // 主向直通
+    CHECK_EQ_str(WindDirCnFromCompass("n").c_str(), "北风");
+    CHECK_EQ_str(WindDirCnFromCompass("e").c_str(), "东风");
+    CHECK_EQ_str(WindDirCnFromCompass("s").c_str(), "南风");
+    CHECK_EQ_str(WindDirCnFromCompass("w").c_str(), "西风");
+    // 斜向
+    CHECK_EQ_str(WindDirCnFromCompass("ne").c_str(), "东北风");
+    CHECK_EQ_str(WindDirCnFromCompass("se").c_str(), "东南风");
+    CHECK_EQ_str(WindDirCnFromCompass("sw").c_str(), "西南风");
+    CHECK_EQ_str(WindDirCnFromCompass("nw").c_str(), "西北风");
+    // 半向归邻近主向（degree/45 四舍五入等价：nne 22.5°→东北、ene 67.5°→东、
+    // sse 157.5°→南、wsw 247.5°→西、nnw 337.5°→北）
+    CHECK_EQ_str(WindDirCnFromCompass("nne").c_str(), "东北风");
+    CHECK_EQ_str(WindDirCnFromCompass("ene").c_str(), "东风");
+    CHECK_EQ_str(WindDirCnFromCompass("ese").c_str(), "东南风");
+    CHECK_EQ_str(WindDirCnFromCompass("sse").c_str(), "南风");
+    CHECK_EQ_str(WindDirCnFromCompass("ssw").c_str(), "西南风");
+    CHECK_EQ_str(WindDirCnFromCompass("wsw").c_str(), "西风");
+    CHECK_EQ_str(WindDirCnFromCompass("wnw").c_str(), "西北风");
+    CHECK_EQ_str(WindDirCnFromCompass("nnw").c_str(), "北风");
+    // 无风向/未知/空 → ""（页面退化仅风速）
+    CHECK(WindDirCnFromCompass("none").empty());
+    CHECK(WindDirCnFromCompass("vrb").empty());
+    CHECK(WindDirCnFromCompass("").empty());
+    CHECK(WindDirCnFromCompass(nullptr).empty());
+    CHECK(WindDirCnFromCompass("NE").empty());   // 大小写敏感（官方为小写代码）
+    CHECK(WindDirCnFromCompass("x").empty());    // 未知代码兜底
+    // 与 home_model WindDirCompass 的往返一致性（中文八向 → 罗盘缩写）：
+    // v1 compass → 解析层中文 → 主页横幅缩写，链路闭环
+    CHECK_EQ_str(rlcd_ui::WindDirCompass(WindDirCnFromCompass("ne")).c_str(), "NE");
+    CHECK_EQ_str(rlcd_ui::WindDirCompass(WindDirCnFromCompass("nnw")).c_str(), "N");
+    CHECK_EQ_str(rlcd_ui::WindDirCompass(WindDirCnFromCompass("wsw")).c_str(), "W");
+    CHECK(rlcd_ui::WindDirCompass(WindDirCnFromCompass("vrb")).empty());
+}
+
+// ---- /weather/v1/current + /weather/v1/daily（工单 58 主解析链） ----
+void TestQWeatherV1Parse() {
+    using namespace rlcd_ui;
+    // ---- current 完整样例（嵌套 .value/.unit + [0,1] 比率 + compass 风向） ----
+    WeatherNow now;
+    CHECK(ParseWeatherCurrent(kWxV1CurrentSample, &now));
+    CHECK(now.valid);
+    CHECK_EQ_str(now.text.c_str(), "多云");
+    CHECK(now.temp_c == 12.34f);                       // v1 温度为两位小数浮点
+    CHECK_EQ_str(FormatWeatherTemp(now.temp_c).c_str(), "12°");  // 展示层取整契约不变
+    CHECK(now.feels_like_c == 4.21f);
+    CHECK_EQ_int(now.humidity_percent, 100);           // 1.0 [0,1] → 100%
+    CHECK_EQ_str(now.wind_dir.c_str(), "东北风");        // compass "ne" → 中文八向
+    CHECK(now.wind_speed_kmh > 33.0f && now.wind_speed_kmh < 33.02f);  // 9.17 m/s ×3.6
+    CHECK_EQ_int(now.icon_code, 101);                  // condition.code 字符串 → int
+    // 工单 53 三字段哨兵语义保持（单位换算入解析层：hPa 直通 / m→km / 比率→%）
+    CHECK_EQ_int(now.pressure_hpa, 1018);              // lround(1018.2)，海平面气压
+    CHECK_EQ_int(now.visibility_km, 25);               // 25160 m → 25 km
+    CHECK_EQ_int(now.cloud_percent, 40);               // 0.4 → 40%
+    CHECK_EQ_int(now.uv_index, 5);                     // 票 58：current 直填（撤 7d 回填）
+    CHECK_EQ_str(now.update_time.c_str(), "09:30");    // validTime 本地形态 HH:MM
+    // ---- 缺字段：湿度/风速/体感/code/三字段/UV 缺失 → 哨兵值；关键字段在则成功 ----
+    WeatherNow minimal;
+    CHECK(ParseWeatherCurrent(kWxV1CurrentMinimalSample, &minimal));
+    CHECK(minimal.valid);
+    CHECK(minimal.temp_c == -9.2f);
+    CHECK_EQ_str(minimal.text.c_str(), "晴");
+    CHECK_EQ_int(minimal.humidity_percent, -1);
+    CHECK(minimal.wind_speed_kmh < 0.0f);              // wind.speed 缺失 → -1
+    CHECK_EQ_str(minimal.wind_dir.c_str(), "西北风");    // direction 在 → 照常映射
+    CHECK_EQ_int(minimal.icon_code, -1);               // condition.code 缺失
+    CHECK_EQ_int(minimal.pressure_hpa, -1);
+    CHECK_EQ_int(minimal.visibility_km, -1);
+    CHECK_EQ_int(minimal.cloud_percent, -1);
+    CHECK_EQ_int(minimal.uv_index, -1);                // 无 7d 回填路径 → 缺失即 -1
+    CHECK(minimal.feels_like_c == -9.2f);              // 缺体感回退实况温度
+    // ---- 边界形态：UTC 时间 / .unit 缺失（仅公制默认） ----
+    WeatherNow utc;
+    CHECK(ParseWeatherCurrent(kWxV1CurrentUtcSample, &utc));
+    CHECK_EQ_str(utc.update_time.c_str(), "01:30");    // "Z" 形态 ExtractHHMM 兼容
+    WeatherNow nounit;
+    CHECK(ParseWeatherCurrent(kWxV1CurrentNoUnitSample, &nounit));
+    CHECK(nounit.temp_c == 12.0f);                     // unit 缺失按公制 °C 接受
+    CHECK(nounit.wind_speed_kmh > 33.0f && nounit.wind_speed_kmh < 33.02f);  // 缺 unit 按 m/s
+    // ---- 关键字段缺失（无 temperature）/ problem+json 错误 body / v7 信封交叉拒绝 ----
+    WeatherNow untouched;
+    CHECK(!ParseWeatherCurrent(kWxV1CurrentNoTempSample, &untouched));
+    CHECK(!ParseWeatherCurrent(kWxV1ErrUnauthorizedSample, &untouched));   // 401 纵深防御
+    CHECK(!ParseWeatherCurrent(kWxV1ErrNoCreditSample, &untouched));       // 403 额度
+    CHECK(!ParseWeatherCurrent(kWxV1ErrNoLocationSample, &untouched));     // 400 位置
+    CHECK(!ParseWeatherCurrent(kWxNowSample, &untouched));   // v7 旧信封 → 拒绝（无交叉误认）
+    CHECK(!ParseWeatherCurrent(kWxBrokenSample, &untouched));
+    CHECK(!ParseWeatherCurrent("", &untouched));
+    CHECK(!ParseWeatherCurrent(kWxV1CurrentSample, nullptr));
+    CHECK(!untouched.valid);
+    // 非 JSON 对象（数组/标量）也拒绝
+    CHECK(!ParseWeatherCurrent("[1,2,3]", &untouched));
+    CHECK(!ParseWeatherCurrent("123", &untouched));
+
+    // ---- daily：2 天样例 + 今天日出日落回填（UV 不再经此——票 58） ----
+    std::vector<WeatherForecastDay> days;
+    WeatherNow supp;
+    CHECK(ParseWeatherDaily(kWxV1DailySample, 5, &days, &supp));
+    CHECK_EQ_int(days.size(), 2);
+    CHECK_EQ_int(days[0].year, 2026);
+    CHECK_EQ_int(days[0].month, 12);
+    CHECK_EQ_int(days[0].day, 5);                      // forecastStartTime 本地日期
+    CHECK_EQ_str(days[0].text_day.c_str(), "多云");     // daytime.condition.text
+    CHECK(days[0].temp_max_c == 14.18f);               // 全全天极值（票 58 决策）
+    CHECK(days[0].temp_min_c == 8.02f);
+    CHECK_EQ_int(days[0].icon_code, 101);              // daytime.condition.code
+    CHECK_EQ_int(days[1].day, 6);
+    CHECK(days[1].temp_min_c == -9.44f);
+    CHECK_EQ_int(days[1].icon_code, 302);              // 雷阵雨（页面按映射归雨类图标）
+    CHECK_EQ_str(days[1].text_day.c_str(), "雷阵雨");
+    CHECK_EQ_str(supp.sunrise.c_str(), "06:32");       // astro.sunrise date-time → HH:MM
+    CHECK_EQ_str(supp.sunset.c_str(), "16:51");
+    CHECK_EQ_int(supp.uv_index, -1);                   // 票 58：daily 不再回填 UV
+    // max_days 截断；today_supplement 可空
+    days.clear();
+    CHECK(ParseWeatherDaily(kWxV1DailySample, 1, &days, nullptr));
+    CHECK_EQ_int(days.size(), 1);
+    // 零结果 / 错误 body / v7 数组名交叉拒绝 / 非法，且不清空既有数据
+    CHECK(!ParseWeatherDaily(kWxV1DailyEmptySample, 5, &days, nullptr));
+    CHECK(!ParseWeatherDaily(kWxV1ErrNoLocationSample, 5, &days, nullptr));
+    CHECK(!ParseWeatherDaily(kWx7dSample, 5, &days, nullptr));  // v7 "daily" ≠ v1 "days"
+    CHECK(!ParseWeatherDaily(kWxBrokenSample, 5, &days, nullptr));
+    CHECK_EQ_int(days.size(), 1);
+    CHECK(!ParseWeatherDaily(kWxV1DailySample, 5, nullptr, nullptr));
+    CHECK(!ParseWeatherDaily(kWxV1DailySample, 0, &days, nullptr));
+
+    // ---- /geo/v2/city/lookup：lat/lon/规范名/LocationID（票 58 不动） ----
+    double lat = 0, lon = 0;
+    std::string name, id;
+    CHECK(ParseCityLookup(kWxGeoSample, &lat, &lon, &name, &id));
+    CHECK(lat > 31.29 && lat < 31.31);
+    CHECK(lon > 120.58 && lon < 120.59);
+    CHECK_EQ_str(name.c_str(), "苏州");
+    CHECK_EQ_str(id.c_str(), "101190401");
+    CHECK(!ParseCityLookup(kWxGeoNoMatchSample, &lat, &lon, &name, &id));
+    CHECK(!ParseCityLookup(kWxBrokenSample, &lat, &lon, nullptr, nullptr));
+    CHECK(!ParseCityLookup(kWxGeoSample, nullptr, nullptr, nullptr, nullptr));
+}
+
+// ---- /weather/v1/hourly（工单 44 折线图数据源，工单 58 切 v1） ----
+void TestQWeatherHourlyParse() {
+    using namespace rlcd_ui;
+    std::vector<WeatherHour> hours;
+    CHECK(ParseWeatherHourly(kWxV1HourlySample, 24, &hours));
+    CHECK_EQ_int(hours.size(), 6);
+    // 首条：forecastTime 本地小时 / 温度 / 降水概率 / 图标 / 文案
+    CHECK_EQ_int(hours[0].hour, 10);
+    CHECK(hours[0].temp_c == 12.16f);
+    CHECK_EQ_int(hours[0].pop, 0);                     // probability 0 [0,1] → 0%
+    CHECK_EQ_int(hours[0].icon_code, 101);             // condition.code
+    CHECK_EQ_str(hours[0].text.c_str(), "多云");        // condition.text
+    // 比率换算：0.1/0.2/0.8 → 10/20/80%（四舍五入无浮点毛刺）
+    CHECK_EQ_int(hours[1].pop, 10);
+    CHECK_EQ_int(hours[2].pop, 20);
+    // 极寒条目（-9.31 → 展示 -9°）+ pop 80
+    CHECK_EQ_int(hours[3].hour, 13);
+    CHECK(hours[3].temp_c == -9.31f);
+    CHECK_EQ_str(FormatWeatherTemp(hours[3].temp_c).c_str(), "-9°");
+    CHECK_EQ_int(hours[3].pop, 80);
+    // condition 缺失 → 哨兵值；precipitation 缺失 → pop 0（极热 40 条目）
+    CHECK_EQ_int(hours[4].icon_code, -1);
+    CHECK(hours[4].text.empty());
+    CHECK_EQ_int(hours[4].pop, 0);
+    CHECK(hours[4].temp_c == 40.0f);
+    // probability 越界（1.5 → 150）夹取到 100
+    CHECK_EQ_int(hours[5].pop, 100);
+    // max_hours 截断
+    hours.clear();
+    CHECK(ParseWeatherHourly(kWxV1HourlySample, 3, &hours));
+    CHECK_EQ_int(hours.size(), 3);
+    // 空数组 / problem+json 错误 body / v7 数组名交叉拒绝 / 非法 JSON / 空串 /
+    // 空指针 → false，out 不修改
+    CHECK(!ParseWeatherHourly(kWxV1HourlyEmptySample, 24, &hours));
+    CHECK(!ParseWeatherHourly(kWxV1ErrNoCreditSample, 24, &hours));   // 403 纵深防御
+    CHECK(!ParseWeatherHourly(kWx24hSample, 24, &hours));  // v7 "hourly" ≠ v1 "hours"
+    CHECK(!ParseWeatherHourly(kWxBrokenSample, 24, &hours));
+    CHECK(!ParseWeatherHourly("", 24, &hours));
+    CHECK(!ParseWeatherHourly(kWxV1HourlySample, 24, nullptr));
+    CHECK_EQ_int(hours.size(), 3);
+    // 全部条目缺 temperature（关键字段）→ 无有效条目 → false
+    CHECK(!ParseWeatherHourly(kWxV1HourlyNoTempSample, 24, &hours));
+    CHECK_EQ_int(hours.size(), 3);
+    // max_hours<=0 拒绝
+    CHECK(!ParseWeatherHourly(kWxV1HourlySample, 0, &hours));
+}
+
+// ---- v7 遗留解析器（test-only 参照，工单 58 迁移期保留）----
+// 断言与 v7 时代（工单 12/44/53）逐条一致：新旧并行验证的旧侧基准。
+void TestQWeatherV7ReferenceParse() {
     using namespace rlcd_ui;
     // ---- /v7/weather/now 完整样例 ----
     WeatherNow now;
-    CHECK(ParseWeatherNow(kWxNowSample, &now));
+    CHECK(ParseWeatherNowV7(kWxNowSample, &now));
     CHECK(now.valid);
     CHECK_EQ_str(now.text.c_str(), "多云");
     CHECK(now.temp_c == 12.0f);
@@ -3916,7 +4114,7 @@ void TestQWeatherParse() {
     CHECK_EQ_str(now.update_time.c_str(), "09:30");  // obsTime 的 HH:MM
     // ---- 缺字段：湿度/风速/体感/图标 缺失 → 哨兵值，temp/text 在则成功 ----
     WeatherNow minimal;
-    CHECK(ParseWeatherNow(kWxNowMinimalSample, &minimal));
+    CHECK(ParseWeatherNowV7(kWxNowMinimalSample, &minimal));
     CHECK(minimal.valid);
     CHECK(minimal.temp_c == -9.0f);
     CHECK_EQ_str(minimal.text.c_str(), "晴");
@@ -3929,19 +4127,19 @@ void TestQWeatherParse() {
     CHECK(minimal.feels_like_c == -9.0f);  // 缺体感回退实况温度
     // ---- 错误码 / 非法 JSON / 空指针拒绝，out 不修改 ----
     WeatherNow untouched;
-    CHECK(!ParseWeatherNow(kWxNowAuthFailSample, &untouched));
-    CHECK(!ParseWeatherNow(kWxBrokenSample, &untouched));
-    CHECK(!ParseWeatherNow("", &untouched));
-    CHECK(!ParseWeatherNow(kWxNowSample, nullptr));
+    CHECK(!ParseWeatherNowV7(kWxNowAuthFailSample, &untouched));
+    CHECK(!ParseWeatherNowV7(kWxBrokenSample, &untouched));
+    CHECK(!ParseWeatherNowV7("", &untouched));
+    CHECK(!ParseWeatherNowV7(kWxNowSample, nullptr));
     CHECK(!untouched.valid);
     // 非 JSON 对象（数组/标量）也拒绝
-    CHECK(!ParseWeatherNow("[1,2,3]", &untouched));
-    CHECK(!ParseWeatherNow("123", &untouched));
+    CHECK(!ParseWeatherNowV7("[1,2,3]", &untouched));
+    CHECK(!ParseWeatherNowV7("123", &untouched));
 
     // ---- /v7/weather/7d：2 天样例 + 今天增强字段回填 ----
     std::vector<WeatherForecastDay> days;
     WeatherNow supp;
-    CHECK(ParseWeather7d(kWx7dSample, 5, &days, &supp));
+    CHECK(ParseWeather7dV7(kWx7dSample, 5, &days, &supp));
     CHECK_EQ_int(days.size(), 2);
     CHECK_EQ_int(days[0].year, 2026);
     CHECK_EQ_int(days[0].month, 12);
@@ -3958,66 +4156,143 @@ void TestQWeatherParse() {
     CHECK_EQ_str(supp.sunset.c_str(), "16:51");
     // max_days 截断；today_supplement 可空
     days.clear();
-    CHECK(ParseWeather7d(kWx7dSample, 1, &days, nullptr));
+    CHECK(ParseWeather7dV7(kWx7dSample, 1, &days, nullptr));
     CHECK_EQ_int(days.size(), 1);
     // 零结果 / 非法拒绝且不清空既有数据
-    CHECK(!ParseWeather7d(kWx7dEmptySample, 5, &days, nullptr));
-    CHECK(!ParseWeather7d(kWxBrokenSample, 5, &days, nullptr));
+    CHECK(!ParseWeather7dV7(kWx7dEmptySample, 5, &days, nullptr));
+    CHECK(!ParseWeather7dV7(kWxBrokenSample, 5, &days, nullptr));
     CHECK_EQ_int(days.size(), 1);
-    CHECK(!ParseWeather7d(kWx7dSample, 5, nullptr, nullptr));
+    CHECK(!ParseWeather7dV7(kWx7dSample, 5, nullptr, nullptr));
 
-    // ---- /geo/v2/city/lookup：lat/lon/规范名/LocationID ----
-    double lat = 0, lon = 0;
-    std::string name, id;
-    CHECK(ParseCityLookup(kWxGeoSample, &lat, &lon, &name, &id));
-    CHECK(lat > 31.29 && lat < 31.31);
-    CHECK(lon > 120.58 && lon < 120.59);
-    CHECK_EQ_str(name.c_str(), "苏州");
-    CHECK_EQ_str(id.c_str(), "101190401");
-    CHECK(!ParseCityLookup(kWxGeoNoMatchSample, &lat, &lon, &name, &id));
-    CHECK(!ParseCityLookup(kWxBrokenSample, &lat, &lon, nullptr, nullptr));
-    CHECK(!ParseCityLookup(kWxGeoSample, nullptr, nullptr, nullptr, nullptr));
-}
-
-// ---- /v7/weather/24h（工单 44：折线图数据源解析） ----
-void TestQWeather24hParse() {
-    using namespace rlcd_ui;
+    // ---- /v7/weather/24h（工单 44：折线图数据源解析） ----
     std::vector<WeatherHour> hours;
-    CHECK(ParseWeather24h(kWx24hSample, 24, &hours));
+    CHECK(ParseWeather24hV7(kWx24hSample, 24, &hours));
     CHECK_EQ_int(hours.size(), 6);
-    // 首条：fxTime 本地小时 / 温度 / 降水概率 / 图标 / 文案
     CHECK_EQ_int(hours[0].hour, 10);
     CHECK(hours[0].temp_c == 12.0f);
     CHECK_EQ_int(hours[0].pop, 0);
     CHECK_EQ_int(hours[0].icon_code, 101);
     CHECK_EQ_str(hours[0].text.c_str(), "多云");
-    // 极寒条目（-9）+ pop=80
     CHECK_EQ_int(hours[3].hour, 13);
     CHECK(hours[3].temp_c == -9.0f);
     CHECK_EQ_int(hours[3].pop, 80);
-    // icon/text 缺失 → 哨兵值；pop 缺失 → 0（极热 40 条目）
     CHECK_EQ_int(hours[4].icon_code, -1);
     CHECK(hours[4].text.empty());
     CHECK_EQ_int(hours[4].pop, 0);
     CHECK(hours[4].temp_c == 40.0f);
-    // pop 越界（150）夹取到 100
-    CHECK_EQ_int(hours[5].pop, 100);
-    // max_hours 截断
+    CHECK_EQ_int(hours[5].pop, 100);  // pop 越界（150）夹取到 100
     hours.clear();
-    CHECK(ParseWeather24h(kWx24hSample, 3, &hours));
+    CHECK(ParseWeather24hV7(kWx24hSample, 3, &hours));
     CHECK_EQ_int(hours.size(), 3);
     // 空数组 / 订阅档拒绝（402）/ 非法 JSON / 空串 / 空指针 → false，out 不修改
-    CHECK(!ParseWeather24h(kWx24hEmptySample, 24, &hours));
-    CHECK(!ParseWeather24h(kWx24hDeniedSample, 24, &hours));
-    CHECK(!ParseWeather24h(kWxBrokenSample, 24, &hours));
-    CHECK(!ParseWeather24h("", 24, &hours));
-    CHECK(!ParseWeather24h(kWx24hSample, 24, nullptr));
+    CHECK(!ParseWeather24hV7(kWx24hEmptySample, 24, &hours));
+    CHECK(!ParseWeather24hV7(kWx24hDeniedSample, 24, &hours));
+    CHECK(!ParseWeather24hV7(kWxBrokenSample, 24, &hours));
+    CHECK(!ParseWeather24hV7("", 24, &hours));
+    CHECK(!ParseWeather24hV7(kWx24hSample, 24, nullptr));
     CHECK_EQ_int(hours.size(), 3);
-    // 全部条目缺 temp（关键字段）→ 无有效条目 → false
-    CHECK(!ParseWeather24h(kWx24hNoTempSample, 24, &hours));
+    CHECK(!ParseWeather24hV7(kWx24hNoTempSample, 24, &hours));
     CHECK_EQ_int(hours.size(), 3);
-    // max_hours<=0 拒绝
-    CHECK(!ParseWeather24h(kWx24hSample, 0, &hours));
+    CHECK(!ParseWeather24hV7(kWx24hSample, 0, &hours));
+}
+
+// ---- 新旧并行验证（票 58 验收项；公告迁移建议第 3 条）----
+// 同一气象场景（苏州 2026-12-05 09:30 多云 12°）的 v7 旧样例 × V7 参照解析器
+// 与 v1 新样例 × v1 解析器：断言展示层关键字段等价——温度/极值/湿度%/风/
+// 日出日落/UV/折线点集。v1 原始值为浮点+换算单位，等价比较在展示层（Format*
+// 输出与取整语义）与哨兵值粒度进行。
+void TestQWeatherV7V1Equivalence() {
+    using namespace rlcd_ui;
+    // ---- 实况：v7 now × V7 vs v1 current ----
+    WeatherNow n7, n1;
+    CHECK(ParseWeatherNowV7(kWxNowSample, &n7));
+    CHECK(ParseWeatherCurrent(kWxV1CurrentSample, &n1));
+    CHECK_EQ_str(FormatWeatherTemp(n7.temp_c).c_str(),
+                 FormatWeatherTemp(n1.temp_c).c_str());            // "12°"
+    CHECK_EQ_str(FormatWeatherTemp(n7.feels_like_c).c_str(),
+                 FormatWeatherTemp(n1.feels_like_c).c_str());      // "4°"
+    CHECK_EQ_int(n7.humidity_percent, n1.humidity_percent);        // 100
+    CHECK_EQ_int(n7.cloud_percent, n1.cloud_percent);              // 40
+    CHECK_EQ_int(n7.pressure_hpa, n1.pressure_hpa);                // 1018
+    CHECK_EQ_int(n7.visibility_km, n1.visibility_km);              // 25
+    CHECK_EQ_int(n7.icon_code, n1.icon_code);                      // 101
+    CHECK_EQ_str(n7.text.c_str(), n1.text.c_str());                // "多云"
+    CHECK_EQ_str(n7.wind_dir.c_str(), n1.wind_dir.c_str());        // "东北风"
+    CHECK_EQ_str(FormatWeatherWind(n7.wind_dir, n7.wind_speed_kmh).c_str(),
+                 FormatWeatherWind(n1.wind_dir, n1.wind_speed_kmh).c_str());  // "东北风 33km/h"
+    CHECK_EQ_int(static_cast<int>(std::lroundf(n7.wind_speed_kmh)),
+                 static_cast<int>(std::lroundf(n1.wind_speed_kmh)));          // 33
+    CHECK_EQ_str(n7.update_time.c_str(), n1.update_time.c_str());  // "09:30"
+    // 头部指标格整体等价（工单 48 R2 消费端：湿度/UV/风/日出日落短值文案）
+    // ——UV 与日出日落在 v1 来自 current+daily 两源，v7 来自 now+7d 两源，
+    // 先各自组装完整 WeatherNow 再比 ComposeWeatherMetrics 输出
+    WeatherNow s7, s1;
+    std::vector<WeatherForecastDay> dd7, dd1;  // supplement 路径 out_days 必非空（契约）
+    CHECK(ParseWeather7dV7(kWx7dSample, 5, &dd7, &s7));   // v7：UV/日出日落回填
+    CHECK(ParseWeatherDaily(kWxV1DailySample, 5, &dd1, &s1));  // v1：日出日落回填
+    n7.uv_index = s7.uv_index;                                // v7 UV 借 7d 今日条
+    n7.sunrise = s7.sunrise;
+    n7.sunset = s7.sunset;
+    // v1 UV 已由 ParseWeatherCurrent 直填（n1.uv_index），仅补日出日落
+    n1.sunrise = s1.sunrise;
+    n1.sunset = s1.sunset;
+    CHECK_EQ_int(n7.uv_index, n1.uv_index);                   // 5 == 5
+    CHECK_EQ_str(n7.sunrise.c_str(), n1.sunrise.c_str());     // "06:32"
+    CHECK_EQ_str(n7.sunset.c_str(), n1.sunset.c_str());       // "16:51"
+    const WeatherMetricCells m7 = ComposeWeatherMetrics(n7);
+    const WeatherMetricCells m1 = ComposeWeatherMetrics(n1);
+    CHECK_EQ_str(m7.humidity.c_str(), m1.humidity.c_str());   // "100%"
+    CHECK_EQ_str(m7.uv.c_str(), m1.uv.c_str());               // "UV5"
+    CHECK_EQ_str(m7.wind.c_str(), m1.wind.c_str());           // "东北风33"
+    CHECK_EQ_str(m7.sunrise.c_str(), m1.sunrise.c_str());
+    CHECK_EQ_str(m7.sunset.c_str(), m1.sunset.c_str());
+    // ---- 缺字段样例等价（哨兵语义逐项一致 → 展示层降级形态一致） ----
+    WeatherNow g7, g1;
+    CHECK(ParseWeatherNowV7(kWxNowMinimalSample, &g7));
+    CHECK(ParseWeatherCurrent(kWxV1CurrentMinimalSample, &g1));
+    CHECK_EQ_str(FormatWeatherTemp(g7.temp_c).c_str(),
+                 FormatWeatherTemp(g1.temp_c).c_str());        // "-9°"
+    CHECK_EQ_str(g7.text.c_str(), g1.text.c_str());            // "晴"
+    CHECK_EQ_int(g7.humidity_percent, g1.humidity_percent);    // -1
+    CHECK_EQ_int(g7.icon_code, g1.icon_code);                  // -1
+    CHECK_EQ_int(g7.pressure_hpa, g1.pressure_hpa);            // -1
+    CHECK_EQ_int(g7.visibility_km, g1.visibility_km);          // -1
+    CHECK_EQ_int(g7.cloud_percent, g1.cloud_percent);          // -1
+    CHECK_EQ_str(g7.wind_dir.c_str(), g1.wind_dir.c_str());    // "西北风"
+    CHECK(g7.wind_speed_kmh < 0.0f && g1.wind_speed_kmh < 0.0f);
+    // ---- 每日预报：日期/极值展示/现象/图标逐日等价 ----
+    std::vector<WeatherForecastDay> d7, d1;
+    CHECK(ParseWeather7dV7(kWx7dSample, 5, &d7, nullptr));
+    CHECK(ParseWeatherDaily(kWxV1DailySample, 5, &d1, nullptr));
+    CHECK_EQ_int(d7.size(), d1.size());
+    for (size_t i = 0; i < d7.size() && i < d1.size(); ++i) {
+        CHECK_EQ_int(d7[i].year, d1[i].year);
+        CHECK_EQ_int(d7[i].month, d1[i].month);
+        CHECK_EQ_int(d7[i].day, d1[i].day);
+        CHECK_EQ_int(d7[i].icon_code, d1[i].icon_code);
+        CHECK_EQ_str(d7[i].text_day.c_str(), d1[i].text_day.c_str());
+        CHECK_EQ_str(FormatWeatherTemp(d7[i].temp_max_c).c_str(),
+                     FormatWeatherTemp(d1[i].temp_max_c).c_str());   // "14°"/"13°"
+        CHECK_EQ_str(FormatWeatherTemp(d7[i].temp_min_c).c_str(),
+                     FormatWeatherTemp(d1[i].temp_min_c).c_str());   // "8°"/"-9°"
+        // 6 类图标归并等价（同码表 → 同图标）
+        CHECK(WeatherIconFromCode(d7[i].icon_code) == WeatherIconFromCode(d1[i].icon_code));
+    }
+    // ---- 折线点集：hour/展示温度/pop/图标/文案逐条等价 ----
+    std::vector<WeatherHour> h7, h1;
+    CHECK(ParseWeather24hV7(kWx24hSample, 24, &h7));
+    CHECK(ParseWeatherHourly(kWxV1HourlySample, 24, &h1));
+    CHECK_EQ_int(h7.size(), h1.size());
+    for (size_t i = 0; i < h7.size() && i < h1.size(); ++i) {
+        CHECK_EQ_int(h7[i].hour, h1[i].hour);
+        CHECK_EQ_str(FormatWeatherTemp(h7[i].temp_c).c_str(),
+                     FormatWeatherTemp(h1[i].temp_c).c_str());
+        CHECK_EQ_int(h7[i].pop, h1[i].pop);
+        CHECK_EQ_int(h7[i].icon_code, h1[i].icon_code);
+        CHECK_EQ_str(h7[i].text.c_str(), h1[i].text.c_str());
+    }
+    // 折线图纯函数消费等价（工单 44 HourChartModel：同点集 → 同几何映射输入）
+    CHECK_EQ_int(MaxPopToday(h7), MaxPopToday(h1));            // 100（越界夹取后同值）
 }
 
 // ---- 增强信息一行小字已随工单 48 R2 固化拆除（FormatWeatherInfoLine 移除；
@@ -6606,11 +6881,14 @@ int main() {
     TestOtaServerTimeUtcSemantics();
     TestWeatherIconFromCode();
     TestWeatherIconFromText();
+    TestWindDirCnFromCompass();
     TestWeatherStatusClassify();
     TestWeatherFormatters();
     TestWeatherWeekdayAndCity();
-    TestQWeatherParse();
-    TestQWeather24hParse();
+    TestQWeatherV1Parse();
+    TestQWeatherHourlyParse();
+    TestQWeatherV7ReferenceParse();
+    TestQWeatherV7V1Equivalence();
     TestTimeSyncPolicy();
     TestMusicModelModes();
     TestMusicModelTrackEndPolicy();

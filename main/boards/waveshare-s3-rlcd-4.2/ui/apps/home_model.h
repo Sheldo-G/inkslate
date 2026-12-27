@@ -225,27 +225,34 @@ HomeClockTexts ComposeClockTextsUnsynced(const WeatherNow& weather);
 
 // ==================== 3b. 横幅多指标格（工单 52：当日天气数值上横幅） ====================
 //
-// 数据源映射（WeatherProvider 现有只读缓存，零新 API 字段/零阻塞调用，§2.2）：
-//   feels    = now.feels_like_c          （/v7/weather/now feelsLike，工单 12 已解析）
-//   humidity = now.humidity_percent      （now humidity，工单 12 已解析）
-//   uv       = now.uv_index              （/v7/weather/7d 今日条 uvIndex 回填，工单 12）
-//   wind     = now.wind_dir+wind_speed   （now windDir/windSpeed；中文风向经
-//                                         WindDirCompass 转罗盘缩写——指标标签
-//                                         无中文纪律，45/48 先例）
-//   pop      = 24h 逐小时 pop 的当日峰值 （/v7/weather/24h，工单 44 已解析；
-//                                         MaxPopToday 纯函数聚合）
-//   range    = forecast[0] temp_min/max  （/v7/weather/7d 今日条，工单 12 已解析）
-//   sun      = now.sunrise/sunset        （7d 今日条回填；↑/↓ Unifont 文字行）
-//   pressure = now.pressure_hpa          （/v7/weather/now pressure，工单 53 解析；
-//                                         官方文档双确认：站点气压 hPa）
-//   vis      = now.visibility_km         （now vis，工单 53；能见度 km）
-//   cloud    = now.cloud_percent         （now cloud，工单 53；云量 %，API 可 null）
+// 数据源映射（WeatherProvider 现有只读缓存，零新 API 字段/零阻塞调用，§2.2；
+// 工单 58 起端点为天气 API v1，字段经解析层换算后契约不变）：
+//   feels    = now.feels_like_c          （v1 current feelsLike.value，工单 12 已解析）
+//   humidity = now.humidity_percent      （current humidity [0,1]→%，工单 12 已解析）
+//   uv       = now.uv_index              （v1 current uvIndex 直填——工单 58 撤销
+//                                         v7"借 7d 今日条目回填"路径）
+//   wind     = now.wind_dir+wind_speed   （current wind.direction.compass 经解析层
+//                                         映射中文八向 + wind.speed m/s→km/h；中文
+//                                         风向经 WindDirCompass 转罗盘缩写——指标
+//                                         标签无中文纪律，45/48 先例）
+//   pop      = 24h 逐小时 pop 的当日峰值 （v1 hourly precipitation.probability
+//                                         [0,1]→%，工单 44 已解析；MaxPopToday
+//                                         纯函数聚合）
+//   range    = forecast[0] temp_min/max  （v1 daily 今日条 temperatureMin/Max.value
+//                                         全全天，工单 12 已解析）
+//   sun      = now.sunrise/sunset        （daily 今日条 astro.* 回填；↑/↓ Unifont 文字行）
+//   pressure = now.pressure_hpa          （v1 current pressure.value 海平面 hPa，
+//                                         工单 53 解析）
+//   vis      = now.visibility_km         （current visibility 米→km，工单 53）
+//   cloud    = now.cloud_percent         （current cloudCover [0,1]→%，工单 53）
 //
 // 标签形态（无中文：图标 + 英文缩写/符号；数字/符号走 font_wc_uni16）：
 //   feels "24°" / humidity "55%" / uv "UV3" / wind "SE12" / pop "40%" /
 //   range "8/15°"；缺数据 = 空串（页面逐项隐藏，优雅降级不闪空框）。
 
-// 中文风向 → 罗盘缩写（QWeather windDir 八向 + 无风向；未知/空 → ""）
+// 中文风向 → 罗盘缩写（QWeather windDir 八向 + 无风向；未知/空 → ""）。
+// 工单 58：v1 wind.direction.compass 已在解析层经 WindDirCnFromCompass 映射回
+// 中文八向（services.h wind_dir 契约不变），本函数消费端零改动。
 std::string WindDirCompass(const std::string& dir_cn);
 
 // 24h 逐小时降水概率当日峰值（空/全负 → -1 = 无数据）
@@ -258,7 +265,7 @@ struct HomeBandCells {
     std::string wind;      // "SE12"（罗盘缩写+取整风速）
     std::string pop;       // "40%"
     std::string range;     // "8/15°"（今日最低/最高）
-    // 工单 53 三字段（/v7/weather/now 解析增量；单位标注纪律 hPa/km/%；无中文）
+    // 工单 53 三字段（v1 current 解析增量，工单 58 迁移；单位标注纪律 hPa/km/%；无中文）
     std::string pressure;    // "1018hPa"
     std::string visibility;  // "25km"
     std::string cloud;       // "40%"

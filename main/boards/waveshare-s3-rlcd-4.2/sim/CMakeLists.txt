@@ -244,6 +244,10 @@ else()
     add_executable(rlcd_t44_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t44_weather_shots.cc")
     target_link_libraries(rlcd_t44_shots PRIVATE sim_core)
 
+    # ---- 工单 58 QWeather v1 迁移验收截图工具：v7/v1 同场景注入对照 + 降级复证 ----
+    add_executable(rlcd_t58_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t58_qwv1_shots.cc")
+    target_link_libraries(rlcd_t58_shots PRIVATE sim_core)
+
     # ---- 工单 43 主页仪表盘验收截图工具：全情绪画廊 + 两态全景 + 状态行全态 ----
     add_executable(rlcd_t43_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t43_home_shots.cc")
     target_link_libraries(rlcd_t43_shots PRIVATE sim_core)

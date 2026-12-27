@@ -61,12 +61,13 @@ struct WeatherNow {
     // ---- 工单 12 增量字段（带默认值，既有 Mock/实现零改动编译） ----
     int icon_code = -1;         // QWeather 天气现象代码（100..999）；-1 = 无（页面按 text 兜底映射）
     int64_t fetched_unix = 0;   // 本机成功获取/写入时刻（epoch 秒）；<=0 = 未知（墙钟未同步）
-    // ---- 工单 53 增量字段（同款只扩不破模式；/v7/weather/now 三字段，官方文档
-    // 双确认：pressure = 站点气压 hPa / vis = 能见度 km / cloud = 云量 %（可能 null）；
-    // v7 数值全字符串，解析层 strtol；负值 = 无数据/缺字段） ----
-    int pressure_hpa = -1;      // 气压 hPa（"1018" → 1018）
-    int visibility_km = -1;     // 能见度 km（"25" → 25）
-    int cloud_percent = -1;     // 云量 %（"40" → 40；API 可 null → -1）
+    // ---- 工单 53 增量字段（同款只扩不破模式；实况三字段，官方文档双确认；
+    // 工单 58 起取自 v1 current：pressure.value = 海平面气压 hPa（v7 为站点气压，
+    // v1 无站点字段）/ visibility 米→km / cloudCover [0,1]→%；单位换算在解析层，
+    // 负值 = 无数据/缺字段） ----
+    int pressure_hpa = -1;      // 气压 hPa（v1 "1018.2" → 1018）
+    int visibility_km = -1;     // 能见度 km（v1 "25160 m" → 25）
+    int cloud_percent = -1;     // 云量 %（v1 "0.4" → 40；API 可缺 → -1）
 };
 
 struct WeatherForecastDay {
@@ -78,7 +79,9 @@ struct WeatherForecastDay {
 };
 
 // 逐小时预报条目（工单 44：天气页 24h 温度/降水折线图数据源）。
-// 对应 QWeather GET /v7/weather/24h 的 hourly[] 数组元素（fxTime/temp/pop/icon/text）。
+// 对应 QWeather GET /weather/v1/hourly 的 hours[] 数组元素（工单 58 自 v7 24h
+// 迁移：forecastTime/temperature.value/precipitation.probability/condition.*，
+// 单位换算在解析层，本结构契约不变）。
 struct WeatherHour {
     int hour = -1;          // 本地小时 0..23（fxTime 的 HH；-1 = 无效）
     float temp_c = 0.0f;    // 该小时温度
