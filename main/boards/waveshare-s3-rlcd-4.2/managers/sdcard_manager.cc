@@ -52,7 +52,52 @@ SdcardManager::~SdcardManager() {
     }
 }
 
+bool SdcardManager::acquireIoLease() {
+    // 与 remount() 的双侧握手（均为 SC 原子）：
+    // - 首检 remounting_ 快速失败；
+    // - 计数 +1 后复检——若复检见 remounting_=true，说明 remount 的置位发生在
+    //   本次 acquire 首检之后，退还租约并失败（remount 侧可能已判空继续卸载）；
+    // - 若复检仍为 false，则本次计数 +1 顺序先于 remount 的 ioBusy() 检查
+    //   （remount 先置位后查计数），remount 必看到计数 ≥1 而拒绝——不会双方
+    //   同时推进。
+    if (remounting_.load()) {
+        return false;
+    }
+    io_lease_count_.fetch_add(1);
+    if (remounting_.load()) {
+        io_lease_count_.fetch_sub(1);
+        return false;
+    }
+    return true;
+}
+
+void SdcardManager::releaseIoLease() {
+    io_lease_count_.fetch_sub(1);
+}
+
+SdcardManager::IoLease::IoLease() {
+    ok_ = SdcardManager::getInstance().acquireIoLease();
+}
+
+SdcardManager::IoLease::~IoLease() {
+    if (ok_) {
+        SdcardManager::getInstance().releaseIoLease();
+    }
+}
+
 bool SdcardManager::remount() {
+    // 工单 51（审计 D-04）：重挂载与活跃 I/O 互斥。旧实现直接卸载重挂，
+    // 播放/录音任务持有的 FILE* 会在已卸载的 FS 上继续读写（失败/损坏）。
+    // 现在：串行化并发 remount；置位 remounting_ 后拒绝新租约；已有租约
+    // （播放/录音进行中）→ 本次拒绝，调用方回屏"使用中"文案。
+    std::lock_guard<std::mutex> lock(remount_mutex_);
+    remounting_.store(true);
+    if (ioBusy()) {
+        remounting_.store(false);
+        ESP_LOGW(TAG, "SD 卡有活跃 I/O（播放/录音进行中），拒绝重挂载");
+        return false;
+    }
+
     // 已挂载 → 先正常卸载（刷回 FAT 缓存），再走与开机一致的 init() 重挂
     if (mounted_ && card_) {
         esp_vfs_fat_sdcard_unmount(mount_point_, card_);
@@ -60,7 +105,9 @@ bool SdcardManager::remount() {
         mounted_ = false;
         ESP_LOGI(TAG, "SD 卡已卸载，准备重新挂载");
     }
-    return init();
+    const bool ok = init();
+    remounting_.store(false);
+    return ok;
 }
 
 std::vector<std::string> SdcardManager::listFiles(const char* dir_path, const char* extension) {

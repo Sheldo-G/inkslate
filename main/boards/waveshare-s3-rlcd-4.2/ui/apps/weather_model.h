@@ -113,6 +113,39 @@ void CivilFromEpochDays(int epoch_days, int* year, int* month, int* day);
 // secret_config.h 出厂默认占位值判定（"your_qweather_api_key_here" 等）
 bool IsWeatherPlaceholder(const std::string& value);
 
+// ---------- 和风 API host 白名单（工单 60 S-06：断"自签 TLS 域名外带 Key"链） ----------
+// 后缀集来源（2026-12-27 核实当期官方文档，中英双版一致；原文存档
+// evidence/t60/round1/qw_api_host_zh.txt / qw_api_host_en.txt）：
+//   https://dev.qweather.com/docs/configuration/api-host/
+//     · 专用 API Host：系统随机分配、帐号唯一，形如 h2a9cf3mhs.xy.qweatherapi.com
+//       → 注册域 qweatherapi.com（二级标签随机，故按后缀放行而非全名枚举）
+//     · 传统公共地址：api.qweather.com / devapi.qweather.com / geoapi.qweather.com
+//       （官方明示 2026 起逐步停服，仍属官方域，存量设备可用）→ 注册域 qweather.com
+//   官方另明示"API Host 本身是身份认证的一部分"——故 host 属半敏感：仅对持会话
+//   token 的请求原值可见（工单 60 GET 掩码口径），且必须是官方域。
+// 双闸消费点：① 配置面写入闸 = WebConfigModel::SetTextValue（Web/串口/MCP 三通道
+// 同一函数，非官方域直接拒写）；② 客户端执行闸 = QWeatherClient::LoadConfig
+//（NVS 若被其它路径/旧固件写进非官方 host，一律视同未配置——绝不把
+// X-QW-Api-Key 发往非官方域）。
+constexpr const char* kQWeatherHostDedicated = "qweatherapi.com";  // 专用 API Host
+constexpr const char* kQWeatherHostLegacy = "qweather.com";        // 传统公共地址
+// 与 webcfg_model.cc kTextKeys 中 weather.api_host 的 max_len 同值（镜像契约）
+constexpr size_t kWeatherHostMaxLen = 128;
+
+// 归一化：去首尾空白 + ASCII 小写 + 剥 scheme（http:// / https:// / //）+ 自
+// '/' '?' '#' 截断（路径/查询/锚点不属于 host）+ 去尾点。**不**剥端口与
+// userinfo——留给 IsOfficialWeatherHost 拒绝（静默改写会掩盖用户输错的事实）。
+std::string NormalizeWeatherHost(const std::string& raw);
+
+// 白名单判定（内部先 NormalizeWeatherHost）：字符集 [a-z0-9.-] + 标签 1..63 +
+// 无空标签/尾点/端口/userinfo/空白 + 总长 ≤ kWeatherHostMaxLen + 官方后缀按
+// **点边界**匹配（拒 evilqweatherapi.com / qweatherapi.com.evil.net / 裸 IP /
+// 自签域名）。空串 = false（"未配置"由调用方另行处理，不与"合法"混同）。
+bool IsOfficialWeatherHost(const std::string& host);
+
+// 拒绝态错误文案的后缀清单片段（配置页提示与 REST 报错同源，防口径漂移）
+std::string WeatherHostAllowedHint();
+
 // ---------- 城市配置（NVS 契约见文件头） ----------
 constexpr const char* kWeatherSettingsNs = "ui";
 constexpr const char* kWeatherCityKey = "weather.city";

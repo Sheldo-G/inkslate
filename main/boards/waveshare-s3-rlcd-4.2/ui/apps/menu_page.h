@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "ui/apps/menu_model.h"
+#include "ui/apps/battery_cache.h"  // 工单 51 延后项 1：电量 10s 缓存共享件
 #include "ui/framework/app_context.h"
 #include "ui/framework/key_semantics.h"
 #include "ui/framework/page.h"
@@ -168,8 +169,8 @@ private:
     int reject_count_ = 0;
     size_t built_count_ = 0;  // RebuildEntries 时的条目数（Reload 后变化才重建）
     int dot_capsule_x_ = 0;   // 进度胶囊左缘（观测面）
-    int last_battery_level_ = -2;   // 状态栏电量缓存（-2 = 未采样；BatteryProvider 10s 契约）
-    uint32_t last_battery_ms_ = 0;
+    // 状态栏电量缓存（工单 51 延后项 1：BatteryProvider 10s 契约共享件）
+    BatteryCache battery_cache_;
 
     lv_obj_t* root_ = nullptr;
     // 工单 35 常驻状态栏（两排布共享）

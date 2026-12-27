@@ -69,6 +69,27 @@ inline uint32_t NextRetryBackoffMs(uint32_t current_ms) {
                                      : static_cast<uint32_t>(next);
 }
 
+// UTC tm → epoch 秒（等价 timegm；设备端 newlib 不提供 timegm，故自写纯函数，
+// 设备与宿主同源）。工单 51：硬件 RTC 固定存 UTC——写入侧 gmtime_r（见设备段
+// SyncNow），读取侧本函数，转换对称、与用户时区无关（修复旧"RTC 存编译期默认
+// 时区本地时间 + 读取侧 mktime 按当时 TZ 解释"的不对称：非默认时区重启后偏移）。
+// 算法 = Hinnant days_from_civil（与 weather_model EpochDaysFromDate 同款）。
+// 只用 tm_year/tm_mon/tm_mday/tm_hour/tm_min/tm_sec；tm_wday/tm_yday/tm_isdst
+// 不参与（UTC 语义下无 DST）。字段不做范围校验——调用方来源为 RTC BCD 解码
+// 或 gmtime_r 输出，均为合法历法值。
+inline time_t TimegmUtc(const struct tm& t) {
+    const long long y = t.tm_year + 1900 - (t.tm_mon <= 1 ? 1 : 0);  // 3 月起算年
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);            // [0,399]
+    const unsigned m = static_cast<unsigned>(t.tm_mon) + 1;               // 1-12
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 +
+                         static_cast<unsigned>(t.tm_mday) - 1;            // [0,365]
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;           // [0,146096]
+    const long long days = era * 146097LL + static_cast<long long>(doe) - 719468LL;
+    return static_cast<time_t>(days * 86400LL + t.tm_hour * 3600LL +
+                               t.tm_min * 60LL + t.tm_sec);
+}
+
 #ifdef ESP_PLATFORM  // ---------- 设备段（仅设备目标编译） ----------
 
 namespace detail {
@@ -122,8 +143,12 @@ inline bool SyncNow() {
         detail::NtpSyncedFlag().store(true);
         // NTP 同步成功后再次确认时区（以防其他模块覆盖；NVS 优先，工单 07）
         ApplyTimezoneEnv();
-        // 仅真成功才写硬件 RTC（断电保时间；首启 NTP→RTC 行为与改造前一致）
-        SensorManager::getInstance().setRtcTime(&t);
+        // 仅真成功才写硬件 RTC（断电保时间；首启 NTP→RTC 行为与改造前一致）。
+        // 工单 51：RTC 固定存 UTC（gmtime_r）——读取侧 SensorManager::init /
+        // data_update_task 用 time_sync::TimegmUtc 对称还原，与用户时区解耦。
+        struct tm t_utc;
+        gmtime_r(&now, &t_utc);
+        SensorManager::getInstance().setRtcTime(&t_utc);
         ESP_LOGI("TimeSync", "NTP 同步成功: %04d-%02d-%02d %02d:%02d:%02d",
                  t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
                  t.tm_hour, t.tm_min, t.tm_sec);

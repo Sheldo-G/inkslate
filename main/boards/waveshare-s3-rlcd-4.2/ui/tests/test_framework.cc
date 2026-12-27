@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "ui/apps/calendar_model.h"
+#include "ui/apps/battery_cache.h"  // 工单 51 延后项 1：电量 10s 缓存共享件
 #include "main/ota_server_time.h"  // 工单 22（repo 根经 run_tests.ps1 -I 注入）
 #include "managers/time_sync.h"  // 工单 20（时间同步职责点纯判定段；板级根经 -I 注入）
 #include "ui/apps/chat_model.h"
@@ -49,6 +50,7 @@
 #include "ui/framework/page_registry.h"
 #include "ui/framework/ui_router.h"
 #include "ui/host/micmap_policy.h"  // 工单 29：micmap 内存守卫/堆核算纯判定段
+#include "ui/host/weather_retry_policy.h"  // 工单 57：天气退避重试纯策略（设备同源）
 
 #include "qweather_fixtures.h"  // 工单 12/58：QWeather v1+v7 固定响应样例（同目录）
 
@@ -2022,6 +2024,71 @@ void TestSettingsModelSetGetByString() {
     CHECK_EQ_str(bare.GetValueAsString("hour_format").c_str(), "24");
 }
 
+// ---- 工单 51（审计 P2）：POSIX TZ 语法白名单 + 整数解析防溢出 ----
+void TestSettingsTzWhitelist() {
+    using rlcd_ui::SettingsModel;
+
+    // 全部时区预设必过白名单（预设值 = 规范源，回归护栏）
+    CHECK(SettingsModel::IsValidPosixTz("CST-8"));
+    CHECK(SettingsModel::IsValidPosixTz("JST-9"));
+    CHECK(SettingsModel::IsValidPosixTz("KST-9"));
+    CHECK(SettingsModel::IsValidPosixTz("PST8PDT"));
+    CHECK(SettingsModel::IsValidPosixTz("MST7MDT"));
+    CHECK(SettingsModel::IsValidPosixTz("CST6CDT"));
+    CHECK(SettingsModel::IsValidPosixTz("EST5EDT"));
+    CHECK(SettingsModel::IsValidPosixTz("UTC0"));
+
+    // 合法自定义形态：DST 规则（M/J/n）、带分钟 offset、引号名、裸名、/time
+    CHECK(SettingsModel::IsValidPosixTz("GMT0BST,M3.5.0,M10.5.0"));
+    CHECK(SettingsModel::IsValidPosixTz("EST5EDT,M3.2.0/2:00,M11.1.0/2:00"));
+    CHECK(SettingsModel::IsValidPosixTz("CST-8CDT"));
+    CHECK(SettingsModel::IsValidPosixTz("NST3:30NDT,M3.2.0/0:01,M11.1.0/0:01"));
+    CHECK(SettingsModel::IsValidPosixTz("<+08>-8"));
+    CHECK(SettingsModel::IsValidPosixTz("UTC"));
+    CHECK(SettingsModel::IsValidPosixTz("JST-9JDT,J60,J300"));
+
+    // 非法：空 / 超长 / 注入形 / 组件缺失 / 数字越界 / 余字符
+    CHECK(!SettingsModel::IsValidPosixTz(""));
+    CHECK(!SettingsModel::IsValidPosixTz(std::string(41, 'A')));  // >40 持久化契约
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8; rm -rf /"));     // 注入形
+    CHECK(!SettingsModel::IsValidPosixTz("$(reboot)"));
+    CHECK(!SettingsModel::IsValidPosixTz("CS8"));                  // 名 <3 字母
+    CHECK(!SettingsModel::IsValidPosixTz("CST-25"));               // hh >24
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8:70"));             // mm >59
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8,"));               // 规则缺失
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,M3.5.0"));      // 单规则不成对
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,M3.5.0,M10.5.0x"));  // 余字符
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,M13.5.0,M10.5.0"));  // 月 >12
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,M3.6.0,M10.5.0"));   // 周 >5
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,M3.5.7,M10.5.0"));   // 日 >6
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,J0,M10.5.0"));       // J0 非法（1-365）
+    CHECK(!SettingsModel::IsValidPosixTz("CST-8CDT,J366,M10.5.0"));     // J>365
+    CHECK(!SettingsModel::IsValidPosixTz("123"));                       // 纯数字无名
+    CHECK(!SettingsModel::IsValidPosixTz("<>,0"));                      // 空引号名
+
+    // 经 SetValueFromString 全链路：白名单拒绝 → false + 错误文案；通过 → 原样落盘
+    FakeSettings store;
+    FakeAudioForSettings audio;
+    SettingsModel m(&store, &audio);
+    std::string err;
+    CHECK(m.SetValueFromString("timezone", "GMT0BST,M3.5.0,M10.5.0", &err));
+    CHECK_EQ_str(store.strings[FakeSettings::Key("ui", "timezone")].c_str(),
+                 "GMT0BST,M3.5.0,M10.5.0");
+    CHECK(!m.SetValueFromString("timezone", "CST-8; rm", &err));
+    CHECK(err.find("POSIX") != std::string::npos);  // 文案如实报告语法校验
+    CHECK_EQ_str(store.strings[FakeSettings::Key("ui", "timezone")].c_str(),
+                 "GMT0BST,M3.5.0,M10.5.0");         // 拒绝不落盘（保留旧值）
+
+    // 整数解析防溢出（审计 P2：atoi UB → strtol+范围）：超 int 输入确定性处理
+    CHECK(m.SetValueFromString("volume", "99999999999", &err));
+    CHECK_EQ_int(audio.volume, 100);   // 饱和/截断路径均落 max（确定性，无 UB）
+    CHECK(m.SetValueFromString("volume", "75", &err));
+    CHECK_EQ_int(audio.volume, 75);
+    CHECK(!m.SetValueFromString("volume", "12abc", &err));
+    CHECK(!m.SetValueFromString("volume", "--5", &err));
+    CHECK(!m.SetValueFromString("volume", "-", &err));
+}
+
 // ==================== 11. Web 配置模型（工单 08 纯逻辑） ====================
 
 using rlcd_ui::WebConfigModel;
@@ -2186,11 +2253,14 @@ void TestWebConfigModelKeyMapping() {
     CHECK(WebConfigModel::SetTextValue(&store, "weather.api_key", "abc123", &err));
     CHECK_EQ_str(store.strings[FakeSettings::Key("ui", "weather.api_key")].c_str(), "abc123");
     CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.api_key").c_str(), "abc123");
-    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_host", " h.example.com ", &err));
+    // weather.api_host：工单 60 起受官方域白名单闸（非官方域拒写，见
+    // TestWeatherHostWhitelist 全矩阵）；官方域落盘**归一化形**（剥 scheme/路径 + 小写）
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_host",
+                                       " https://Abc123.XY.QWeatherAPI.com/ ", &err));
     CHECK_EQ_str(store.strings[FakeSettings::Key("ui", "weather.apihost")].c_str(),
-                 "h.example.com");
+                 "abc123.xy.qweatherapi.com");
     CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.api_host").c_str(),
-                 "h.example.com");
+                 "abc123.xy.qweatherapi.com");
     CHECK(WebConfigModel::SetTextValue(&store, "clock.city1", "柏林", &err));
     CHECK_EQ_str(store.strings[FakeSettings::Key("ui", "clock.city1")].c_str(), "柏林");
     CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "clock.city1").c_str(), "柏林");
@@ -2209,6 +2279,301 @@ void TestWebConfigModelKeyMapping() {
     CHECK(!WebConfigModel::SetTextValue(nullptr, "weather.city", "x", &err));
     CHECK(WebConfigModel::GetTextValue(nullptr, "weather.city").empty());
     CHECK(WebConfigModel::GetTextValue(&store, "nope").empty());
+}
+
+// ==================== 11b. Web 配置加固（工单 60：掩码 / token / QR 几何 / host 白名单） ====================
+//
+// 威胁基线见 ADR-0001（不受信 LAN 对端在内）；处置口径与 CSRF 栈跳过理由见
+// ADR-0002。断言矩阵（有/无 token × 读敏感/读普通/改 × 窗口内/窗口外）在
+// TestWebConfigSessionToken 内以纯逻辑全覆盖；HTTP 层 403 形态由设备端
+// `webcfg selftest`（ui/host/control/webcfg_commands.cc，工单 32 契约扩展）与
+// audit_contract.py D 段（闸门覆盖机械守门）承接。
+
+// 白名单断言辅助：矩阵用例失败时需能定位到具体 host（CHECK 宏只报行号）
+void CheckHostAllowed(const char* host, bool want) {
+    ++g_checks;
+    const bool got = rlcd_ui::IsOfficialWeatherHost(host);
+    if (got != want) {
+        ++g_failures;
+        std::printf("FAIL host 白名单: \"%s\" 期望%s，实际%s\n", host,
+                    want ? "放行" : "拒绝", got ? "放行" : "拒绝");
+    }
+}
+
+// S-05：秘密类 key 只出掩码形（GET 响应零原值）+ 掩码形写回保护
+void TestWebConfigSecretMasking() {
+    // 秘密类判定 = 表驱动（TextKey::secret）：当前仅 weather.api_key
+    CHECK(WebConfigModel::IsSecretTextKey("weather.api_key"));
+    CHECK(!WebConfigModel::IsSecretTextKey("weather.api_host"));  // 半敏感：白名单 + 持证可见
+    CHECK(!WebConfigModel::IsSecretTextKey("weather.city"));
+    CHECK(!WebConfigModel::IsSecretTextKey("clock.city1"));
+    CHECK(!WebConfigModel::IsSecretTextKey("volume"));
+    CHECK(!WebConfigModel::IsSecretTextKey("nope"));
+    CHECK(!WebConfigModel::IsSecretTextKey(nullptr));
+    CHECK(!WebConfigModel::IsSecretTextKey(""));
+    CHECK_EQ_int(WebConfigModel::kSecretVisiblePrefix, 4);
+
+    // 掩码形 = 前 4 字节 + "***"
+    CHECK_EQ_str(WebConfigModel::MaskSecret("abcd1234efgh").c_str(), "abcd***");
+    CHECK_EQ_str(WebConfigModel::MaskSecret("abcde").c_str(), "abcd***");
+    // 短值全掩（前缀即全部内容，不留）
+    CHECK_EQ_str(WebConfigModel::MaskSecret("abcd").c_str(), "***");
+    CHECK_EQ_str(WebConfigModel::MaskSecret("ab").c_str(), "***");
+    // 未配置 → 空串（configured=false 由端点另给，不以 "***" 冒充已配置）
+    CHECK(WebConfigModel::MaskSecret("").empty());
+    // 掩码形不泄露长度：同前缀不同长度 → 同掩码
+    CHECK_EQ_str(WebConfigModel::MaskSecret("abcd1234").c_str(),
+                 WebConfigModel::MaskSecret("abcd1234567890").c_str());
+
+    // 掩码形识别（写回保护判据）
+    CHECK(WebConfigModel::LooksMasked("abcd***"));
+    CHECK(WebConfigModel::LooksMasked("***"));
+    CHECK(!WebConfigModel::LooksMasked("abcd1234"));
+    CHECK(!WebConfigModel::LooksMasked("ab**"));  // 尾部不是 "***"
+    CHECK(!WebConfigModel::LooksMasked(""));
+
+    // 写回保护：把 GET 读到的掩码存回去 → 拒绝，原值零改动
+    FakeSettings store;
+    std::string err;
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_key", "realkey123456", &err));
+    CHECK(!WebConfigModel::SetTextValue(&store, "weather.api_key", "real***", &err));
+    CHECK(err.find("掩码") != std::string::npos);
+    CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.api_key").c_str(),
+                 "realkey123456");
+    // 显式清除仍走空值路径（08 语义不变：空 = 清除该项）
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_key", "", &err));
+    CHECK(WebConfigModel::GetTextValue(&store, "weather.api_key").empty());
+    // 非秘密 key 不受掩码保护干扰（含 * 的值按原样存）
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.city", "苏州***", &err));
+    CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.city").c_str(), "苏州***");
+}
+
+// S-07：会话 token 形态 + 生命周期（= 服务窗口）+ 授权矩阵
+void TestWebConfigSessionToken() {
+    // 形态：恰 12 位小写 hex（长度选择理由见 webcfg_model.h：把扫码 URL 锁在 QR v3）
+    CHECK_EQ_int(WebConfigModel::kTokenHexChars, 12);
+    CHECK(WebConfigModel::IsTokenWellFormed("0a1b2c3d4e5f"));
+    CHECK(WebConfigModel::IsTokenWellFormed("000000000000"));
+    CHECK(!WebConfigModel::IsTokenWellFormed("0A1B2C3D4E5F"));   // 大写
+    CHECK(!WebConfigModel::IsTokenWellFormed("0a1b2c3d4e5"));    // 11 位
+    CHECK(!WebConfigModel::IsTokenWellFormed("0a1b2c3d4e5f0"));  // 13 位
+    CHECK(!WebConfigModel::IsTokenWellFormed("0a1b2c3d4e5g"));   // 非 hex
+    CHECK(!WebConfigModel::IsTokenWellFormed(""));
+
+    // 扫码 URL 组装：裸地址 + "?t="；token 空/非法 → 退化裸地址；无地址 → 空
+    CHECK_EQ_str(WebConfigModel::BuildScanUrl("http://10.0.0.23/", "0a1b2c3d4e5f").c_str(),
+                 "http://10.0.0.23/?t=0a1b2c3d4e5f");
+    CHECK_EQ_str(WebConfigModel::BuildScanUrl("http://10.0.0.23:8080/", "0a1b2c3d4e5f").c_str(),
+                 "http://10.0.0.23:8080/?t=0a1b2c3d4e5f");
+    CHECK_EQ_str(WebConfigModel::BuildScanUrl("http://10.0.0.23/", "").c_str(),
+                 "http://10.0.0.23/");
+    CHECK_EQ_str(WebConfigModel::BuildScanUrl("http://10.0.0.23/", "BADTOKEN").c_str(),
+                 "http://10.0.0.23/");
+    CHECK(WebConfigModel::BuildScanUrl("", "0a1b2c3d4e5f").empty());
+    // 已带 query 的裸地址（防御路径）：用 & 续接
+    CHECK_EQ_str(WebConfigModel::BuildScanUrl("http://10.0.0.23/?x=1", "0a1b2c3d4e5f").c_str(),
+                 "http://10.0.0.23/?x=1&t=0a1b2c3d4e5f");
+
+    // 定长常量时间比较
+    CHECK(WebConfigModel::TokensEqual("0a1b2c3d4e5f", "0a1b2c3d4e5f"));
+    CHECK(!WebConfigModel::TokensEqual("0a1b2c3d4e5f", "0a1b2c3d4e50"));
+    CHECK(!WebConfigModel::TokensEqual("0a1b2c3d4e5f", "0a1b2c3d4e5"));
+    CHECK(!WebConfigModel::TokensEqual("", ""));  // 空 token 永不互相放行
+
+    // ---- 授权矩阵：有/无 token × 窗口内/窗口外 ----
+    WebConfigModel m;
+    const std::string tok = "0a1b2c3d4e5f";
+    CHECK(!m.Authorize(tok));  // 窗口外（未开启）：持证也拒
+    CHECK(m.Open(1000, tok));
+    CHECK_EQ_str(m.session_token().c_str(), tok.c_str());
+    CHECK(m.Authorize(tok));                    // 窗口内 + 正确 token → 放行
+    CHECK(!m.Authorize(""));                    // 窗口内 + 无 token → 拒（LAN 对端）
+    CHECK(!m.Authorize("ffffffffffff"));        // 窗口内 + 错 token → 拒
+    CHECK(!m.Authorize("0a1b2c3d4e5"));         // 截短
+    CHECK(!m.Authorize("0A1B2C3D4E5F"));        // 大小写不符
+    m.NotifyRequest(2000);
+    CHECK(m.Authorize(tok));                    // 请求刷新空闲计时不影响持证
+    m.Close();                                  // 手动关窗（webcfg off / 页面动作）
+    CHECK(!m.Authorize(tok));                   // 窗口外：原 token 立即失效
+    CHECK(m.session_token().empty());           // token 不跨窗口存活
+    CHECK(m.Open(3000, tok));                   // 重开（同值 token 也必须重新开窗）
+    CHECK(m.Authorize(tok));
+    // 空闲超时 = 窗口结束 → token 同步失效（10 分钟无请求自动关闭语义不变）
+    CHECK(!m.Tick(3000 + WebConfigModel::kIdleTimeoutMs - 1));
+    CHECK(m.Authorize(tok));                    // 超时前一瞬仍持证
+    CHECK(m.Tick(3000 + WebConfigModel::kIdleTimeoutMs));
+    CHECK(!m.Authorize(tok));
+    CHECK(m.session_token().empty());
+    // 降级窗口：无 token 重载 → 服务在跑但 API 全拒（安全默认，不因缺入参放开闸门）
+    CHECK(m.Open(4000));
+    CHECK(m.IsRunning());
+    CHECK(m.session_token().empty());
+    CHECK(!m.Authorize(""));
+    CHECK(!m.Authorize(tok));
+    // 形态非法的 token 入参 → 记空 token（全拒）而非放行
+    CHECK(m.Open(5000, "NOT-HEX"));
+    CHECK(m.IsRunning());
+    CHECK(m.session_token().empty());
+    CHECK(!m.Authorize("NOT-HEX"));
+    // 开窗重置请求计数（token 与计数同属窗口态）
+    CHECK(m.Open(6000, tok));
+    m.NotifyRequest(6100);
+    CHECK_EQ_int(m.request_count(), 1);
+    CHECK(m.Open(6200, "111111111111"));  // 换 token 重开
+    CHECK_EQ_int(m.request_count(), 0);
+    CHECK(!m.Authorize(tok));             // 旧 token 作废
+    CHECK(m.Authorize("111111111111"));
+}
+
+// QR 几何形态断言：token 使 URL 变长 → 版本/模块/静区在整条长度包络内恒定达标
+//（真机 token 每次不同 → QR 字节不可复现，故基线语义 = 形态而非字节）
+void TestWebConfigQrGeometry() {
+    // 已知点①：裸地址（工单 31 基线几何）→ v2 / 25 模块 / 5px / 静区恰 4 模块
+    auto g = WebConfigModel::QrGeometryFor(std::strlen("http://10.0.0.23/"));
+    CHECK_EQ_int(g.version, 2);
+    CHECK_EQ_int(g.grid, 25);
+    CHECK_EQ_int(g.module_px, 5);
+    CHECK_EQ_int(g.margin_px, 0);
+    CHECK_EQ_int(g.quiet_modules, 4);  // 环 20px / 5px = ISO 18004 下限
+    CHECK_EQ_int(g.ecc_boost, 2);      // 17B：v2 boostEcl 停在 Q（H=14 装不下）
+
+    // 已知点②：扫码地址（裸 + "?t=" + 12 hex = 32B）→ v3 / 29 模块 / 4px /
+    // 画布居中余量 4px → 静区 (20+4)/4 = 6 模块（比裸地址更宽裕）
+    const std::string scan =
+        WebConfigModel::BuildScanUrl("http://10.0.0.23/", "0a1b2c3d4e5f");
+    CHECK_EQ_int(scan.size(), 32);
+    g = WebConfigModel::QrGeometryFor(scan.size());
+    CHECK_EQ_int(g.version, 3);
+    CHECK_EQ_int(g.grid, 29);
+    CHECK_EQ_int(g.module_px, 4);
+    CHECK_EQ_int(g.margin_px, 4);  // (125 - 29*4)/2
+    CHECK_EQ_int(g.quiet_modules, 6);
+
+    // **整条包络**：任意合法 IPv4（7..15 字符）× 12 hex token → 恒 v≤3、
+    // 模块 ≥4px、静区 ≥4 模块、URL ≤42B（v3 ECC M 容量）
+    for (const char* ip : {"10.0.0.1", "192.168.1.1", "172.16.0.12", "192.168.100.100",
+                           "255.255.255.255"}) {
+        const std::string url = WebConfigModel::BuildScanUrl(WebConfigModel::BuildUrl(ip),
+                                                             "0a1b2c3d4e5f");
+        const auto geo = WebConfigModel::QrGeometryFor(url.size());
+        CHECK(url.size() <= 42);
+        CHECK(geo.version >= 2 && geo.version <= 3);
+        CHECK(geo.module_px >= 4);
+        CHECK(geo.quiet_modules >= 4);
+        CHECK(geo.grid == geo.version * 4 + 17);
+    }
+
+    // 设计护栏：token 再长就跌破 4px 模块线——16 hex 恰顶到 v3 容量边界（42B，
+    // 零余量），20 hex → v4 / 33 模块 / 3px（反射屏可扫性余量变薄）。
+    // 这正是 kTokenHexChars = 12 的取值依据（48 bit 熵对 10 分钟窗口足够）。
+    const std::string worst16 = "http://255.255.255.255/?t=0a1b2c3d4e5f6789";
+    CHECK_EQ_int(worst16.size(), 42);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(worst16.size()).version, 3);
+    const std::string worst20 = "http://255.255.255.255/?t=0a1b2c3d4e5f6789abcd";
+    CHECK_EQ_int(worst20.size(), 46);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(worst20.size()).version, 4);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(worst20.size()).module_px, 3);
+
+    // 超容量表（v6=106B）→ version 0（不该发生；发生即 URL 设计跑偏）
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(4096).version, 0);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(4096).module_px, 0);
+    // 自定义画布/环宽入参（页面几何常量若变更，断言随之可算）
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(32, 116, 24).module_px, 4);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(32, 116, 24).margin_px, 0);
+    CHECK_EQ_int(WebConfigModel::QrGeometryFor(32, 116, 24).quiet_modules, 6);
+}
+
+// S-06：和风 host 官方域白名单（配置面写入闸 = 第一道；客户端执行闸在
+// qweather_client.cc LoadConfig，设备侧不可宿主直测，靠本纯函数同源保证判据一致）
+void TestWeatherHostWhitelist() {
+    // ---- 归一化：剥 scheme/路径/查询/锚点 + ASCII 小写 + 去空白/尾点 ----
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("  https://Abc.XY.QWeatherAPI.com  ").c_str(),
+                 "abc.xy.qweatherapi.com");
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("http://devapi.qweather.com").c_str(),
+                 "devapi.qweather.com");
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("//geoapi.qweather.com").c_str(),
+                 "geoapi.qweather.com");
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("abc.qweatherapi.com.").c_str(),
+                 "abc.qweatherapi.com");
+    // 路径/查询/锚点截断（用户从浏览器地址栏整串粘贴的常见形态）
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("abc.qweatherapi.com/weather/v1?x=1#f").c_str(),
+                 "abc.qweatherapi.com");
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("\tabc.qweatherapi.com\n").c_str(),
+                 "abc.qweatherapi.com");
+    CHECK(rlcd_ui::NormalizeWeatherHost("   ").empty());
+    // 端口/userinfo **不**静默剥离（留给校验拒绝：静默改写会掩盖用户输错）
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("abc.qweatherapi.com:8443").c_str(),
+                 "abc.qweatherapi.com:8443");
+    CHECK_EQ_str(rlcd_ui::NormalizeWeatherHost("user@abc.qweatherapi.com").c_str(),
+                 "user@abc.qweatherapi.com");
+
+    // ---- 放行：官方两域（专用 API Host 二级标签随机 → 按后缀放行）----
+    for (const char* h : {"h2a9cf3mhs.xy.qweatherapi.com",  // 官方文档 API Host 页示例
+                          "abcxyz.qweatherapi.com",         // 官方"构建 API 请求"页示例
+                          "yourhost.re.qweatherapi.com",    // 配置页 placeholder 形态
+                          "qweatherapi.com",                // 裸注册域（点边界=等值）
+                          "api.qweather.com", "devapi.qweather.com", "geoapi.qweather.com",
+                          "qweather.com",
+                          "HTTPS://H2A9CF3MHS.XY.QWEATHERAPI.COM",  // 归一化后放行
+                          "a-b.qweatherapi.com",            // 标签内连字符合法
+                          "abc.qweatherapi.com/x"}) {       // 带路径（归一化剥掉）
+        CheckHostAllowed(h, true);
+    }
+    // ---- 拒绝：任意自签/第三方域（S-06 密钥外带链的落点）----
+    for (const char* h : {"evil.example.com", "selfsigned.local", "attacker.test",
+                          "localhost", "10.0.0.5", "127.0.0.1", "192.168.1.1",
+                          "[::1]", "::1",
+                          "evilqweatherapi.com",        // 后缀黏连（无点边界）
+                          "notqweather.com",            // 同上
+                          "xyqweatherapi.com",
+                          "qweatherapi.com.evil.net",   // 官方域当子域前缀
+                          "qweather.com.attacker.org",
+                          "abc.qweatherapi.com:8443",   // 端口
+                          "user@abc.qweatherapi.com",   // userinfo
+                          "a..b.qweatherapi.com",       // 空标签
+                          ".abc.qweatherapi.com",       // 前导点
+                          "-abc.qweatherapi.com",       // 标签首 '-'
+                          "abc-.qweatherapi.com",       // 标签尾 '-'
+                          "abc.qweatherapi.cöm",        // 非 ASCII（IDN 未编码）
+                          "", "   ", ".", "qweatherapi", "com"}) {
+        CheckHostAllowed(h, false);
+    }
+    // 超长（> kWeatherHostMaxLen=128）拒绝
+    CheckHostAllowed((std::string(200, 'a') + ".qweatherapi.com").c_str(), false);
+    CHECK_EQ_int(rlcd_ui::kWeatherHostMaxLen, 128);
+
+    // ---- 写入闸（SetTextValue）：拒绝非官方域 + NVS 零改动 + 错误文案带清单 ----
+    FakeSettings store;
+    std::string err;
+    const std::string nvs_key = FakeSettings::Key("ui", "weather.apihost");
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_host",
+                                       "h2a9cf3mhs.xy.qweatherapi.com", &err));
+    CHECK_EQ_str(store.strings[nvs_key].c_str(), "h2a9cf3mhs.xy.qweatherapi.com");
+    CHECK(!WebConfigModel::SetTextValue(&store, "weather.api_host",
+                                       "evil.self-signed.example", &err));
+    CHECK(err.find("官方域名") != std::string::npos);
+    CHECK(err.find("qweatherapi.com") != std::string::npos);  // 文案给出允许清单
+    CHECK_EQ_str(store.strings[nvs_key].c_str(),
+                 "h2a9cf3mhs.xy.qweatherapi.com");  // 原值零改动
+    CHECK(!WebConfigModel::SetTextValue(&store, "weather.api_host", "10.0.0.9", &err));
+    CHECK(!WebConfigModel::SetTextValue(&store, "weather.api_host",
+                                       "qweatherapi.com.evil.net", &err));
+    // 空值放行 = 清除（设备侧回退编译期出厂默认）
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_host", "", &err));
+    CHECK(WebConfigModel::GetTextValue(&store, "weather.api_host").empty());
+    // 归一化落盘：带 scheme/大小写/尾斜杠的粘贴形态存为纯净 host
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.api_host",
+                                       " https://ABC.qweatherapi.com/ ", &err));
+    CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.api_host").c_str(),
+                 "abc.qweatherapi.com");
+    // 其它文本 key 不受白名单影响（城市名可以是任意 UTF-8）
+    CHECK(WebConfigModel::SetTextValue(&store, "weather.city", "evil.example.com", &err));
+    CHECK_EQ_str(WebConfigModel::GetTextValue(&store, "weather.city").c_str(),
+                 "evil.example.com");
+    // 提示文案含两域（配置页/REST 报错同源）
+    const std::string hint = rlcd_ui::WeatherHostAllowedHint();
+    CHECK(hint.find("qweatherapi.com") != std::string::npos);
+    CHECK(hint.find("qweather.com") != std::string::npos);
 }
 
 // ==================== 月历模型（工单 10）：月网格 ====================
@@ -4070,6 +4435,90 @@ void TestQWeatherV1Parse() {
     CHECK(!ParseCityLookup(kWxGeoSample, nullptr, nullptr, nullptr, nullptr));
 }
 
+// ---- 工单 51（审计 P2）：数字严格性——strtod 宽容形态（NaN/Infinity/十六进制/
+// junk 尾缀）与非有限/超 int32 界值在解析层拒绝；下游 lround/static_cast<int>
+// 不再暴露 UB。裸 JSON 数字 token 非法 → 整文拒绝；字符串数值字段非法 →
+// 单字段哨兵降级（-1），实况整体仍有效（与"缺字段"同语义）。 ----
+void TestWeatherNumberStrictness() {
+    using namespace rlcd_ui;
+    WeatherNow now;
+
+    // 合法形态零回归：负浮点 / 指数记法 / 数字字符串全串消费照常通过
+    CHECK(ParseWeatherCurrent(
+        R"({"validTime": "2026-12-05T09:30+08:00",
+            "condition": { "text": "晴", "code": "100" },
+            "temperature": { "value": -9.2, "unit": "°C" },
+            "cloudCover": 4e-1,
+            "uvIndex": 5 })",
+        &now));
+    CHECK(now.temp_c == -9.2f);
+    CHECK_EQ_int(now.cloud_percent, 40);   // 4e-1 = 0.4 → 40%（合法指数记法）
+    CHECK_EQ_int(now.uv_index, 5);
+    CHECK_EQ_int(now.icon_code, 100);      // 字符串 "100" 全串消费
+
+    // 字符串数值 junk 尾缀 "101junk" → 字段拒绝（icon -1），整体有效
+    CHECK(ParseWeatherCurrent(
+        R"({"validTime": "2026-12-05T09:30+08:00",
+            "condition": { "text": "多云", "code": "101junk" },
+            "temperature": { "value": "1e1", "unit": "°C" } })",
+        &now));
+    CHECK_EQ_int(now.icon_code, -1);
+    CHECK(now.temp_c == 10.0f);            // "1e1" 字符串指数 = 10（全串消费合法）
+
+    // 十六进制字符串 "0x10" → 拒绝（旧 strtod 会消费成 16）
+    CHECK(ParseWeatherCurrent(
+        R"({"validTime": "2026-12-05T09:30+08:00",
+            "condition": { "text": "多云", "code": "0x10" },
+            "temperature": { "value": 12.0, "unit": "°C" } })",
+        &now));
+    CHECK_EQ_int(now.icon_code, -1);
+
+    // 字符串 "NaN" 于关键字段 temperature → 整体拒绝（= 缺字段语义）
+    CHECK(!ParseWeatherCurrent(
+        R"({"condition": { "text": "晴" }, "temperature": { "value": "NaN" } })", &now));
+    // 裸 JSON token NaN / Infinity / 1e400（非有限）→ 整文拒绝
+    CHECK(!ParseWeatherCurrent(
+        R"({"condition": { "text": "晴" }, "temperature": { "value": NaN } })", &now));
+    CHECK(!ParseWeatherCurrent(
+        R"({"condition": { "text": "晴" }, "temperature": { "value": Infinity } })", &now));
+    CHECK(!ParseWeatherCurrent(
+        R"({"condition": { "text": "晴" }, "temperature": { "value": 1e400 } })", &now));
+
+    // 超 int32 界：字符串形态 → 单字段哨兵（uv -1）；裸数字形态 → 整文拒绝
+    CHECK(ParseWeatherCurrent(
+        R"({"validTime": "2026-12-05T09:30+08:00",
+            "condition": { "text": "晴" },
+            "temperature": { "value": 1.0, "unit": "°C" },
+            "uvIndex": "2147483648" })",
+        &now));
+    CHECK_EQ_int(now.uv_index, -1);
+    CHECK(!ParseWeatherCurrent(
+        R"({"condition": { "text": "晴" },
+            "temperature": { "value": 1.0, "unit": "°C" },
+            "uvIndex": 2147483648 })",
+        &now));
+    // 界内边界 2147483647 → 接受（lround→long(32bit)→int 全程可表示）
+    CHECK(ParseWeatherCurrent(
+        R"({"validTime": "2026-12-05T09:30+08:00",
+            "condition": { "text": "晴" },
+            "temperature": { "value": 1.0, "unit": "°C" },
+            "uvIndex": 2147483647 })",
+        &now));
+    CHECK_EQ_int(now.uv_index, 2147483647);
+
+    // geo：lat/lon 字符串 junk / NaN → ParseCityLookup 拒绝（定位链失败走退避）
+    double lat = 0, lon = 0;
+    std::string name, id;
+    CHECK(!ParseCityLookup(
+        R"({"code": "200", "location": [{ "name": "苏州", "id": "101190401",
+            "lat": "31.3junk", "lon": "120.58" }]})",
+        &lat, &lon, &name, &id));
+    CHECK(!ParseCityLookup(
+        R"({"code": "200", "location": [{ "name": "苏州", "id": "101190401",
+            "lat": "NaN", "lon": "120.58" }]})",
+        &lat, &lon, &name, &id));
+}
+
 // ---- /weather/v1/hourly（工单 44 折线图数据源，工单 58 切 v1） ----
 void TestQWeatherHourlyParse() {
     using namespace rlcd_ui;
@@ -4119,6 +4568,82 @@ void TestQWeatherHourlyParse() {
     CHECK(!ParseWeatherHourly(kWxV1HourlySample, 0, &hours));
 }
 
+// ---- 工单 51（延后项 3）：ForEachArrayObject 两份字符串感知扫描状态机收敛为
+// ScanArrayElement 单实现——元素级边界行为与收敛前逐位一致（caution 纪律：49
+// 流式解析刚过真机验证，本段 + 既有 v1/hourly 全量断言 = 宿主侧复验；真机
+// 天气拉取/显示路径复验留 v1.4.2 候选烧录轮，见工单 51 验收框）----
+void TestWeatherStreamScannerElements() {
+    using namespace rlcd_ui;
+    std::vector<WeatherHour> hours;
+
+    // 最小合法元素 = temperature{value,unit(°C)}（forecastTime 可选）
+    const char* e1 =
+        R"({"forecastTime": "2026-12-05T10:00+08:00", )"
+        R"("temperature": { "value": 12.5, "unit": "°C" }})";
+    const char* e2 = R"({"temperature": { "value": -3.0, "unit": "°C" }})";
+
+    // 1. 裸元素混杂（数字/字符串/布尔/null/嵌套数组含对象）→ 裸元素跳过、对象照解
+    std::string mixed =
+        std::string(R"({"hours": [ 42, "junk", true, null, [1, {"deep": 2}], )") + e1 +
+        " , " + e2 + " ] }";
+    CHECK(ParseWeatherHourly(mixed, 24, &hours));
+    CHECK_EQ_int(hours.size(), 2);
+    CHECK(hours[0].temp_c == 12.5f);
+    CHECK_EQ_int(hours[0].hour, 10);
+    CHECK(hours[1].temp_c == -3.0f);
+
+    // 2. 字符串内的 ']' ',' '}' 与转义引号不破坏元素边界（字符串感知扫描）
+    hours.clear();
+    std::string tricky =
+        std::string(R"({"hours": [ {"condition": { "text": "a]b,c}d\"e" }, )") +
+        R"("temperature": { "value": 1.0, "unit": "°C" }}, )";
+    tricky += std::string(R"({"condition": { "text": "\\" }, "temperature": { "value": 2.0, )") +
+              R"("unit": "°C" }} ] })";
+    CHECK(ParseWeatherHourly(tricky, 24, &hours));
+    CHECK_EQ_int(hours.size(), 2);
+    CHECK_EQ_str(hours[0].text.c_str(), "a]b,c}d\"e");
+    CHECK(hours[1].temp_c == 2.0f);
+
+    // 3. 元素内嵌套括号配平（数组套对象套数组）
+    hours.clear();
+    CHECK(ParseWeatherHourly(
+        R"({"hours": [ {"extra": [ {"a": [1, 2]}, 3 ], )"
+        R"("temperature": { "value": 2.0, "unit": "°C" }} ] })",
+        24, &hours));
+    CHECK_EQ_int(hours.size(), 1);
+
+    // 4. 截断：数组未闭合 / 元素对象未闭合 → 整体拒绝
+    hours.clear();
+    CHECK(!ParseWeatherHourly(
+        R"({"hours": [ {"temperature": { "value": 1.0, "unit": "°C" }} )", 24, &hours));
+    CHECK(!ParseWeatherHourly(
+        R"({"hours": [ {"temperature": { "value": 1.0 )", 24, &hours));
+
+    // 5. 花括号失衡（元素收尾后多余 '}'）→ 零步进/畸形拒绝
+    CHECK(!ParseWeatherHourly(
+        R"({"hours": [ {"temperature": { "value": 1.0, "unit": "°C" }}} ] })", 24, &hours));
+
+    // 6. 零对象数组（全裸元素）→ false（any_object 语义保持）
+    CHECK(!ParseWeatherHourly(R"({"hours": [1, 2, 3]})", 24, &hours));
+
+    // 7. hours 非数组 → false
+    CHECK(!ParseWeatherHourly(R"({"hours": 42})", 24, &hours));
+
+    // 8. daily 通道同款扫描器（共享实现）：裸元素混杂 + 正常元素
+    std::vector<WeatherForecastDay> days;
+    CHECK(ParseWeatherDaily(
+        std::string(R"({"days": [ "skipme", 7, )") +
+            R"({"forecastStartTime": "2026-12-05T06:00+08:00", )"
+            R"("temperatureMax": { "value": 14.0, "unit": "°C" }, )"
+            R"("temperatureMin": { "value": 8.0, "unit": "°C" }, )"
+            R"("daytime": { "condition": { "text": "晴", "code": "100" } }} ] })",
+        5, &days, nullptr));
+    CHECK_EQ_int(days.size(), 1);
+    CHECK_EQ_int(days[0].day, 5);
+    CHECK(days[0].temp_max_c == 14.0f);
+    CHECK_EQ_str(days[0].text_day.c_str(), "晴");
+}
+
 // ---- v1 解析结果 → 展示层契约（工单 59：TestQWeatherV7V1Equivalence 的 v1 侧
 // 移植为绝对期望值——等价性验证已完成使命（票 58 Phase D 真机绿）随 V7 参照
 // 退役，展示契约断言长存；期望值 = v7 时代同场景展示值，历史连续性锚点）----
@@ -4165,6 +4690,42 @@ void TestQWeatherV1DisplayContract() {
 // ---- 增强信息一行小字已随工单 48 R2 固化拆除（FormatWeatherInfoLine 移除；
 // 头部整合终选 = 图标化指标格 ComposeWeatherMetrics，断言见 §24） ----
 
+// ---- 17b. 天气单请求失败退避重试策略（工单 57：weather_retry_policy.h 纯
+// 判定段，设备 qweather_client TaskMain 同源消费。期望值 = 票面 2-5 分钟窗 +
+// 上限/配额核算签名，独立于实现不复算）----
+void TestWeatherRetryPolicy() {
+    using namespace rlcd_ui::host;
+    // 退避序列：第 1/2/3 次连败 → 2min / 3.5min / 5min（票面 2-5 分钟窗三点）
+    CHECK_EQ_int(WeatherRetryBackoffMs(1), 120000);
+    CHECK_EQ_int(WeatherRetryBackoffMs(2), 210000);
+    CHECK_EQ_int(WeatherRetryBackoffMs(3), 300000);
+    // n<=0 无失败 / n>上限 exhausted → 0（不排短周期重试，交回 30min 大周期）
+    CHECK_EQ_int(WeatherRetryBackoffMs(0), 0);
+    CHECK_EQ_int(WeatherRetryBackoffMs(-1), 0);
+    CHECK_EQ_int(WeatherRetryBackoffMs(kWeatherRetryMax + 1), 0);
+    CHECK_EQ_int(WeatherRetryBackoffMs(99), 0);
+    // 窗口边界：各档均月票面 [2min, 5min] 窗（改参数即破断言 → 强制重核算）
+    for (int n = 1; n <= kWeatherRetryMax; ++n) {
+        const uint32_t d = WeatherRetryBackoffMs(n);
+        CHECK(d >= 120000 && d <= 300000);
+    }
+    // jitter：加性且夹取 [0, 30s]（防同步风暴 = 窗口平移，不改档位序）
+    CHECK_EQ_int(WeatherRetryDelayMs(1, 0), 120000);
+    CHECK_EQ_int(WeatherRetryDelayMs(1, 12345), 132345);
+    CHECK_EQ_int(WeatherRetryDelayMs(1, kWeatherRetryJitterMaxMs), 150000);
+    CHECK_EQ_int(WeatherRetryDelayMs(2, kWeatherRetryJitterMaxMs + 9999), 240000);
+    CHECK_EQ_int(WeatherRetryDelayMs(4, 1000), 0);   // exhausted 不因 jitter 复活
+    CHECK_EQ_int(WeatherRetryDelayMs(0, 1000), 0);
+    // 配额核算回归签名（票 57 验收项：最坏持久失败 = 每 30min 窗大周期 3 +
+    // 重试 3 轮 × 3 端点 = 12 → 576/天 → 17280/月 < 50000 免费档【58 三查①】；
+    // 对照旧形态：无上限 2min 短重试同场景 >21k/天——本策略即配额/冻结保护）
+    CHECK_EQ_int(WeatherRetryWorstPerWindow(), 12);
+    CHECK_EQ_int(WeatherRetryWorstPerDay(), 576);
+    CHECK_EQ_int(WeatherRetryWorstPerMonth(), 17280);
+    CHECK(WeatherRetryWorstPerMonth() < 50000);
+    CHECK_EQ_int(kWeatherRetryMax, 3);
+}
+
 // ==================== 18. 时间同步判定策略（工单 20） ====================
 //
 // 断言接缝：rlcd_board::time_sync 纯判定段（managers/time_sync.h，设备与宿主
@@ -4209,6 +4770,108 @@ void TestTimeSyncPolicy() {
     CHECK_EQ_int(NextRetryBackoffMs(16000), 16000);
     CHECK_EQ_int(NextRetryBackoffMs(20000), 16000);
     CHECK_EQ_int(NextRetryBackoffMs(4000000000u), 16000);
+
+    // ---- 工单 51（审计 D-04）：TimegmUtc——RTC 固定 UTC 存储的还原侧纯函数
+    // （设备 newlib 无 timegm，自写；与写入侧 gmtime_r 对称）。已知锚点：
+    auto tm_utc = [](int y, int mo, int d, int h, int mi, int s) {
+        struct tm u = {};
+        u.tm_year = y - 1900;
+        u.tm_mon = mo - 1;
+        u.tm_mday = d;
+        u.tm_hour = h;
+        u.tm_min = mi;
+        u.tm_sec = s;
+        return u;
+    };
+    CHECK_EQ_int(TimegmUtc(tm_utc(1970, 1, 1, 0, 0, 0)), 0);
+    CHECK_EQ_int(TimegmUtc(tm_utc(2000, 2, 29, 0, 0, 0)), 951782400LL);  // 闰日
+    CHECK_EQ_int(TimegmUtc(tm_utc(2026, 12, 27, 12, 34, 56)), 1798374896LL);
+    CHECK_EQ_int(TimegmUtc(tm_utc(1969, 12, 31, 23, 59, 59)), -1LL);    // epoch 前
+    // 与宿主 gmtime 往返一致性（任意时刻 gmtime→TimegmUtc 恒等还原；测试单线程，
+    // 用 std::gmtime 即可——MinGW 默认无 gmtime_r 声明）
+    for (time_t probe : {static_cast<time_t>(0), static_cast<time_t>(1700000000),
+                         static_cast<time_t>(1798374896), static_cast<time_t>(2147483647)}) {
+        const struct tm* g = std::gmtime(&probe);
+        CHECK(g != nullptr);
+        if (g != nullptr) {
+            CHECK_EQ_int(TimegmUtc(*g), static_cast<long long>(probe));
+        }
+    }
+}
+
+// ==================== 工单 51 延后项 1：BatteryCache 共享件 ====================
+// 电量 10s 采样缓存（page_chrome/home_page/menu_page 三拷贝收敛）：节流窗口、
+// 首采必发、uint32 回绕安全、nullptr 守卫、Reset 语义——与合并前三份拷贝逐位一致。
+namespace {
+class FakeBatteryForCache : public rlcd_ui::BatteryProvider {
+public:
+    int level = 88;
+    bool charging = false;
+    int sample_count = 0;
+    int GetLevelPercent() override { ++sample_count; return level; }
+    bool IsCharging() override { return charging; }
+};
+}  // namespace
+
+void TestBatteryCache() {
+    using rlcd_ui::BatteryCache;
+    FakeBatteryForCache bat;
+    BatteryCache c;
+    CHECK_EQ_int(c.level(), BatteryCache::kUnknown);  // -2 = 尚未采样
+    CHECK_EQ_int(BatteryCache::kUnknown, -2);         // 契约回归签名
+    CHECK_EQ_int(BatteryCache::kIntervalMs, 10000);
+    CHECK(!c.charging());
+    CHECK_EQ_int(c.display_percent(), -1);            // 未采样 → -1 哨兵（home 映射）
+
+    // nullptr 守卫：不采样不崩溃
+    c.Tick(nullptr, 0);
+    CHECK_EQ_int(bat.sample_count, 0);
+    CHECK_EQ_int(c.level(), BatteryCache::kUnknown);
+
+    // 首次 Tick 必采样（now=0 也采——level==kUnknown 分支）
+    c.Tick(&bat, 0);
+    CHECK_EQ_int(c.level(), 88);
+    CHECK_EQ_int(bat.sample_count, 1);
+    CHECK_EQ_int(c.display_percent(), 88);
+
+    // 10s 内不重采（1Hz OnRedraw 节流）
+    for (uint32_t t = 1000; t <= 9999; t += 1000) {
+        c.Tick(&bat, t);
+    }
+    CHECK_EQ_int(bat.sample_count, 1);
+
+    // 到期重采（有符号差 >= 10000），值/充电态更新
+    bat.level = 77;
+    bat.charging = true;
+    c.Tick(&bat, 10000);
+    CHECK_EQ_int(bat.sample_count, 2);
+    CHECK_EQ_int(c.level(), 77);
+    CHECK(c.charging());
+    CHECK_EQ_int(c.display_percent(), 77);
+
+    // 电量未知（provider 返回 -1）与未采样（-2）不混同
+    bat.level = -1;
+    c.Tick(&bat, 20000);
+    CHECK_EQ_int(c.level(), -1);
+    CHECK_EQ_int(c.display_percent(), -1);
+
+    // uint32 回绕安全（大跳逼近 2^32 后跨越回绕点；算式 = 三拷贝同款 int32 差）
+    c.Tick(&bat, 20000u + 0x70000000u);   // last = 0x70004E20
+    c.Tick(&bat, 0x70004E20u + 0x70000000u);  // last = 0xE0004E20
+    c.Tick(&bat, 0xFFFFF000u);            // last = 0xFFFFF000（差为正大值）
+    const int before_wrap = bat.sample_count;
+    c.Tick(&bat, 0x00001000u);            // 回绕后差 8192 < 10000 → 不采
+    CHECK_EQ_int(bat.sample_count, before_wrap);
+    c.Tick(&bat, 0x00003000u);            // 回绕后差 16384 ≥ 10000 → 采样
+    CHECK_EQ_int(bat.sample_count, before_wrap + 1);
+
+    // Reset：回未采样态，下次 Tick 必采（页面 Destroy 重建纪律）
+    c.Reset();
+    CHECK_EQ_int(c.level(), BatteryCache::kUnknown);
+    CHECK(!c.charging());
+    const int before_reset = bat.sample_count;
+    c.Tick(&bat, 0x00003500u);            // 距上次仅 1280ms——但 Reset 后必采
+    CHECK_EQ_int(bat.sample_count, before_reset + 1);
 }
 
 // ==================== 工单 15：音乐 App 双源模型 =============
@@ -5355,6 +6018,69 @@ void TestWavFormatUnified() {
             std::fclose(tt);
         }
         CHECK(!rlcd_ui::ParseWavHeaderFile(nullptr, 0).valid);
+    }
+
+    // ---- 4b. 畸形大 size 样本（工单 51 / 审计 P2：u32 回绕绕过截断钳制）----
+    {
+        auto put_u32 = [](std::string* s, uint32_t v) {
+            s->push_back(static_cast<char>(v & 0xFF));
+            s->push_back(static_cast<char>((v >> 8) & 0xFF));
+            s->push_back(static_cast<char>((v >> 16) & 0xFF));
+            s->push_back(static_cast<char>((v >> 24) & 0xFF));
+        };
+        auto put_u16 = [](std::string* s, uint16_t v) {
+            s->push_back(static_cast<char>(v & 0xFF));
+            s->push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        // fmt(16) + data 声明 size=0xFFFFFFF0：offset(44)+size 在 u32 里回绕成
+        // 0x1C——旧算式对任何 actual_size≥28 都不钳制，data_size 输出 4G-16 伪值
+        std::string w;
+        w.append("RIFF");
+        put_u32(&w, 0xFFFFFFFFu);
+        w.append("WAVE");
+        w.append("fmt ");
+        put_u32(&w, 16);
+        put_u16(&w, 1);
+        put_u16(&w, 1);
+        put_u32(&w, 16000);
+        put_u32(&w, 32000);
+        put_u16(&w, 2);
+        put_u16(&w, 16);
+        w.append("data");
+        put_u32(&w, 0xFFFFFFF0u);
+        w.append(228, '\x33');  // 实际负载 228B（全文件 44+228=272）
+        FILE* tf = std::tmpfile();
+        CHECK(tf != nullptr);
+        if (tf != nullptr) {
+            std::fwrite(w.data(), 1, w.size(), tf);
+            std::fflush(tf);
+            std::rewind(tf);
+            // a) data_end=44+0xFFFFFFF0（u64 不回绕）> actual 272 → 钳制剩余 228
+            const rlcd_ui::WavFormatInfo a = rlcd_ui::ParseWavHeaderFile(tf, 272);
+            CHECK(a.valid);
+            CHECK_EQ_int(a.data_offset, 44);
+            CHECK_EQ_int(a.data_size, 228);
+            // b) actual < data_offset（声明负载起点越过 EOF）→ 畸形整体无效
+            std::rewind(tf);
+            CHECK(!rlcd_ui::ParseWavHeaderFile(tf, 30).valid);
+            // c) actual == data_offset → 钳 0（保留"剩余为准"语义，valid）
+            std::rewind(tf);
+            const rlcd_ui::WavFormatInfo c = rlcd_ui::ParseWavHeaderFile(tf, 44);
+            CHECK(c.valid);
+            CHECK_EQ_int(c.data_size, 0);
+            std::fclose(tf);
+        }
+        // d) 非 data chunk 巨大 size：跳过目标超 long 可表示范围 → 走查终止无效
+        //   （旧式 u32 回绕成小值继续从伪位置扫描垃圾字节）
+        std::string j;
+        j.append("RIFF");
+        put_u32(&j, 0xFFFFFFFFu);
+        j.append("WAVE");
+        j.append("JUNK");
+        put_u32(&j, 0xFFFFFFF0u);
+        j.append(8, '\0');
+        const rlcd_ui::WavFormatInfo d = rlcd_ui::ParseWavHeaderMemory(j.data(), j.size());
+        CHECK(!d.valid);
     }
 
     // ---- 5. 真机来源样本：rec_*.wav（录音机产物；目录只读，缺失时跳过）----
@@ -6718,9 +7444,15 @@ int main() {
     TestSettingsModelEditChoice();
     TestSettingsModelActionAndInfo();
     TestSettingsModelSetGetByString();
+    TestSettingsTzWhitelist();
     TestWebConfigModelUrl();
     TestWebConfigModelIdleTimeout();
     TestWebConfigModelKeyMapping();
+    // 工单 60：配置面加固（掩码 / 会话 token / QR 几何形态 / host 白名单）
+    TestWebConfigSecretMasking();
+    TestWebConfigSessionToken();
+    TestWebConfigQrGeometry();
+    TestWeatherHostWhitelist();
     TestCalendarModelGrid();
     TestCalendarModelTimeWindow();
     TestCalendarModelFormat();
@@ -6753,9 +7485,13 @@ int main() {
     TestWeatherFormatters();
     TestWeatherWeekdayAndCity();
     TestQWeatherV1Parse();
+    TestWeatherNumberStrictness();
     TestQWeatherHourlyParse();
+    TestWeatherStreamScannerElements();
     TestQWeatherV1DisplayContract();
+    TestWeatherRetryPolicy();
     TestTimeSyncPolicy();
+    TestBatteryCache();
     TestMusicModelModes();
     TestMusicModelTrackEndPolicy();
     TestMusicModelLyricSplit();

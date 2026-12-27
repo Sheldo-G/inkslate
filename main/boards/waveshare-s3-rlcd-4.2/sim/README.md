@@ -111,9 +111,14 @@ cmake --build build/native --target rlcd_sim_shots
 阶段 2 顺带把当前帧写到 `%TEMP%\rlcd_sim_hello_snapshot.png`（人工走查可视化产物）。
 阶段 3（工单 31，可选）：`tests/verify_qr.py` 对阶段 2 写出的
 `%TEMP%\rlcd_sim_webcfg_snapshot.png` 做 QR 离线验证——python-qrcode 独立基准
-逐模块比对（复刻 lv_qrcode 的版本选择 + boostEcl ECC 提升）+ 静区环 ≥4 模块
-（ISO 18004）+ OpenCV QRCodeDetector 解码还原 URL；依赖缺失时跳过不阻塞
+逐模块比对（复刻 lv_qrcode 的版本选择 + boostEcl ECC 提升）+ 静区 ≥4 模块
+（ISO 18004）+ OpenCV QRCodeDetector 解码还原 QR 内容；依赖缺失时跳过不阻塞
 （启用：`pip install qrcode numpy opencv-python-headless`）。
+**工单 60 起版本无关化**：QR 内容 = 带会话 token 的扫码串（`?t=<12 hex>` → v3），
+版本/模块尺寸由内容长度推导（不再硬编码 v2），并新增形态下限断言（模块 ≥4px、
+版本 ≤3、静区模块数）；QR 内容改读阶段 2 写出的 sidecar
+`%TEMP%\rlcd_sim_webcfg_url.txt`（消除"脚本默认串 vs 测试注入串"的口径漂移，
+`--url` 仍可覆盖）。
 
 ---
 
@@ -188,15 +193,25 @@ SD 失败文案可经 `app.mocks().system.SetSdRemountFails(true)` 注入（原�
 标题栏时钟随 时区/小时制 设置即时变化（MockClock 墙钟）。`textcfg` 条目（工单 08
 起为动作"打开Web配置"）确认后经 `MockWebConfig::Open` + 跳转 webcfg 页。
 
-**webcfg Web 配置页（工单 08）**：导航面板"Web 配置页"按钮（或
+**webcfg Web 配置页（工单 08；工单 60 加固）**：导航面板"Web 配置页"按钮（或
 `navigateTo('webcfg')`）进入；HTTP 服务本体不进模拟器——`MockWebConfig` 以占位
-URL（`http://192.0.2.1/`，可 `SetUrl` 注入）渲染 URL + lv_qrcode 二维码（sim 的
-lv_conf.h 与设备 sdkconfig 同开 `LV_USE_QRCODE`），脚注明示"仅真机"。KEY 长按=
-开/关服务（`MockWebConfig` 开/关计数可断言），BOOT 长按=回主菜单（全局兜底，工单 30）。渲染快照断言见
-`test_sim_render.cc` §12（静区环全白/定位图案中心/黑白模块并存/URL 与状态行白字/
-开关联动）。QR 几何契约（工单 31）：白底框 165px、画布 125px = v2 25 模块 × 5px、
-静区环 20px = 4 模块（ISO 18004）；矩阵正确性离线验证 = `tests/verify_qr.py`
-（§3 阶段 3），设备侧开关持久化载体见 `ui/tests/audit_build_config.py`。
+URL（`http://192.0.2.1/`，可 `SetUrl` 注入）+ **确定性会话 token**
+（`kMockToken="0a1b2c3d4e5f"`，可 `SetToken` 注入；真机每次 Start 随机）渲染
+URL + lv_qrcode 二维码（sim 的 lv_conf.h 与设备 sdkconfig 同开 `LV_USE_QRCODE`），
+脚注明示"仅真机"。**屏显 URL 文本行 = 裸地址，QR 编码 = 扫码串**（裸地址 +
+`?t=<token>`，即 `GetScanUrl()`；Mock 与生产公式同源由 §12 断言）。KEY 长按=
+开/关服务（`MockWebConfig` 开/关计数可断言），BOOT 长按=回主菜单（全局兜底，工单 30）。
+渲染快照断言见 `test_sim_render.cc` §12（静区全白/定位图案中心/黑白模块并存/
+URL 与状态行白字/开关联动 + §12.2b **形态断言**：换 token 重渲染 → 几何恒定、
+模块图案指纹改变、同 token 指纹复现）。QR 几何契约（工单 31 建立，工单 60 复核）：
+白底框 165px、画布 125px；裸地址 ≤23B → v2 25 模块 × 5px、静区环 20px = 4 模块；
+**带 token 的扫码串 ≤38B → v3 29 模块 × 4px + 画布居中余量 4px → 静区 24px = 6 模块**
+（均 ≥ ISO 18004 的 4；token 取 12 hex 就是为守住 v3/4px，见 `webcfg_model.h`）。
+矩阵正确性离线验证 = `tests/verify_qr.py`（§3 阶段 3，版本无关化），形态包络宿主断言 =
+`WebConfigModel::QrGeometryFor`，设备侧开关持久化载体见 `ui/tests/audit_build_config.py`。
+**23 号基线口径**：真机 token 随机 → 真机 QR 字节不可复现，故 `23_webcfg_qr.png`
+用 Mock 的确定性 token 保持**字节基线**可复现（工单 60 一次性重抓 v2→v3），
+"每次不同"维度由上述形态断言覆盖；计数仍 32 张。
 
 **图片浏览页（工单 17）**：导航面板"图片浏览页"按钮（或 `navigateTo('pics')`）
 进入。**单页双视图**：列表视图（5 个内置 fixture：big/broken/lines/photo/tiny

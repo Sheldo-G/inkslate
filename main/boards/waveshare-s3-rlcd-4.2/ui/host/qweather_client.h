@@ -38,8 +38,23 @@
 //
 // 降级（交付物 6）：无 Key → IsConfigured=false（引导页）；断网/超时 →
 // 保留上次缓存（fetched_unix 不变 → 页面显示"缓存 · 更新于 HH:MM /
-// MM-DD HH:MM 更新"，工单 40），失败 2 分钟短重试（从未成功时）/否则等
-// 下一周期；语音会话期间推迟 60s 避免抢网。
+// MM-DD HH:MM 更新"，工单 40），失败退避重试见下；语音会话期间推迟 60s
+// 避免抢网。
+//
+// 单请求失败退避重试（工单 57，策略纯函数 weather_retry_policy.h 宿主可测）：
+// - 三子请求（current/daily/hourly）+ geo 独立记账 consecutive fails；
+// - 失败端点 2/3.5/5 分钟退避重试（+0..30s jitter 防风暴），重试轮**只重拉
+//   失败端点**（配额节约 + 成功区缓存零扰动）；连续 3 轮仍败 → exhausted，
+//   交回 30 分钟大周期（全量轮，成功清零重新武装）——上限双重动机：配额
+//   有界（最坏 576 次/天 ≈ 免费档 35%，policy 头文件核算）+ 和风错误码文档
+//   纪律（持续错误请求 → 429/账号冻结风险）；
+// - 手动刷新（串口/语音/页内长按）恒全量轮 + 计数重置（用户意图 + 逃生门）；
+// - 缓存提交 = 逐端点独立"成功才覆盖"（票 49 语义保持；票 57 细化粒度——
+//   v7 时代 current 失败丢弃同轮 daily/hourly 结果的耦合一并解除）；任一端点
+//   成功 → RequestRedraw（数据到达活刷新，票 57 缺口②客户端侧：页面侧
+//   home 250ms 轮询 / weather 1Hz OnRedraw + 内容 diff 已是活刷新，sim §24
+//   两场景断言固化契约）；
+// - 最后错误 + 各端点连续失败计数入 StatusText（weather status 可见）。
 
 #include <atomic>
 #include <mutex>
@@ -58,7 +73,9 @@ namespace host {
 class QWeatherClient : public WeatherProvider {
 public:
     static constexpr uint32_t kRefreshCycleMs = 30 * 60 * 1000;  // spec 用户故事 19
-    static constexpr uint32_t kRetryMs = 2 * 60 * 1000;          // 从未成功时的短重试
+    // 工单 57：旧 kRetryMs（从未成功时 2 分钟短重试）退役——失败重试统一走
+    // weather_retry_policy.h 退避序列（首档恰为同款 2min，行为连续；上限/jitter
+    // 为新增保护）。
     static constexpr uint32_t kAudioDeferMs = 60 * 1000;         // 语音会话推迟
 
     // 进程单例；构造即启动后台任务（幂等）。ui_host::Initialize 经
@@ -69,7 +86,8 @@ public:
     WeatherNow GetNow() override;
     std::vector<WeatherForecastDay> GetForecast() override;
     std::vector<WeatherHour> GetHourly() override;  // 工单 44：24h 折线图数据
-    void RequestRefresh() override;  // 任意线程：唤醒后台任务立即拉取
+    void RequestRefresh() override;  // 任意线程：唤醒后台任务立即拉取（工单 57：
+                                     // 恒全量轮 + 退避计数重置——exhausted 逃生门）
     void SetCity(const std::string& city) override;  // 持久化 + 触发重解析/刷新
     bool IsConfigured() override;
     bool IsRefreshing() override;
@@ -97,10 +115,18 @@ private:
 
     static void TaskMain(void* arg);
     Config LoadConfig();
-    bool RunFetchCycle(const Config& cfg);
+    // 一轮拉取。retry_only=true（工单 57 退避重试轮）→ 只重拉连续失败 >0 的
+    // 端点；false（30min 大周期 / 手动刷新）→ 全量三端点。缓存提交逐端点
+    // "成功才覆盖"（票 49）；任一端点成功 → RequestRedraw（活刷新）。
+    // 端点/geo 连续失败计数在内部更新（退避调度由 TaskMain 按 policy 计算）。
+    void RunFetchCycle(const Config& cfg, bool retry_only);
+    // 工单 57：是否存在待退避重试的失败端点（fails ∈ [1, kWeatherRetryMax]）
+    bool AnyRetryPending() const;
+    // 工单 57：全端点+geo 计数清零（手动刷新/全量轮成功武装复位）
+    void ResetRetryCounters();
     // GeoAPI 解析 + NVS 缓存（城市不变零请求）；返回 v1 路径式定位段
     // "<lat>/<lon>"（两位小数；NVS loclat/loclon 缺失时触发 geo 重解析补存——
-    // v7 时代仅存 locid 的旧缓存自动升级）；失败返回空串。
+    // v7 时代仅存 locid 的旧缓存自动升级）；失败返回空串（geo_fails_ 记账）。
     std::string ResolveLocation(const Config& cfg);
     // HTTPS GET + gzip 解压；成功（HTTP 200 且 body 非空）返回 true。
     bool HttpGet(const std::string& url, const std::string& api_key, std::string* body);
@@ -113,6 +139,11 @@ private:
     std::atomic<bool> configured_{false};
     std::atomic<bool> refreshing_{false};
     std::atomic<bool> ever_succeeded_{false};
+    // 工单 57：端点级连续失败记账（0=current 1=daily 2=hourly；atomic——任务
+    // 线程写 / StatusText 任意线程读）+ geo 记账 + 手动刷新全量标志
+    std::atomic<int> ep_fails_[3] = {{0}, {0}, {0}};
+    std::atomic<int> geo_fails_{0};
+    std::atomic<bool> force_full_{false};
     SemaphoreHandle_t wake_ = nullptr;
     TaskHandle_t task_ = nullptr;
 };

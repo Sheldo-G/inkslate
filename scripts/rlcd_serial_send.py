@@ -54,6 +54,19 @@ def open_serial(port: str, baud: int, retries: int = 10):
     raise SystemExit(f"[send] cannot open {port}: {last_err}")
 
 
+def echo_form(line: str, plaintext: bool) -> str:
+    """命令回显形态（工单 51 / 审计 Q-04）。
+
+    默认掩码：只保留首个 token（命令名），参数一律 "***"——命令原文可能含
+    WiFi 凭据 / API Key / 令牌 / 备忘正文等敏感形，stdout 与 capture 落盘
+    都不再原样保留。--plaintext 显式 opt-in 才回显原文。
+    """
+    if plaintext:
+        return line
+    head = line.split(" ", 1)[0] if line.strip() else line
+    return f"{head} ***" if len(line.strip()) > len(head) else head
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -70,7 +83,13 @@ def main() -> int:
     ap.add_argument("--out", default="serial_send.log")
     ap.add_argument("--reset-first", action="store_true",
                     help="hard-reset the board via esptool before capturing")
+    ap.add_argument("--plaintext", action="store_true",
+                    help="回显命令原文（默认掩码：仅命令名+***，防凭据落盘；工单 51）")
     args = ap.parse_args()
+
+    if not args.plaintext and args.send:
+        print("[send] 命令参数回显已掩码（stdout 与 capture 同形态）；"
+              "需要原文加 --plaintext（注意日志落盘含敏感形）")
 
     if args.reset_first:
         hard_reset_via_esptool(args.port)
@@ -96,10 +115,10 @@ def main() -> int:
                         line = head
                     except ValueError:
                         pass
-                print(f"[send] >>> {line}")
+                print(f"[send] >>> {echo_form(line, args.plaintext)}")
                 ser.write((line + "\n").encode("utf-8"))
                 ser.flush()
-                fh.write(f"\n>>>> SENT: {line}\n".encode("utf-8"))
+                fh.write(f"\n>>>> SENT: {echo_form(line, args.plaintext)}\n".encode("utf-8"))
                 next_send_at = time.monotonic() + delay if pending else None
             chunk = ser.read(4096)
             if chunk:

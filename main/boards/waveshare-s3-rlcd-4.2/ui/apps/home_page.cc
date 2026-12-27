@@ -14,6 +14,7 @@
 #include <cstdio>
 
 #include "ui/apps/chat_model.h"     // StateText/EmotionText/ComposeTranscript（对话页同源）
+#include "ui/apps/label_util.h"     // SetLabelIfChanged（工单 51 延后项 2：原 SetTextIfChanged 收敛）
 #include "ui/apps/memo_model.h"     // 备忘显示窗口/行格式化（组合 1 右列）
 #include "ui/apps/weather_model.h"  // 天气图标映射/温度文案（weather App 同源）
 
@@ -98,13 +99,8 @@ const lv_image_dsc_t* StatusIconAsset(StatusIconId id, int variant) {
     }
 }
 
-void SetTextIfChanged(lv_obj_t* label, const std::string& text, std::string* cache) {
-    if (label == nullptr || *cache == text) {
-        return;  // 文本不变不写 label（1-bit 屏避免无谓脏区 → 整屏推送）
-    }
-    *cache = text;
-    lv_label_set_text(label, text.c_str());
-}
+// "文本变化才写" = ui/apps/label_util.h SetLabelIfChanged（工单 51 延后项 2：
+// 原本页 SetTextIfChanged 与 PageChrome::SetLabelIfChanged 收敛为共享件）
 
 // ==================== 工单 52 R2 终排（候选①时钟左置+右指标格阵）带内坐标 ====================
 // 带高 137 不变；顶部 padding 14（时间不贴顶）；左列竖排 时间/日期/日出落；
@@ -361,9 +357,7 @@ bool HomePage::Destroy() {
     weather_icon_rendered_ = -1;
     status_row_sig_.clear();
     status_row_.clear();
-    battery_level_ = -2;
-    charging_ = false;
-    last_battery_ms_ = 0;
+    battery_cache_.Reset();
     hint_cache_.clear();
     chat_mode_ = false;
     center_mode_ = HomeCenterMode::kDefault;
@@ -472,11 +466,11 @@ void HomePage::Refresh() {
     const HomeClockTexts texts = synced ? ComposeClockTexts(t, true, weather)
                                         : ComposeClockTextsUnsynced(weather);
     if (chat_mode_) {
-        SetTextIfChanged(small_label_, texts.small_line, &last_small_text_);
+        SetLabelIfChanged(small_label_, texts.small_line, &last_small_text_);
         last_clock_text_ = texts.small_line;
     } else {
-        SetTextIfChanged(big_time_label_, texts.big_time, &last_clock_text_);
-        SetTextIfChanged(date_label_, texts.date_line, &last_date_text_);
+        SetLabelIfChanged(big_time_label_, texts.big_time, &last_clock_text_);
+        SetLabelIfChanged(date_label_, texts.date_line, &last_date_text_);
         // 天气部件（图标档位变化才换 src；无数据全隐藏）
         if (weather.valid) {
             const int icon_id = static_cast<int>(
@@ -489,12 +483,12 @@ void HomePage::Refresh() {
                 lv_image_set_src(weather_img_, WeatherIconAsset(weather));
                 lv_obj_remove_flag(weather_img_, LV_OBJ_FLAG_HIDDEN);
             }
-            SetTextIfChanged(temp_label_, chip_text, &last_weather_chip_);
-            SetTextIfChanged(sun_label_, texts.sun_line, &last_sun_text_);
+            SetLabelIfChanged(temp_label_, chip_text, &last_weather_chip_);
+            SetLabelIfChanged(sun_label_, texts.sun_line, &last_sun_text_);
             // 工单 52：现象独立 label + 6 指标格（逐项缺数据逐项隐藏。数据源 =
             // WeatherProvider 只读缓存快照：now/forecast[0]/24h 峰值 pop，§2.2
             // 纪律零阻塞；映射表见 home_model.h ComposeHomeBandCells 注释）
-            SetTextIfChanged(phen_label_, weather.text, &last_phen_text_);
+            SetLabelIfChanged(phen_label_, weather.text, &last_phen_text_);
             std::vector<WeatherForecastDay> forecast;
             std::vector<WeatherHour> hourly;
             if (ctx_.weather != nullptr) {  // 只读缓存快照（§2.2）；观测面各档恒定
@@ -511,7 +505,7 @@ void HomePage::Refresh() {
                     cells_cache_.pressure, cells_cache_.visibility,
                     cells_cache_.cloud};  // 工单 53：+气压/能见度/云量
                 for (int i = 0; i < kBandMetricCount; ++i) {
-                    SetTextIfChanged(met_labels_[i], cells[i], &met_cache_[i]);
+                    SetLabelIfChanged(met_labels_[i], cells[i], &met_cache_[i]);
                     const bool vis = !met_cache_[i].empty();
                     if (met_icons_[i] != nullptr) {
                         if (vis) lv_obj_remove_flag(met_icons_[i], LV_OBJ_FLAG_HIDDEN);
@@ -550,11 +544,11 @@ void HomePage::Refresh() {
             if (weather_img_ != nullptr) {
                 lv_obj_add_flag(weather_img_, LV_OBJ_FLAG_HIDDEN);
             }
-            SetTextIfChanged(temp_label_, "", &last_weather_chip_);
-            SetTextIfChanged(sun_label_, "", &last_sun_text_);
-            SetTextIfChanged(phen_label_, "", &last_phen_text_);
+            SetLabelIfChanged(temp_label_, "", &last_weather_chip_);
+            SetLabelIfChanged(sun_label_, "", &last_sun_text_);
+            SetLabelIfChanged(phen_label_, "", &last_phen_text_);
             for (int i = 0; i < kBandMetricCount; ++i) {
-                SetTextIfChanged(met_labels_[i], "", &met_cache_[i]);
+                SetLabelIfChanged(met_labels_[i], "", &met_cache_[i]);
             }
             // 工单 52 R2：无天气时指标图标/现象 label 同步隐藏（防"上次有效态"
             // 残留孤儿图标——R1 主页无指标格时无此路径，52 引入后补）
@@ -759,15 +753,10 @@ void HomePage::RefreshStatusRow() {
         in.wifi = ctx_.system->GetWifiLevel();
     }
     const uint32_t now_ms = (ctx_.clock != nullptr) ? ctx_.clock->Millis() : 0;
-    if (ctx_.battery != nullptr &&
-        (battery_level_ == -2 ||
-         static_cast<int32_t>(now_ms - last_battery_ms_) >= 10000)) {
-        battery_level_ = ctx_.battery->GetLevelPercent();  // 10s 页面侧缓存
-        charging_ = ctx_.battery->IsCharging();
-        last_battery_ms_ = now_ms;
-    }
-    in.battery_percent = battery_level_ == -2 ? -1 : battery_level_;
-    in.charging = charging_;
+    // 工单 51 延后项 1：10s 缓存共享件（语义与原拷贝逐位一致，含 -2→-1 映射）
+    battery_cache_.Tick(ctx_.battery, now_ms);
+    in.battery_percent = battery_cache_.display_percent();
+    in.charging = battery_cache_.charging();
     if (recorder_ != nullptr) {
         in.recorder_active = (recorder_->GetSnapshot().state != RecorderState::kIdle);
     }

@@ -13,6 +13,7 @@
 #include <math.h>
 
 #include "ui/apps/home_model.h"  // WeekAbbr（全仓唯一星期表，pre-v1.2 清理轮去重）
+#include "ui/apps/label_util.h"  // SetLabelIfChanged（工单 51 延后项 2 共享件）
 
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B1：Unifont 全局资产
 LV_FONT_DECLARE(font_hint_5x7);
@@ -163,9 +164,7 @@ void PageChrome::Destroy() {
     right_cache_.clear();
     wifi_level_rendered_ = -1;
     batt_icon_rendered_ = -1;
-    battery_level_ = -2;  // 强制重建后首次 Refresh 重新采样
-    charging_ = false;
-    last_battery_ms_ = 0;
+    battery_cache_.Reset();  // 强制重建后首次 Refresh 重新采样
 }
 
 void PageChrome::Refresh() {
@@ -257,17 +256,6 @@ bool PageChrome::hint_visible() const {
     return hint_label_ != nullptr && !lv_obj_has_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
 }
 
-void PageChrome::SetLabelIfChanged(lv_obj_t* label, const char* text, std::string* cache) {
-    if (label == nullptr) {
-        return;
-    }
-    if (*cache == text) {
-        return;  // 文本不变不写 label（1-bit 屏避免无谓脏区 → 整屏推送）
-    }
-    *cache = text;
-    lv_label_set_text(label, text);
-}
-
 // 左区：时间+日期（英文/数字；墙钟未同步降级 --:--，menu/music 同款判据）
 void PageChrome::RefreshLeft() {
     char buf[48];
@@ -306,20 +294,16 @@ void PageChrome::RefreshCenter() {
 
 // 右区：电池 %（10s 缓存）+ 电池图标（档位/充电）+ WiFi 图标（三态）。
 void PageChrome::RefreshRight() {
-    // 电量采样（BatteryProvider 契约：10s 页面侧缓存，menu/music 同款模式）
+    // 电量采样（工单 51 延后项 1：10s 缓存共享件，语义与原拷贝逐位一致）
     const uint32_t now = ctx_.clock != nullptr ? ctx_.clock->Millis() : 0;
-    if (ctx_.battery != nullptr &&
-        (battery_level_ == -2 ||
-         static_cast<int32_t>(now - last_battery_ms_) >= 10000)) {
-        battery_level_ = ctx_.battery->GetLevelPercent();
-        charging_ = ctx_.battery->IsCharging();
-        last_battery_ms_ = now;
-    }
+    battery_cache_.Tick(ctx_.battery, now);
+    const int battery_level = battery_cache_.level();
+    const bool charging = battery_cache_.charging();
 
     // 电池 % 文本
     char buf[16];
-    if (battery_level_ >= 0) {
-        std::snprintf(buf, sizeof(buf), "%d%%", battery_level_);
+    if (battery_level >= 0) {
+        std::snprintf(buf, sizeof(buf), "%d%%", battery_level);
     } else {
         buf[0] = '\0';  // 电量未知：留空
     }
@@ -327,13 +311,13 @@ void PageChrome::RefreshRight() {
 
     // 电池图标档位（充电优先；否则按电量分三档；未知隐藏）
     int batt_icon;
-    if (charging_) {
+    if (charging) {
         batt_icon = kBattCharging;
-    } else if (battery_level_ < 0) {
+    } else if (battery_level < 0) {
         batt_icon = kBattHide;
-    } else if (battery_level_ >= 70) {
+    } else if (battery_level >= 70) {
         batt_icon = kBattFull;
-    } else if (battery_level_ >= 40) {
+    } else if (battery_level >= 40) {
         batt_icon = kBattMedium;
     } else {
         batt_icon = kBattLow;

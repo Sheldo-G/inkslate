@@ -8,6 +8,7 @@
 
 #include <cstdio>
 
+#include "ui/apps/label_util.h"  // SetRowInverted（工单 51 延后项 2 共享件）
 #include "ui/apps/memo_model.h"
 
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
@@ -16,12 +17,6 @@ namespace rlcd_ui {
 namespace {
 
 const std::string kEmptyRow;
-
-// 行反白（选中/待删闪烁）：白底黑字整行（1-bit 统一视觉语义）
-void SetRowInverted(lv_obj_t* row, bool inverted) {
-    lv_obj_set_style_bg_opa(row, inverted ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    lv_obj_set_style_text_color(row, inverted ? lv_color_black() : lv_color_white(), 0);
-}
 
 }  // namespace
 

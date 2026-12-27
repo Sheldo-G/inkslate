@@ -889,6 +889,52 @@ void TestMockPics() {
     CHECK(items[0].name == "aaa_injected.jpg");  // 升序首位
 }
 
+// ---------- MockWebConfig：占位 URL + 确定性会话 token（工单 08 / 工单 60） ----------
+// HTTP 本体不进模拟器；Mock 只提供页面渲染所需的 URL/扫码串/倒计时/脚注。
+// 工单 60：token 必须**确定性**（真机每次 Start 随机 → 字节不可复现），否则
+// 23_webcfg_qr 字节基线无法守；扫码串形态与生产公式（WebConfigModel::BuildScanUrl）
+// 的同源断言在 sim/tests/test_sim_render.cc §12.2（阶段 2 链接 apps 层）。
+void TestMockWebConfig() {
+    rlcd_sim::MockWebConfig wc;
+    // 默认：TEST-NET-1 占位地址（不会命中真实主机）+ 12 位 hex 确定性 token
+    CHECK(wc.GetUrl() == "http://192.0.2.1/");
+    CHECK(wc.token() == rlcd_sim::MockWebConfig::kMockToken);
+    CHECK_EQ_int(wc.token().size(), 12);
+    CHECK(wc.GetScanUrl() == "http://192.0.2.1/?t=0a1b2c3d4e5f");
+    CHECK(!wc.IsRunning());
+    CHECK_EQ_int(wc.IdleRemainingSeconds(), 0);  // 未运行 → 0（与真机同语义）
+
+    // 开/关计数与运行态（渲染快照断言用）
+    std::string msg;
+    CHECK(wc.Open(&msg));
+    CHECK(!msg.empty());
+    CHECK(wc.IsRunning());
+    CHECK_EQ_int(wc.open_count(), 1);
+    CHECK_EQ_int(wc.IdleRemainingSeconds(), 600);  // 满额倒计时（10 分钟）
+    wc.Close();
+    CHECK(!wc.IsRunning());
+    CHECK_EQ_int(wc.close_count(), 1);
+    CHECK_EQ_int(wc.IdleRemainingSeconds(), 0);
+
+    // 注入面：换 URL / 换 token（形态断言：token 变 → 扫码串变）
+    wc.SetUrl("http://10.0.0.23/");
+    CHECK(wc.GetScanUrl() == "http://10.0.0.23/?t=0a1b2c3d4e5f");
+    wc.SetToken("ffffffffffff");
+    CHECK(wc.GetScanUrl() == "http://10.0.0.23/?t=ffffffffffff");
+    CHECK(wc.GetUrl() == "http://10.0.0.23/");  // 屏显裸地址不受 token 影响
+    // 降级形态：token 空 → 扫码串 = 裸地址（真机同语义：API 侧全 403）
+    wc.SetToken("");
+    CHECK(wc.GetScanUrl() == "http://10.0.0.23/");
+    // 未连 WiFi 形态：URL 空 → 扫码串空（页面显示"URL 不可用"、QR 隐藏）
+    wc.SetUrl("");
+    CHECK(wc.GetScanUrl().empty());
+    wc.SetIdleRemainingSeconds(42);
+    CHECK(wc.Open(&msg));
+    CHECK_EQ_int(wc.IdleRemainingSeconds(), 42);
+    // 脚注明示"仅真机"（模拟器不跑 HTTP 服务本体）
+    CHECK(wc.GetNote().find("真机") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -907,6 +953,7 @@ int main() {
     TestMockRecorder();
     TestPngWriter();
     TestMockPics();
+    TestMockWebConfig();  // 工单 60：占位 URL + 确定性会话 token / 扫码串形态
 
     std::printf("sim core tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

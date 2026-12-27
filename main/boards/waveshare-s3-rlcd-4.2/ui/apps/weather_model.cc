@@ -45,6 +45,43 @@ void AppendUtf8(std::string* out, unsigned cp) {
     }
 }
 
+// 严格 JSON 数字扫描（工单 51 / 审计 P2）：语法 [+-]? 整数 [. 小数] [eE [+-] 指数]。
+// strtod 单独使用会宽容接受十六进制（"0x10"）、"NaN"/"Infinity" 与 "12junk"
+// 前缀消费——先按 JSON 语法扫出 token，再 strtod 恰好消费该 token，双重校验：
+// - 值必须有限（1e400 → strtod 溢出成 ±inf，拒绝）；
+// - |v| ≤ 2^31-1（下游消费全是 lround→long / static_cast<int>，ESP32 long 为
+//   32 位，越界转换是 UB；天气域实际值远小于此界，界只拦畸形输入）。
+// 成功返回 true；*end_out 指向 token 末（调用方按需再要求 '\0' 全串消费）。
+bool ScanJsonNumber(const char* s, const char** end_out, double* out) {
+    const char* p = s;
+    if (*p == '+' || *p == '-') ++p;
+    const char* int_begin = p;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (p == int_begin) return false;  // 整数部分无数字（含 "0x…"/".5"/空）
+    if (*p == '.') {
+        ++p;
+        const char* frac_begin = p;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (p == frac_begin) return false;
+    }
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        if (*p == '+' || *p == '-') ++p;
+        const char* exp_begin = p;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (p == exp_begin) return false;
+    }
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end != p) return false;  // strtod 消费与语法扫描不一致（防御，如 "0x"）
+    if (!std::isfinite(v)) return false;
+    constexpr double kMaxMagnitude = 2147483647.0;  // INT32_MAX
+    if (v > kMaxMagnitude || v < -(kMaxMagnitude + 1.0)) return false;
+    *end_out = p;
+    *out = v;
+    return true;
+}
+
 class JsonParser {
 public:
     explicit JsonParser(const char* text) : s_(text) {}
@@ -205,9 +242,9 @@ private:
         }
     }
     bool ParseNumber(JsonNode* node) {
-        char* end = nullptr;
-        const double v = std::strtod(s_, &end);
-        if (end == s_) return false;
+        const char* end = nullptr;
+        double v = 0.0;
+        if (!ScanJsonNumber(s_, &end, &v)) return false;
         s_ = end;
         node->type = JsonNode::Type::kNumber;
         node->number = v;
@@ -239,7 +276,8 @@ std::string JStr(const JsonNode* node, const char* key) {
 }
 
 // 数值字段：兼容 JSON 数字与数字字符串（v7 的数值字段全部是字符串，
-// 空串/非数字 → false）。
+// 空串/非数字 → false）。字符串分支要求整串恰为一个有限数字（工单 51：
+// 拒绝 "12junk"/"NaN"/"0x10" 等 strtod 前缀宽容形态，范围界同 ScanJsonNumber）。
 bool JNum(const JsonNode* node, const char* key, double* out) {
     const JsonNode* f = JGet(node, key);
     if (f == nullptr) return false;
@@ -248,9 +286,9 @@ bool JNum(const JsonNode* node, const char* key, double* out) {
         return true;
     }
     if (f->type == JsonNode::Type::kString && !f->str.empty()) {
-        char* end = nullptr;
-        const double v = std::strtod(f->str.c_str(), &end);
-        if (end != f->str.c_str()) {
+        const char* end = nullptr;
+        double v = 0.0;
+        if (ScanJsonNumber(f->str.c_str(), &end, &v) && *end == '\0') {
             *out = v;
             return true;
         }
@@ -427,6 +465,55 @@ size_t FindTopLevelMemberValue(const std::string& json, const char* key) {
     return std::string::npos;
 }
 
+// 字符串/转义感知的括号深度扫描（工单 51 延后项 3：ForEachArrayObject 内
+// 对象元素/裸元素两份同构状态机收敛为单一实现——49 流式解析的行为逐位保持，
+// 见 TestQWeatherV1Parse/HourlyParse + 工单 51 新增元素级畸形断言）。
+// 从 json[i]（不得处于字符串内部）起扫描：
+// - 对象元素（json[i]=='{'）：消耗到配对 '}' 之后，返回其后一位置；
+// - 裸元素（数字/字符串/字面量/嵌套数组）：扫到深度 0 的 ',' 或数组自身
+//   ']' 之前停止（停止符不消耗，返回其位置，由调用方分派）；
+// - 文本截断 / 花括号失衡畸形 → 返回 npos。
+size_t ScanArrayElement(const std::string& json, size_t i) {
+    const bool object = (json[i] == '{');
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    for (size_t j = i; j < json.size(); ++j) {
+        const char ch = json[j];
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+        } else if (ch == '{' || ch == '[') {
+            ++depth;
+        } else if (ch == '}' || ch == ']') {
+            if (object) {
+                --depth;
+                if (depth <= 0) {
+                    // depth==0：配对收尾（消耗）；<0：失衡畸形
+                    return (depth == 0) ? j + 1 : std::string::npos;
+                }
+            } else {
+                if (depth == 0) {
+                    return j;  // 数组自身收尾：不消耗
+                }
+                --depth;
+            }
+        } else if (!object && ch == ',' && depth == 0) {
+            return j;  // 元素分隔符：不消耗
+        }
+    }
+    return std::string::npos;  // 截断未闭合
+}
+
 // 迭代顶层数组的对象元素：value_pos = FindTopLevelMemberValue 的返回位置
 // （必须是 '['）。逐元素以原文（含花括号）回调 on_element(text, len)；
 // 回调返回 false 提前停止扫描（视为正常结束）。数组元素位上的非对象值
@@ -453,82 +540,17 @@ bool ForEachArrayObject(const std::string& json, size_t value_pos, Fn&& on_eleme
             ++i;
             continue;
         }
+        const size_t end = ScanArrayElement(json, i);
+        if (end == std::string::npos || end == i) {
+            return false;  // 截断/畸形/零步进
+        }
         if (c == '{') {
-            // 花括号配平定位元素结尾（字符串/转义感知）
-            int depth = 0;
-            size_t j = i;
-            bool in_str = false;
-            bool esc = false;
-            bool closed = false;
-            for (; j < json.size(); ++j) {
-                const char ch = json[j];
-                if (in_str) {
-                    if (esc) {
-                        esc = false;
-                    } else if (ch == '\\') {
-                        esc = true;
-                    } else if (ch == '"') {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                if (ch == '"') {
-                    in_str = true;
-                } else if (ch == '{' || ch == '[') {
-                    ++depth;
-                } else if (ch == '}' || ch == ']') {
-                    --depth;
-                    if (depth <= 0) {
-                        closed = (depth == 0);
-                        ++j;
-                        break;
-                    }
-                }
-            }
-            if (!closed) {
-                return false;  // 截断/畸形
-            }
             any_object = true;
-            if (!on_element(&json[i], j - i)) {
+            if (!on_element(&json[i], end - i)) {
                 return true;  // 回调请求停止
             }
-            i = j;
-            continue;
         }
-        // 非对象元素：跳到同深度的 ',' 或数组自身的 ']'
-        bool in_str = false;
-        bool esc = false;
-        int depth = 0;
-        size_t j = i;
-        for (; j < json.size(); ++j) {
-            const char ch = json[j];
-            if (in_str) {
-                if (esc) {
-                    esc = false;
-                } else if (ch == '\\') {
-                    esc = true;
-                } else if (ch == '"') {
-                    in_str = false;
-                }
-                continue;
-            }
-            if (ch == '"') {
-                in_str = true;
-            } else if (ch == '{' || ch == '[') {
-                ++depth;
-            } else if (ch == '}' || ch == ']') {
-                if (depth == 0) {
-                    break;  // 数组自身收尾
-                }
-                --depth;
-            } else if (ch == ',' && depth == 0) {
-                break;
-            }
-        }
-        if (j == i) {
-            return false;  // 零步进：畸形文本
-        }
-        i = j;
+        i = end;
     }
     return any_object;
 }
@@ -810,6 +832,109 @@ std::string WeatherCityOr(SettingsStore* store) {
     const std::string city =
         TrimSpaces(store->GetString(kWeatherSettingsNs, kWeatherCityKey, kWeatherDefaultCity));
     return city.empty() ? std::string(kWeatherDefaultCity) : city;
+}
+
+// ---------- 和风 API host 白名单（工单 60 S-06；契约/来源见 weather_model.h） ----------
+
+std::string NormalizeWeatherHost(const std::string& raw) {
+    // 1) 去首尾空白（含 \t\r\n——手机粘贴常带尾部换行）
+    size_t begin = 0;
+    size_t end = raw.size();
+    auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    while (begin < end && is_space(raw[begin])) {
+        ++begin;
+    }
+    while (end > begin && is_space(raw[end - 1])) {
+        --end;
+    }
+    std::string host = raw.substr(begin, end - begin);
+    // 2) ASCII 小写（DNS 名大小写不敏感；官方文档示例全小写）
+    for (char& c : host) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    // 3) 剥 scheme（"https://" / "http://" / 协议相对 "//"）
+    for (const char* scheme : {"https://", "http://"}) {
+        const size_t n = std::strlen(scheme);
+        if (host.size() >= n && host.compare(0, n, scheme) == 0) {
+            host.erase(0, n);
+            break;
+        }
+    }
+    if (host.compare(0, 2, "//") == 0) {
+        host.erase(0, 2);
+    }
+    // 4) 自路径/查询/锚点截断（host 之后的部分不属于本字段）
+    const size_t cut = host.find_first_of("/?#");
+    if (cut != std::string::npos) {
+        host.erase(cut);
+    }
+    // 5) 去尾点（FQDN 根点写法 "abc.qweatherapi.com." 亦常见）
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    return host;
+}
+
+bool IsOfficialWeatherHost(const std::string& host) {
+    const std::string h = NormalizeWeatherHost(host);
+    if (h.empty() || h.size() > kWeatherHostMaxLen) {
+        return false;
+    }
+    // 字符集与标签结构：仅 [a-z0-9-] 与 '.' 分隔；无空标签（含尾点/连续点）、
+    // 无端口 ':'、无 userinfo '@'、无空白、标签 ≤63、标签首尾非 '-'。
+    size_t label_len = 0;
+    size_t labels = 0;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const char c = h[i];
+        if (c == '.') {
+            if (label_len == 0) {
+                return false;  // 空标签（".x" / "x..y"；尾点已被归一化去除）
+            }
+            ++labels;
+            label_len = 0;
+            continue;
+        }
+        const bool ok_char = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok_char) {
+            return false;  // 含 ':' '@' '/' 空白 非 ASCII 等一律拒
+        }
+        if (c == '-') {
+            // RFC 1123：标签不得以 '-' 开头或结尾
+            const bool at_label_start = (label_len == 0);
+            const bool at_label_end = (i + 1 == h.size()) || (h[i + 1] == '.');
+            if (at_label_start || at_label_end) {
+                return false;
+            }
+        }
+        if (++label_len > 63) {
+            return false;
+        }
+    }
+    if (label_len == 0 || labels == 0) {
+        return false;  // 单标签（"localhost"）或全点：非官方域名形态
+    }
+    // 官方后缀**点边界**匹配：host == 后缀 或以 "." + 后缀 结尾。
+    auto matches = [&h](const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        if (h.size() < n) {
+            return false;
+        }
+        if (h.size() == n) {
+            return h.compare(0, n, suffix) == 0;
+        }
+        return h.compare(h.size() - n, n, suffix) == 0 && h[h.size() - n - 1] == '.';
+    };
+    return matches(kQWeatherHostDedicated) || matches(kQWeatherHostLegacy);
+}
+
+std::string WeatherHostAllowedHint() {
+    return std::string("仅允许官方域名：*.") + kQWeatherHostDedicated +
+           "（控制台-设置的专用 API Host）/ *." + kQWeatherHostLegacy +
+           "（api|devapi|geoapi，2026 起逐步停服）";
 }
 
 // ==================== QWeather v1 响应解析（工单 58） ====================

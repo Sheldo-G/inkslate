@@ -78,6 +78,16 @@ public:
     static bool IsActionKey(const char* key);        // wifi / sdcard / textcfg
     static bool IsInfoKey(const char* key);          // sysinfo / version
 
+    // POSIX TZ 串语法校验（工单 51 / 审计 P2：旧实现任意非空 ≤40 字符串直接
+    // setenv/tzset 放行）。文法 = POSIX 基本形式 + M/J/n 夏令时切换规则：
+    //   TZ := std [offset] [ dst [offset] "," rule "," rule ]
+    //   std/dst := ≥3 字母 | '<' 字母数字+- ≥1 字符 '>'
+    //   offset/time := ["+"|"-"] hh [":" mm [":" ss]]（hh ≤ 24）
+    //   rule := "M" m "." w "." d ["/" time] | "J" n ["/" time] | n ["/" time]
+    // 空串 / >40 字符 / 非法字符（含 ';' '$' '(' 等注入形）/ 组件缺失 / 数字
+    // 越界 → false。纯函数零依赖，宿主断言见 ui/tests TestSettingsTzWhitelist。
+    static bool IsValidPosixTz(const std::string& tz);
+
     // store/audio 可为 nullptr（值退默认、持久化静默失败、音量不可用），调用安全。
     SettingsModel(SettingsStore* store, AudioControl* audio);
 
@@ -109,7 +119,8 @@ public:
     // ===== 控制面共用入口（MCP/串口与 UI 同一套校验，宿主可测） =====
     // 仅值类 key（kInt/kChoice）；动作/信息 key 返回 false + error 说明。
     // 数值越界自动截断（与 AudioControl 语义一致）；选项值大小写不敏感，
-    // 持久化统一写规范值；timezone 额外接受任意非空 POSIX TZ 串（原样存）。
+    // 持久化统一写规范值；timezone 额外接受预设外的 POSIX TZ 串——须通过
+    // IsValidPosixTz 语法校验（工单 51），通过后原样存。
     bool SetValueFromString(const char* key, const char* value, std::string* error);
     // 当前值字符串（volume 活读）；未知/动作/信息 key 返回 ""。
     std::string GetValueAsString(const char* key) const;

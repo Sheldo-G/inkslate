@@ -15,7 +15,9 @@
 //   recorder 回放侧历来由 PlaybackTask 自校验 bits/声道，保持不变）；
 // - data_size 截断钳制：文件实际大小 < 声明 data 末尾时以实际剩余为准
 //   （actual_size 由调用方探测传入；0 = 未知/不钳制——合并前 fstat 语义等价，
-//   宿主端无可靠 fstat(fileno)，故参数化）。
+//   宿主端无可靠 fstat(fileno)，故参数化）。工单 51（审计 P2）：钳制算式全程
+//   u64（旧 u32 相加在畸形大 size 下回绕、绕过钳制）；actual_size < data_offset
+//   （声明负载起点越过 EOF）判畸形整体无效。
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>

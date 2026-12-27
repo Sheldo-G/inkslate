@@ -1039,7 +1039,8 @@ rlcd_ui::SystemInfoSnapshot MockSystem::GetSystemInfo() { return snapshot_; }
 // ==================== MockWebConfig（工单 08） ====================
 
 MockWebConfig::MockWebConfig()
-    : url_("http://192.0.2.1/") {}  // TEST-NET-1 保留段：占位渲染，不会命中真实主机
+    : url_("http://192.0.2.1/"),  // TEST-NET-1 保留段：占位渲染，不会命中真实主机
+      token_(kMockToken) {}       // 工单 60：确定性 token（真机每次 Start 随机）
 
 bool MockWebConfig::Open(std::string* message) {
     ++open_count_;
@@ -1059,6 +1060,16 @@ bool MockWebConfig::IsRunning() { return running_; }
 
 std::string MockWebConfig::GetUrl() { return url_; }
 
+std::string MockWebConfig::GetScanUrl() {
+    // 与设备同一形态（裸地址 + "?t=" + token；token 空 → 裸地址）。生产公式 =
+    // WebConfigModel::BuildScanUrl；sim 渲染测试断言两者逐字节相等（防口径漂移）。
+    // 本 Mock 不链接 apps 层——阶段 1（纯逻辑直编，无 LVGL/无 apps 源）也能编。
+    if (url_.empty() || token_.empty()) {
+        return url_;
+    }
+    return url_ + "?t=" + token_;
+}
+
 uint32_t MockWebConfig::IdleRemainingSeconds() {
     return running_ ? remaining_seconds_ : 0;
 }
@@ -1069,6 +1080,8 @@ std::string MockWebConfig::GetNote() {
 }
 
 void MockWebConfig::SetUrl(const std::string& url) { url_ = url; }
+
+void MockWebConfig::SetToken(const std::string& token) { token_ = token; }
 
 void MockWebConfig::SetIdleRemainingSeconds(uint32_t seconds) {
     remaining_seconds_ = seconds;

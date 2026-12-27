@@ -15,6 +15,10 @@
   C. sim/lv_conf.h —— LV_USE_QRCODE 1（模拟器与设备两端同开，渲染一致性义务）
   D. main/CMakeLists.txt —— qrcodegen 符号重命名守卫仍在
      （CONFIG_LV_USE_QRCODE=y 生效的前提：不与 esp_emote_gfx 内嵌副本撞符号）
+  E. scripts/setup_build.ps1 —— $requiredLines 全量包含 config.json sdkconfig_append
+     各项 + 板型行（工单 51/Q-01：FONT_PLACEHOLDER 曾在 config.json 有而引导脚本无，
+     新克隆一键引导后缺字无占位回退且本审计全绿——config.json 为规范源，
+     引导脚本必须机器校验对齐，不再靠人肉三方同步）
 
 用法：python audit_build_config.py   （run_tests.ps1 自动调用）
 """
@@ -46,9 +50,9 @@ print("构建配置持久化审计（工单 31）")
 
 # ---------- A. 板级 config.json：release.py 流程载体 ----------
 cfg_path = os.path.join(BOARD_DIR, "config.json")
+appends = []
 try:
     cfg = json.loads(read(cfg_path))
-    appends = []
     for build in cfg.get("builds", []):
         appends.extend(build.get("sdkconfig_append", []))
     check("A. config.json sdkconfig_append 含 CONFIG_LV_USE_QRCODE=y",
@@ -74,8 +78,19 @@ check("D. qrcodegen 符号重命名守卫存在（CONFIG_LV_USE_QRCODE 门控）
       "CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2 AND CONFIG_LV_USE_QRCODE" in cmake
       and '"${qr_sym}=rlcd_${qr_sym}"' in cmake)
 
+# ---------- E. scripts/setup_build.ps1：一键引导载体与规范源对齐（工单 51/Q-01） ----------
+ps1 = read(os.path.join(REPO_ROOT, "scripts", "setup_build.ps1"))
+m = re.search(r"\$requiredLines\s*=\s*@\((.*?)\)", ps1, re.S)
+required = re.findall(r"'([^']+)'", m.group(1)) if m else []
+missing = [a for a in appends if a not in required]
+check("E. setup_build.ps1 requiredLines 全量包含 config.json sdkconfig_append",
+      m is not None and not missing,
+      f"缺失项：{missing}（config.json 为规范源，引导脚本必须全量对齐）")
+check("E2. setup_build.ps1 requiredLines 含板型行",
+      "CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y" in required)
+
 if failures:
     print(f"\n构建配置审计失败 {len(failures)} 项：{failures}")
     sys.exit(1)
-print("\n构建配置审计全部通过（4/4）")
+print("\n构建配置审计全部通过（6/6）")
 sys.exit(0)

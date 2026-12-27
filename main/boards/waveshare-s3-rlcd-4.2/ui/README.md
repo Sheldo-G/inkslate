@@ -581,24 +581,45 @@ MCP `self.webconfig.open` / 串口 `webcfg on|off|status` / 设置页 `textcfg`
 （release.py 流程）+ 根 `AGENTS.md` 构建清单（手工 idf.py 流程），
 `ui/tests/audit_build_config.py` 守门——只写本地 sdkconfig（gitignored）会让
 新克隆构建 `#if LV_USE_QRCODE` 整段裁掉、真机只剩白底框（P1 走查 C 组教训）。
-QR 几何契约：box 165px / 画布 125px = v2 25 模块 × 5px / 静区环 20px = 4 模块
-（ISO 18004），`webcfg_page.cc` 常量与 `sim/tests/verify_qr.py` 互为镜像，
-矩阵正确性离线验证（python-qrcode 基准 + OpenCV 解码）见该脚本。
 
-**安全尾巴（spec 用户故事 40）**：仅局域网、无鉴权；10 分钟无请求自动关闭
-（`WebConfigModel::kIdleTimeoutMs`，esp_timer 5s 周期 Tick，uint32 回绕安全）
-→ 停服务 + 退出 webcfg 页（返回拉起前页面）。`webcfg off` 同样联动退页。
+**QR 内容与几何（工单 31 建立；工单 60 变更）**：QR 编码 = **扫码串**
+`GetScanUrl()` = 裸地址 + `?t=<会话 token>`；屏显 URL 文本行仍是**裸地址**
+（token 不上文本行——屏显可拍照/肩窥）。几何：裸地址 ≤23B 时 v2/25 模块/5px；
+带 token 的扫码串 ≤38B → **v3/29 模块/4px**（lv_qrcode 的 `scale = 画布/模块数`
+整数除法 + 居中余量 4px），静区 = 白底环 20px + 画布余量 4px = **6 模块** ≥
+ISO 18004 的 4。token 取 12 hex（48 bit）正是为守住 v3/4px（16 hex 会把最坏 IP
+顶到 v3 容量边界 42B 零余量，再长即 v4/3px）。`webcfg_page.cc` 常量、
+`WebConfigModel::QrGeometryFor`（宿主形态断言，覆盖整条长度包络）与
+`sim/tests/verify_qr.py`（版本无关化 + 模块 ≥4px/版本 ≤3/静区 ≥4 模块下限 +
+QR 内容读测试写出的 sidecar `rlcd_sim_webcfg_url.txt`）三处互为镜像，改布局须同步。
 
-**REST 端点（分发映射表 = `WebConfigModel::ClassifyKey`，宿主测试断言）**：
+**安全口径（工单 08 决策"仅局域网、无鉴权" → 工单 60 加固，处置与理由见 ADR-0002）**：
+
+| 维度 | 口径 |
+|---|---|
+| 会话 token（S-07） | 每次 Start 生成 12 位 hex（`esp_random` 48 bit）嵌进 QR（`?t=`）；**全部 `/api/*`（10 端点）入口第一句过 `GateToken`**，无/错/窗口外 → **403 + `error:"token_required"`**，不构造快照、不执行写入、**不刷新空闲计时**（不受信对端不能靠打 API 续命窗口）。唯一豁免 = `GET /`（内嵌静态页，零秘密）；机械守门 = `audit_contract.py` D 段逐个 handler 断言 |
+| token 生命周期 | = 服务窗口（`WebConfigModel::Open(now,token)` 存 / `Close()`、空闲 `Tick()` 超时清；重开必换新）。降级默认：token 缺失或形态非法 → 记空 token = **全拒** |
+| token 出口 | QR（屏）+ 串口 `webcfg status`（本地物理接口，ADR-0001 基线排除物理接触）；**不进** MCP 回执 / 屏显文本行 / 日志（云端会话在基线③内，boot.log 会归档流转） |
+| CSRF/Origin/Content-Type 栈 | **跳过**——token 是页面 JS 显式拼接的 query 参数（不存 cookie、HTML 内无 token 常量），跨源简单 POST 拿不到 token → CSRF 前提不成立；叠 Origin/Referer 会在局域网代理/隐私浏览器下误拒，强制 `application/json` 会引入 OPTIONS 预检。复评触发：引入 cookie/HTTP Basic 等浏览器自动凭据（ADR-0002 §2） |
+| GET 掩码（S-05） | 秘密类 = 表驱动 `TextKey::secret`（当前仅 `weather.api_key`）→ `text.<key>` 只回**掩码形**（前 4 + `***`；≤4 全掩；未配置 = `""`）+ `secrets.<key>.configured` 布尔，**原值不出设备**；写回保护：以 `***` 结尾的值拒写（防把掩码存回去毁掉真 Key），显式清除走空值路径；前端输入框恒留空 = 不修改 + 独立「清除」按钮 |
+| host 白名单（S-06） | 仅放行官方后缀 `qweatherapi.com`（专用 API Host，二级标签随机 → 按后缀）与 `qweather.com`（api/devapi/geoapi，官方 2026 起逐步停服）——来源 = 当期官方文档 `dev.qweather.com/docs/configuration/api-host/`（2026-12-27 核实，中英双版；证据 `evidence/t60/round1/qw_api_host_{zh,en}.txt`）。**双闸**：① 写入闸 `WebConfigModel::SetTextValue`（Web/串口/MCP 三通道同一函数，拒绝态文案 `WeatherHostAllowedHint()` 同源）② 执行闸 `QWeatherClient::LoadConfig`（NVS 脏值/出厂默认非官方域 → 视同未配置，**绝不发 `X-QW-Api-Key`**）。判据：归一化（剥 scheme/截路径/小写/去尾点）+ 主机名结构校验（拒端口/userinfo/空标签/首尾 `-`/非 ASCII）+ 后缀**点边界**匹配（拒 `evilqweatherapi.com`、`qweatherapi.com.evil.net`、裸 IP）。落盘 = 归一化形 |
+| host 读取口径 | 半敏感（官方文档："API Host 本身是身份认证的一部分"）→ **不掩码**，但需持 token 才可见（用户要能核对自己填的 Host） |
+| 空闲自动关闭 | 语义不变：10 分钟无请求（`WebConfigModel::kIdleTimeoutMs`，esp_timer 5s 周期 Tick，uint32 回绕安全）→ 停服务 + 退 webcfg 页（返回拉起前页面）；`webcfg off` 同样联动退页。工单 60 追加：超时即 token 失效 |
+| selftest（票 32 契约） | **持 token，不开豁免通道**（豁免 = 生产代码多一条无 token 放行分支）；7 项 → **13 项**：新增 无 token 读=403 / 无 token 改=403 且状态零改动 / 错 token=403 / 静态页豁免=200 / Key 掩码原值零出现 / 非官方 host 拒写且 NVS 零改动 / 官方 host 归一化放行 |
+| 23 号截图基线 | 真机 token 随机 → QR 字节不可复现；**23 号仍是字节基线**（`MockWebConfig::kMockToken` 确定性 → 可复现，本轮一次性重抓 v2→v3），"每次不同"维度由**形态断言**覆盖（宿主 `QrGeometryFor` 包络 + sim §12.2b 换 token 重渲染：几何恒定/图案指纹改变/同 token 复现 + verify_qr 版本无关化）。计数仍 **32 张**；变更归因 = 差异仅限 QR 框 8044px + 时钟行 78px，其余区域 0 像素（`evidence/t60/round1/diff_23_regions.py`） |
+
+**REST 端点（分发映射表 = `WebConfigModel::ClassifyKey`，宿主测试断言）**——除 `GET /`
+外全部需 `?t=<token>`（工单 60）：
 
 | 端点 | 载荷 | 分发路径 |
 |---|---|---|
-| `GET /` | — | 内嵌 HTML 配置页 |
-| `GET /api/config` | — | 全量快照（settings/text/wifi/calendar/info/倒计时） |
+| `GET /` | — | 内嵌 HTML 配置页（**唯一免 token**：静态页零秘密；页面自行从 `location.search` 读 `?t=` 并在后续请求透传） |
+| `GET /api/config` | — | 全量快照（settings/text/wifi/calendar/memo/info/倒计时）；**秘密类只回掩码形** + `secrets.<key>.configured`（工单 60 S-05） |
 | `POST /api/settings` | `{key,value}` | 值类 key（volume/contrast/menu_layout/timezone/hour_format）→ `control_plane::ApplySettingKeyValue`——与串口 `settings set` / MCP `self.settings.set` **同一函数**（spec 用户故事 43），落盘 + 即时生效；设置页列表 1Hz 签名比较自动同步 |
-| `POST /api/text` | `{key,value}` | 文本类 key（下表契约）→ `WebConfigModel::SetTextValue`（写 SettingsStore，超长/未知拒绝，两端空白清理） |
+| `POST /api/text` | `{key,value}` | 文本类 key（下表契约）→ `WebConfigModel::SetTextValue`（写 SettingsStore，超长/未知拒绝，两端空白清理；工单 60 追加：秘密类掩码形拒写 + `weather.api_host` 官方域白名单 + 归一化落盘） |
 | `POST /api/wifi` | `{ssid,password}` | SsidManager（NVS ns="wifi"，与热点配网同一存储）+ 1s 后 StopStation/StartStation 重连（应答先送达；IP 可能变化） |
 | `GET/POST /api/calendar` | `{action:add\|remove\|clear,...}` | CalendarStore（工单 10 已合入：`NvsCalendarStore` 经 `Ready()` 默认 true 接通）；`Ready()=false` 的实现仍优雅返回"未就绪" |
+| `GET/POST /api/memo` | `{action:add\|done\|undone\|remove\|clear,...}` | MemoStore（工单 43 备忘批量编辑区；校验走 `MemoModel`，与语音/串口/App 同一判据；Web 写入不投递 UI 失效——备忘 App 250ms 轮询自同步） |
 | `GET /api/info` | — | 固件信息（与 self.system.info 同数据源） |
 | `POST /api/reboot` | — | 应答后 1s `esp_restart()` |
 
@@ -607,16 +628,20 @@ QR 几何契约：box 165px / 画布 125px = v2 25 模块 × 5px / 静区环 20p
 
 | Web/REST key | ns | NVS key | 上限 | 消费方 |
 |---|---|---|---|---|
-| `weather.api_key` | `ui` | `weather.api_key` | 64B | 工单 12 **已按此契约落地**（和风 Key；未设置回退编译期 secret_config.h，占位值视为未配置） |
-| `weather.api_host` | `ui` | `weather.apihost` | 128B | 工单 12 已落地。**NVS key 修正**：原契约 NVS key 与 Web key 同名（16 字符）超 NVS 15 字符上限，真机 `nvs_set_str` 报 KEY_TOO_LONG 且 `Settings::SetString` 的 ESP_ERROR_CHECK 会 abort；Web/REST key 不变，物理落盘 key 改 `weather.apihost`（消费方一律经 `WebConfigModel::Get/SetTextValue` 以 Web key 访问） |
+| `weather.api_key` | `ui` | `weather.api_key` | 64B | 工单 12 **已按此契约落地**（和风 Key；未设置回退编译期 secret_config.h，占位值视为未配置）。**工单 60：`secret=true`** → GET 只回掩码形（前 4 + `***`）+ `configured`，原值不出设备；掩码形写回被拒（清除走空值） |
+| `weather.api_host` | `ui` | `weather.apihost` | 128B | 工单 12 已落地。**NVS key 修正**：原契约 NVS key 与 Web key 同名（16 字符）超 NVS 15 字符上限，真机 `nvs_set_str` 报 KEY_TOO_LONG 且 `Settings::SetString` 的 ESP_ERROR_CHECK 会 abort；Web/REST key 不变，物理落盘 key 改 `weather.apihost`（消费方一律经 `WebConfigModel::Get/SetTextValue` 以 Web key 访问）。**工单 60：官方域白名单双闸 + 归一化落盘**（`https://ABC.qweatherapi.com/x` → `abc.qweatherapi.com`；非官方域拒写，客户端侧亦不发 Key），读取需持 token |
 | `weather.city` | `ui` | `weather.city` | 64B | 工单 12 **已按此契约落地**（天气城市；空 = 默认苏州） |
 | `clock.city1/2/3` | `ui` | `clock.city1/2/3` | 64B | 工单 11 **已按此契约落地**（世界时钟三城市；空 = 用默认 北京/新德里/柏林） |
 
 **线程/锁**：httpd handler 在 httpd 任务——值写 NVS/codec 任意线程安全；UI 动作
 （对比度 VCOM/排布重载/退页）一律经 `UiRouter::PostTask` 投递 UI 线程持锁执行。
 `httpd_stop`/`esp_timer_stop` 在服务锁外调用（handler 结束需拿同一把锁，持锁
-停服会死锁）。HTTP 服务本体不进模拟器：`MockWebConfig` 以占位 URL
-（TEST-NET `http://192.0.2.1/`）渲染 QR，脚注明示"仅真机"。
+停服会死锁）。token 闸门判据 `WebConfigServer::AuthorizeToken` 持服务锁转发到
+apps 层 `WebConfigModel::Authorize`（httpd 任务上下文，与 `NotifyRequest` 同锁）。
+HTTP 服务本体不进模拟器：`MockWebConfig` 以占位 URL（TEST-NET `http://192.0.2.1/`）
++ **确定性** token（`kMockToken="0a1b2c3d4e5f"`，真机每次 Start 随机）渲染 QR，
+脚注明示"仅真机"；Mock 的扫码串形态与生产公式同源（sim §12.2 断言
+`GetScanUrl() == WebConfigModel::BuildScanUrl(url, token)`，防口径漂移）。
 
 ### 2.13 天气 App（工单 12 创建；工单 44 v2 五段紧凑布局 + 24h 折线图；工单 58 API v1 迁移）
 

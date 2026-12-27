@@ -737,12 +737,16 @@ public:
     }
 
     bool RemountSdcard(std::string* result_message) override {
-        const bool ok = SdcardManager::getInstance().remount();
+        // 工单 51（审计 D-04）：活跃 I/O（播放/录音持租约）时 remount 拒绝执行
+        // ——预检 ioBusy 只为区分回屏文案（拒绝判定仍在 remount 内部，无竞态危害）
+        const bool busy = SdcardManager::getInstance().ioBusy();
+        const bool ok = !busy && SdcardManager::getInstance().remount();
         if (result_message != nullptr) {
-            *result_message = ok ? "SD 卡已挂载（/sdcard）"
-                                 : "SD 卡挂载失败（请检查插卡/FAT32）";
+            *result_message = ok  ? "SD 卡已挂载（/sdcard）"
+                              : busy ? "SD 卡使用中（播放/录音），停止后重试"
+                                     : "SD 卡挂载失败（请检查插卡/FAT32）";
         }
-        ESP_LOGI(TAG, "SD 卡重挂载%s", ok ? "成功" : "失败");
+        ESP_LOGI(TAG, "SD 卡重挂载%s", ok ? "成功" : (busy ? "被拒（使用中）" : "失败"));
         return ok;
     }
 
@@ -820,11 +824,15 @@ public:
     std::string GetUrl() override {
         return WebConfigServer::Instance().GetUrl();
     }
+    // 工单 60：QR 编码串 = 裸地址 + ?t=<会话 token>（手机扫码即持证）
+    std::string GetScanUrl() override {
+        return WebConfigServer::Instance().GetScanUrl();
+    }
     uint32_t IdleRemainingSeconds() override {
         return WebConfigServer::Instance().IdleRemainingSeconds();
     }
     std::string GetNote() override {
-        return "仅局域网访问 · 无鉴权 · 10 分钟无请求自动关闭";
+        return "仅局域网 · 扫码持证 · 10 分钟无请求自动关闭";
     }
 };
 
@@ -965,10 +973,10 @@ public:
         cJSON_AddStringToObject(item, "c", trimmed.c_str());
         cJSON_AddNumberToObject(item, "d", 0);
         cJSON_AddItemToArray(arr, item);
-        SaveJsonLocked(arr);
+        const bool saved = SaveJsonLocked(arr);  // 工单 51：保存失败传播（审计 P2）
         cJSON_Delete(arr);
         cache_valid_ = false;
-        return true;
+        return saved;
     }
 
     bool SetDone(size_t index, bool done) override {
@@ -981,10 +989,10 @@ public:
         }
         cJSON* item = cJSON_GetArrayItem(arr, raw);
         cJSON_ReplaceItemInObjectCaseSensitive(item, "d", cJSON_CreateBool(done));
-        SaveJsonLocked(arr);
+        const bool saved = SaveJsonLocked(arr);  // 工单 51：保存失败传播（审计 P2）
         cJSON_Delete(arr);
         cache_valid_ = false;
-        return true;
+        return saved;
     }
 
     bool RemoveAt(size_t index) override {
@@ -996,10 +1004,10 @@ public:
             return false;
         }
         cJSON_DeleteItemFromArray(arr, raw);
-        SaveJsonLocked(arr);
+        const bool saved = SaveJsonLocked(arr);  // 工单 51：保存失败传播（审计 P2）
         cJSON_Delete(arr);
         cache_valid_ = false;
-        return true;
+        return saved;
     }
 
     void Clear() override {
@@ -1021,16 +1029,23 @@ private:
         return arr;
     }
 
-    void SaveJsonLocked(cJSON* arr) {
+    // 工单 51（审计 P2）：返回保存是否成功——旧实现 void，cJSON_PrintUnformatted
+    // 失败（OOM）时 Add/SetDone/RemoveAt 仍返回 true（假成功、静默丢数据）。
+    // Settings::SetString 内部为 ESP_ERROR_CHECK 失败即 abort（fail-fast，无
+    // 静默路径）；本函数可传播的失败面 = 序列化 OOM。失败时缓存照旧失效，
+    // 下次 List() 重读 NVS（真值以盘上为准，不缓存假象）。
+    bool SaveJsonLocked(cJSON* arr) {
         char* s = cJSON_PrintUnformatted(arr);
         if (s == nullptr) {
-            return;
+            ESP_LOGE(TAG, "备忘序列化失败（OOM），本次修改未持久化");
+            return false;
         }
         {
             Settings memo(MemoModel::kStoreNs, true);
             memo.SetString(MemoModel::kStoreKey, s);
         }
         cJSON_free(s);
+        return true;
     }
 
     static bool ParseItem(const cJSON* item, MemoItem* out) {

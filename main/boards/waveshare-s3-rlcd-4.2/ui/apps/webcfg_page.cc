@@ -11,8 +11,17 @@ namespace {
 
 // QR 白底静区容器（可扫描性依赖亮底边框；1-bit 阈值管线下白色即亮模块）。
 // 工单 31 静区修正：lv_qrcode 画布不含静区，环宽 = (kQrBoxSize-kQrSize)/2；
-// ISO/IEC 18004 要求 ≥4 模块。URL（http://<ipv4>/ ≤23B）在 ECC M 下恒为
-// 版本 2（25×25 模块），kQrSize=125 → 模块 5px 整除无摊派，环宽 20px = 4 模块。
+// ISO/IEC 18004 要求 ≥4 模块。
+// 工单 60 几何复核（QR 内容自裸 URL 变为带 token 的扫码 URL）：
+//   裸地址 "http://<ipv4>/" ≤23B；扫码串 = 裸 + "?t=" + 12 hex ≤ 38B
+//   → ECC M 最小可容版本恒为 **v3**（29×29 模块，容量 42B；v2 只有 26B 装不下）。
+//   lv_qrcode 的 scale = 画布/模块数 整数除法 = 125/29 = **4px**，居中余量
+//   (125-116)/2 = 4px（画布内亮色，计入静区）→ 静区合计 (20+4)/4 = **6 模块** ≥4 ✓。
+//   token 取 12 hex 而非 16 正是为守住 v3：16 hex 会把最坏 IP（15 字符）顶到
+//   42B 容量边界（零余量），再长即跌到 v4 → 模块 3px，反射屏可扫性余量变薄。
+//   形态断言（真机 token 每次不同 → 字节不可复现）：宿主
+//   WebConfigModel::QrGeometryFor 覆盖整条长度包络 + sim/tests/verify_qr.py
+//   版本无关化（模块 uniform / 静区 / 独立基准矩阵 / OpenCV 解码还原）。
 // （旧几何 150px/模块 6px + 环 9px = 1.5 模块，低于规范，为走查 C 组次生缺陷；
 //   主缺陷 = CONFIG_LV_USE_QRCODE 未持久化，QR 整段被编译裁掉，见工单 31 归因。）
 constexpr int kQrBoxX = 16;
@@ -170,6 +179,12 @@ void WebConfigPage::Refresh() {
     }
     showing_running_ = ctx_.webcfg != nullptr && ctx_.webcfg->IsRunning();
     url_text_ = ctx_.webcfg != nullptr ? ctx_.webcfg->GetUrl() : "";
+    // 工单 60：QR 编码扫码 URL（裸地址 + ?t=<会话 token>）；屏显文本行仍是裸地址
+    //（token 不上文本行——屏显可被拍照/肩窥，QR 本就是"扫码才持证"的载体）。
+    scan_url_text_ = ctx_.webcfg != nullptr ? ctx_.webcfg->GetScanUrl() : "";
+    if (scan_url_text_.empty()) {
+        scan_url_text_ = url_text_;  // 服务未提供扫码串时退回裸地址（API 侧全拒）
+    }
 
     if (url_text_.empty()) {
         lv_label_set_text(url_label_, "未连接 WiFi，暂无地址");
@@ -183,8 +198,8 @@ void WebConfigPage::Refresh() {
         }
 #if LV_USE_QRCODE
         if (qr_ != nullptr) {
-            lv_qrcode_update(qr_, url_text_.data(),
-                             static_cast<uint32_t>(url_text_.size()));
+            lv_qrcode_update(qr_, scan_url_text_.data(),
+                             static_cast<uint32_t>(scan_url_text_.size()));
         }
 #endif
     }

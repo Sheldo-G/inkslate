@@ -186,17 +186,23 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 // 正常每秒循环 drift ≈ 1s，如果绝对值 > 7200s（2小时），肯定异常
                 if (drift < -7200 || drift > 7200) {
                     ESP_LOGW(TAG, "系统时间被篡改（偏差 %ld 秒），从 RTC 恢复", drift);
-                    struct tm rtc_tm;
-                    SensorManager::getInstance().getRtcTime(&rtc_tm);
-                    time_t rtc_epoch = mktime(&rtc_tm);
-                    if (rtc_epoch > 1700000000) {
-                        struct timeval tv = { .tv_sec = rtc_epoch, .tv_usec = 0 };
-                        settimeofday(&tv, NULL);
-                        time(&now);
-                        localtime_r(&now, &timeinfo);
-                        self->last_min_ = -1;
-                        minute_changed = true;  // 时间恢复后强制触发
-                        ESP_LOGI(TAG, "已从 RTC 恢复: %02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+                    // 工单 51（审计 D-04）：RTC 读取结果必查——失败不应用未初始化
+                    // tm；RTC 固定存 UTC，还原用 TimegmUtc（旧 mktime 按当前用户
+                    // 时区解释编译期默认时区的本地时间，非默认时区下恢复即偏移）
+                    struct tm rtc_tm = {};
+                    if (SensorManager::getInstance().getRtcTime(&rtc_tm)) {
+                        time_t rtc_epoch = rlcd_board::time_sync::TimegmUtc(rtc_tm);
+                        if (rtc_epoch > 1700000000) {
+                            struct timeval tv = { .tv_sec = rtc_epoch, .tv_usec = 0 };
+                            settimeofday(&tv, NULL);
+                            time(&now);
+                            localtime_r(&now, &timeinfo);
+                            self->last_min_ = -1;
+                            minute_changed = true;  // 时间恢复后强制触发
+                            ESP_LOGI(TAG, "已从 RTC 恢复: %02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+                        }
+                    } else {
+                        ESP_LOGW(TAG, "RTC 读取失败（I2C），本次不恢复");
                     }
                 }
                 self->last_valid_epoch_ = now;

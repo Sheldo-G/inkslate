@@ -225,8 +225,18 @@ bool RecorderManager::startRecording(std::string* message) {
 
     rec_name_ = RecorderModel::FormatFileName(index);
     rec_path_ = std::string(kRecordDir) + "/" + rec_name_;
+    // 工单 51（审计 D-04）：录音写盘期持 SD I/O 租约，与重挂载互斥——
+    // 重挂载进行中拒绝开始录音（旧实现 remount 可在录音 fwrite 中途卸载 FS）
+    rec_lease_ = std::make_unique<SdcardManager::IoLease>();
+    if (!rec_lease_->ok()) {
+        rec_lease_.reset();
+        heap_caps_free(ring_);
+        ring_ = nullptr;
+        return fail("SD 卡重挂载进行中，请稍后再录");
+    }
     rec_file_ = std::fopen(rec_path_.c_str(), "wb");
     if (rec_file_ == nullptr) {
+        rec_lease_.reset();
         heap_caps_free(ring_);
         ring_ = nullptr;
         return fail("创建录音文件失败");
@@ -236,6 +246,7 @@ bool RecorderManager::startRecording(std::string* message) {
     if (std::fwrite(head.data(), 1, head.size(), rec_file_) != head.size()) {
         std::fclose(rec_file_);
         rec_file_ = nullptr;
+        rec_lease_.reset();
         std::remove(rec_path_.c_str());
         heap_caps_free(ring_);
         ring_ = nullptr;
@@ -258,6 +269,7 @@ bool RecorderManager::startRecording(std::string* message) {
         state_.store(IDLE);
         std::fclose(rec_file_);
         rec_file_ = nullptr;
+        rec_lease_.reset();  // 工单 51：任务未起，租约即还
         std::remove(rec_path_.c_str());
         heap_caps_free(ring_);
         ring_ = nullptr;
@@ -414,6 +426,7 @@ void RecorderManager::FinalizeInTask(const char* result_message, bool error) {
         }
         std::fclose(rec_file_);
         rec_file_ = nullptr;
+        rec_lease_.reset();  // 工单 51：文件关闭即还租约（remount 解除阻塞）
         if (empty_recording) {
             std::remove(rec_path_.c_str());  // 零数据文件不保留（如启动即停/全程暂停）
         }
@@ -611,8 +624,23 @@ void RecorderManager::PlaybackTask(void* arg) {
     auto* codec = Board::GetInstance().GetAudioCodec();
     auto* self = &RecorderManager::getInstance();
 
+    // 工单 51（审计 D-04）：回放期持 SD I/O 租约（与重挂载互斥）。任务以
+    // vTaskDeleteWithCaps 结束不回栈，释放点必须显式（fclose 后 reset）。
+    std::unique_ptr<SdcardManager::IoLease> sd_lease =
+        std::make_unique<SdcardManager::IoLease>();
+    if (!sd_lease->ok()) {
+        sd_lease.reset();
+        self->setMessage("SD 卡重挂载进行中，请稍后再播");
+        self->state_.store(IDLE);
+        self->play_index_.store(-1);
+        self->play_task_ = nullptr;
+        vTaskDeleteWithCaps(nullptr);
+        return;
+    }
+
     FILE* fp = std::fopen(path->c_str(), "rb");
     if (fp == nullptr) {
+        sd_lease.reset();
         self->setMessage(std::string("打开文件失败：") + *path);
         self->state_.store(IDLE);
         self->play_index_.store(-1);
@@ -626,6 +654,7 @@ void RecorderManager::PlaybackTask(void* arg) {
                           : RecorderModel::WavHeaderInfo{};
     if (!info.valid || info.bits_per_sample != 16 || info.channels < 1 || info.channels > 2) {
         std::fclose(fp);
+        sd_lease.reset();  // 工单 51：文件关闭即还租约
         self->setMessage("文件格式不支持（需 16bit PCM WAV）");
         self->state_.store(IDLE);
         self->play_index_.store(-1);
@@ -709,6 +738,7 @@ void RecorderManager::PlaybackTask(void* arg) {
     }
 
     std::fclose(fp);
+    sd_lease.reset();  // 工单 51：文件关闭即还租约
     rate_cvt.Close();  // 显式关闭（vTaskDeleteWithCaps 不返回，析构不会执行）
     gate.ReleaseForced();  // 形态 F：SetActive(false) 无条件 + 持有且开着才关输出（原清理段）
     const bool stopped = self->play_stop_.load();

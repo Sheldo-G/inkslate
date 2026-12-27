@@ -645,16 +645,13 @@ void MenuPage::RefreshStatusBar() {
     }
     SetLabelIfChanged(sbar_mid_, buf);
 
-    // 右：电池 %（BatteryProvider 契约：10s 页面侧缓存，music_page 同款模式）
+    // 右：电池 %（工单 51 延后项 1：10s 缓存共享件，语义与原拷贝一致；
+    // 充电态本页状态栏不显示，Tick 顺带缓存无渲染影响）
     const uint32_t now = ctx_.clock != nullptr ? ctx_.clock->Millis() : 0;
-    if (ctx_.battery != nullptr &&
-        (last_battery_level_ == -2 ||
-         static_cast<int32_t>(now - last_battery_ms_) >= 10000)) {
-        last_battery_level_ = ctx_.battery->GetLevelPercent();
-        last_battery_ms_ = now;
-    }
-    if (last_battery_level_ >= 0) {
-        std::snprintf(buf, sizeof(buf), "%d%%", last_battery_level_);
+    battery_cache_.Tick(ctx_.battery, now);
+    const int battery_level = battery_cache_.level();
+    if (battery_level >= 0) {
+        std::snprintf(buf, sizeof(buf), "%d%%", battery_level);
     } else {
         buf[0] = '\0';  // 电量未知：留空
     }

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """contract 审计（工单 14 建立；工单 15 收敛：legacy 音乐页拆除）：expand–contract 的 contract 阶段守门。
 
-三类检查，全部通过退出码 0，否则 1：
+四类检查，全部通过退出码 0，否则 1：
   A. legacy 引用清零——旧天气站页 / 旧音乐页（music_ui.cc + legacy_music_page 包装）/
      DisplayMode 轮换 / USER 键旧语义 / 04 号票双路径守卫的全部符号在板级源码
      （*.c/*.cc/*.h，不含 sim、ui/tests）中零出现；legacy 文件已删除。
@@ -12,6 +12,10 @@
   C. 按键单路径化——板级 .cc 的 iot_button 只保留 OnPressDown/OnPressUp
      喂 PostRawKey（语义事件唯一来源 = KeyStateMachine），不再挂任何
      OnClick/OnLongPress/OnDoubleClick 语义回调。
+  D. webcfg 会话 token 闸门覆盖（工单 60 S-07）——web_config_server.cc 中每个
+     `/api/*` 端点的 handler 都必须调用 GateToken(req)（无/错令牌 → 403）；唯一
+     豁免 = 静态内嵌页 GET /（TOKEN_EXEMPT_HANDLERS，零秘密）；并反查"定义了但
+     未注册"的 handler（端点静默消失）。新增端点漏闸门 = 本段红。
 
 用法：python audit_contract.py   （run_tests.ps1 自动调用）
 """
@@ -114,6 +118,32 @@ REQUIRED_BUTTON_HOOKS = [
     re.compile(r"PostRawKey\(rlcd_ui::Key::kUser"),
 ]
 
+# ---------- D. webcfg 会话 token 闸门覆盖（工单 60 S-07） ----------
+# 单一豁免 = 静态内嵌页 GET /（零秘密）；其余全部 /api/* handler 必须第一句过
+# GateToken（无/错令牌 → 403）。新增端点漏闸门 = 本段红（机械守门，不靠人审）。
+WEBCFG_SERVER_CC = os.path.join("ui", "host", "web_config_server.cc")
+TOKEN_GATE_CALL = "GateToken(req)"
+TOKEN_EXEMPT_HANDLERS = {"HandleIndex"}  # 静态页豁免（须在注释里说明理由）
+URI_ENTRY_RE = re.compile(r'\.uri\s*=\s*"([^"]+)".*?\.handler\s*=\s*(\w+)', re.S)
+HANDLER_DEF_RE = re.compile(r"esp_err_t\s+(Handle\w+)\s*\(\s*httpd_req_t\s*\*\s*req\s*\)\s*\{")
+
+
+def handler_bodies(src):
+    """{handler 名: 函数体文本}（花括号配对切分；handler 内无嵌套函数定义）"""
+    bodies = {}
+    for m in HANDLER_DEF_RE.finditer(src):
+        depth = 0
+        start = m.end() - 1  # 指向 '{'
+        for i in range(start, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    bodies[m.group(1)] = src[start:i + 1]
+                    break
+    return bodies
+
 
 def iter_sources():
     for root, dirs, files in os.walk(BOARD_DIR):
@@ -134,7 +164,7 @@ def main():
     failures = []
 
     print("=" * 72)
-    print("contract 审计（工单 14）：legacy 清零 / 注册完整性 / 按键单路径")
+    print("contract 审计（工单 14）：legacy 清零 / 注册完整性 / 按键单路径 / token 闸门")
     print("=" * 72)
 
     # A1. 禁用文件
@@ -204,13 +234,53 @@ def main():
         if not any(f.startswith("[C]") for f in failures):
             print("[C][OK] 按键单路径化：仅 OnPressDown/OnPressUp → PostRawKey")
 
+    # D. webcfg 会话 token 闸门覆盖（工单 60）
+    wc_path = os.path.join(BOARD_DIR, WEBCFG_SERVER_CC)
+    wc_src = read(wc_path) if os.path.exists(wc_path) else ""
+    if not wc_src:
+        failures.append(f"[D] 找不到 {WEBCFG_SERVER_CC}")
+    else:
+        bodies = handler_bodies(wc_src)
+        if not bodies:
+            failures.append("[D] web_config_server.cc 未解析出任何 HTTP handler")
+        entries = URI_ENTRY_RE.findall(wc_src)
+        if not entries:
+            failures.append("[D] web_config_server.cc 未解析出 URI 注册表")
+        gated, exempt, unknown = 0, 0, []
+        for uri, handler in entries:
+            body = bodies.get(handler)
+            if body is None:
+                unknown.append(f"[D] URI {uri} 的 handler {handler} 无定义（或未匹配到）")
+                continue
+            has_gate = TOKEN_GATE_CALL in body
+            if uri.startswith("/api/"):
+                if has_gate:
+                    gated += 1
+                else:
+                    failures.append(f"[D] {uri} → {handler} 缺 token 闸门（{TOKEN_GATE_CALL}）")
+            elif handler in TOKEN_EXEMPT_HANDLERS:
+                exempt += 1
+            elif has_gate:
+                failures.append(f"[D] {uri} → {handler} 非 /api/ 却过闸门（豁免清单需复核）")
+            else:
+                failures.append(f"[D] {uri} → {handler} 既非 /api/ 也不在豁免清单 {sorted(TOKEN_EXEMPT_HANDLERS)}")
+        # 反向：定义了但未注册的 handler（漏注册 = 端点静默消失）
+        registered = {h for _, h in entries}
+        for name in bodies:
+            if name not in registered:
+                failures.append(f"[D] handler {name} 已定义但未出现在 URI 注册表")
+        failures.extend(unknown)
+        if not any(f.startswith("[D]") for f in failures):
+            print(f"[D][OK] webcfg token 闸门：{gated} 个 /api/* 端点全过闸 + "
+                  f"{exempt} 个静态页豁免（{', '.join(sorted(TOKEN_EXEMPT_HANDLERS))}）")
+
     print("=" * 72)
     if failures:
         print(f"contract 审计失败：{len(failures)} 处违规")
         for f in failures:
             print("  " + f)
         return 1
-    print("contract 审计通过：legacy 清零 + 注册完整 + 按键单路径")
+    print("contract 审计通过：legacy 清零 + 注册完整 + 按键单路径 + webcfg token 闸门")
     return 0
 
 

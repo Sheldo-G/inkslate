@@ -305,8 +305,9 @@ public:
 
 // ---------- Web 配置服务（工单 08：按需开启的设备端 HTTP 配置入口） ----------
 // 真机 = esp_http_server 单文件内嵌页（host/web_config_server.cc，仅局域网、
-// 无鉴权、10 分钟无请求自动关闭）；模拟器 = Mock 占位（HTTP 本体不进模拟器，
-// 页面以占位 URL 渲染 QR）。设置页 textcfg 动作与 webcfg 页键位经本接口开关，
+// **扫码持会话 token**〔工单 60 S-07，取代 08 的"无鉴权"〕、10 分钟无请求自动
+// 关闭）；模拟器 = Mock 占位（HTTP 本体不进模拟器，页面以占位 URL + 确定性
+// mock token 渲染 QR）。设置页 textcfg 动作与 webcfg 页键位经本接口开关，
 // 与 MCP self.webconfig.open / 串口 webcfg 命令收敛到同一宿主实现。
 class WebConfigControl {
 public:
@@ -317,8 +318,12 @@ public:
     // 关闭服务（幂等安全；webcfg 页退出/超时/手动 off 共用）。
     virtual void Close() = 0;
     virtual bool IsRunning() = 0;
-    // 访问 URL（"http://<ip>/"）；空串 = 当前不可用（未连 WiFi）。
+    // 访问 URL（"http://<ip>/"，**不含** token）；空串 = 当前不可用（未连 WiFi）。
+    // 屏显文本用（token 不上屏显文本，只在 QR 里）。
     virtual std::string GetUrl() = 0;
+    // 扫码 URL（工单 60）= GetUrl() + "?t=<本窗口会话 token>"，QR 编码本串——
+    // 手机扫码即自动持证。默认实现返回裸地址（无 token 语义 = 降级/占位）。
+    virtual std::string GetScanUrl() { return GetUrl(); }
     // 距空闲自动关闭的剩余秒数（未运行返回 0）。
     virtual uint32_t IdleRemainingSeconds() = 0;
     // 页面脚注（真机 = 安全提示；模拟器 = "仅真机"说明）。

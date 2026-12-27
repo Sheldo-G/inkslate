@@ -454,27 +454,37 @@ private:
 // ---------- WebConfig：Web 配置服务 Mock（工单 08；HTTP 本体不进模拟器） ----------
 // 真机为 esp_http_server 按需服务；模拟器提供占位 URL（TEST-NET 保留段，不会命中
 // 真实主机）渲染 webcfg 页的 URL+QR，开/关调用计数供渲染快照断言。
+// 工单 60：Mock 也提供**确定性**会话 token（kMockToken）——真机 token 每次 Start
+// 随机（字节不可复现），模拟器必须可复现才能守住 23_webcfg_qr 字节基线；同时让
+// 渲染/QR 离线验证跑在与真机同形态的 v3 扫码 URL 上（几何/静区/解码同一判据）。
 class MockWebConfig : public rlcd_ui::WebConfigControl {
 public:
-    MockWebConfig();  // 默认占位 URL + 满额倒计时
+    // 12 位小写 hex（= WebConfigModel::kTokenHexChars）：确定性，仅为基线可复现。
+    static constexpr const char* kMockToken = "0a1b2c3d4e5f";
+
+    MockWebConfig();  // 默认占位 URL + 满额倒计时 + kMockToken
     bool Open(std::string* message) override;
     void Close() override;
     bool IsRunning() override;
     std::string GetUrl() override;
+    std::string GetScanUrl() override;  // url_ + "?t=" + token_（token 空 → 裸地址）
     uint32_t IdleRemainingSeconds() override;
     std::string GetNote() override;  // "仅真机"说明（HTTP 服务本体不进模拟器）
 
     // 注入面
     void SetUrl(const std::string& url);
+    void SetToken(const std::string& token);  // 工单 60：形态断言换 token 重渲染用
     void SetIdleRemainingSeconds(uint32_t seconds);
 
     // 观测面（渲染快照断言/宿主测试用）
     int open_count() const { return open_count_; }
     int close_count() const { return close_count_; }
+    const std::string& token() const { return token_; }
 
 private:
     bool running_ = false;
     std::string url_;
+    std::string token_;
     uint32_t remaining_seconds_ = 600;
     int open_count_ = 0;
     int close_count_ = 0;

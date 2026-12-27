@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ui/apps/label_util.h"  // SetRowInverted（工单 51 延后项 2 共享件）
+
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
 namespace rlcd_ui {
@@ -18,7 +20,7 @@ constexpr int kRegionTop = HomeGeometry::kChatBandH + 1;  // = 22
 
 int Rel(int abs_y) { return abs_y - kRegionTop; }
 
-// 右列行样式基件（黑底白字 16px；反白态由 SetRowInverted 切换）
+// 右列行样式基件（黑底白字 16px；反白态由 label_util.h SetRowInverted 切换）
 lv_obj_t* MakeRowLabel(lv_obj_t* parent, int w) {
     lv_obj_t* label = lv_label_create(parent);
     lv_obj_set_style_text_font(label, &font_uni16_global, 0);
@@ -30,13 +32,6 @@ lv_obj_t* MakeRowLabel(lv_obj_t* parent, int w) {
     lv_obj_set_style_pad_hor(label, 2, 0);
     lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
     return label;
-}
-
-// imminent 反白（月历/日视图同款 1-bit 视觉语义：白底黑字整行）
-void SetRowInverted(lv_obj_t* label, bool inverted) {
-    lv_obj_set_style_bg_opa(label, inverted ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(label, lv_color_white(), 0);
-    lv_obj_set_style_text_color(label, inverted ? lv_color_black() : lv_color_white(), 0);
 }
 
 const std::string kEmptyStr;

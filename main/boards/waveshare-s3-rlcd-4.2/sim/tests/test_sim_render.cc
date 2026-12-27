@@ -22,6 +22,8 @@
 
 #include "sim/core/png_writer.h"
 #include "sim/core/sim_app.h"
+// 工单 60：扫码 URL 生产公式（BuildScanUrl）+ QR 几何（QrGeometryFor）同源断言
+#include "ui/apps/webcfg_model.h"
 
 namespace {
 
@@ -1605,7 +1607,7 @@ int main() {
     app.mocks().clock.SetUnixSeconds(-1);  // 还原跟随宿主墙钟
     app.router().GoBack();                 // 回主菜单（后续人工走查起点）
     PumpFrames(app, t, 3);
-    // ---------- 12. webcfg 页（工单 08）：设置页动作入口 + URL/QR 渲染 + 键位 ----------
+    // ---------- 12. webcfg 页（工单 08；工单 60：QR 编码带会话 token 的扫码 URL） ----------
     // 12.1 设置页 textcfg（selected=9）：KEY 长按=进入编辑 → KEY 长按=确认 →
     //      Mock 服务开启 + 跳转 webcfg 页（三入口同分发的设置页路径）
     app.router().NavigateTo("settings");
@@ -1614,6 +1616,7 @@ int main() {
     ShortPress(app, t, rlcd_ui::Key::kBoot);  // 8 → 9 = textcfg
     CHECK_EQ_int(settings.model().selected(), 9);
     app.mocks().webcfg.SetUrl("http://10.0.0.23/");
+    app.mocks().webcfg.SetToken("0a1b2c3d4e5f");  // 工单 60：确定性 mock token（基线可复现）
     LongPress(app, t, rlcd_ui::Key::kUser);   // 进入编辑态（动作条目）
     CHECK(settings.model().state() == SettingsState::kEdit);
     CHECK_EQ_str(settings.model().EditedKey(), "textcfg");
@@ -1623,32 +1626,63 @@ int main() {
     CHECK(app.mocks().webcfg.IsRunning());
     CHECK(app.router().current_page() == &app.webcfg());
 
-    // 12.2 QR + URL 渲染断言（工单 31 几何：box(16,52) 边长 165，QR 画布 (36,72)
-    //      125px = 25 模块 × 5px，静区环 20px = 4 模块）：静区环全白（ISO 18004）
-    //      + 三定位图案中心暗模块 + QR 区黑白模块并存 + 右列 URL/状态文本白字非空。
+    // 12.2 QR + URL 渲染断言（工单 31 几何 + 工单 60 v3 复核）：
+    //      屏显文本 = **裸地址**（token 不上文本行）；QR 编码 = **扫码串**（裸 + ?t=token）。
+    //      几何：32B → v3 / 29 模块 / 模块 4px / 画布居中余量 4px → 模块区起点
+    //      (36+4, 72+4)；静区 = 白底环 20px + 余量 4px = 6 模块 ≥ ISO 18004 的 4。
     //      逐模块矩阵与独立基准（python-qrcode）的比对在 tests/verify_qr.py。
     auto& webcfg = app.webcfg();
     CHECK(webcfg.showing_running());
     CHECK_EQ_str(webcfg.url_text().c_str(), "http://10.0.0.23/");
+    const std::string scan = webcfg.scan_url_text();
+    CHECK_EQ_str(scan.c_str(), "http://10.0.0.23/?t=0a1b2c3d4e5f");
+    // Mock 与生产公式同源（防口径漂移：设备侧扫码串 = WebConfigModel::BuildScanUrl）
+    CHECK_EQ_str(scan.c_str(),
+                 rlcd_ui::WebConfigModel::BuildScanUrl("http://10.0.0.23/", "0a1b2c3d4e5f")
+                     .c_str());
+    const auto geo = rlcd_ui::WebConfigModel::QrGeometryFor(scan.size());
+    CHECK_EQ_int(geo.version, 3);
+    CHECK_EQ_int(geo.grid, 29);
+    CHECK_EQ_int(geo.module_px, 4);
+    CHECK_EQ_int(geo.margin_px, 4);
+    CHECK(geo.quiet_modules >= 4);
+    const int mod = geo.module_px;
+    const int grid = geo.grid;
+    const int qr_w = mod * grid;                    // 模块区边长（116）
+    const int qx = 36 + geo.margin_px;              // 模块区左上（画布 (36,72) + 余量）
+    const int qy = 72 + geo.margin_px;
     int ring_nonwhite = 0;
     for (int y = 52; y < 52 + 165; ++y) {
         for (int x = 16; x < 16 + 165; ++x) {
-            const bool in_qr = x >= 36 && x < 36 + 125 && y >= 72 && y < 72 + 125;
+            const bool in_qr = x >= qx && x < qx + qr_w && y >= qy && y < qy + qr_w;
             if (!in_qr && Px(fb, x, y) != 255) ++ring_nonwhite;
         }
     }
-    CHECK_EQ_int(ring_nonwhite, 0);  // 静区环全白（旧几何 9px 环在此暴露黑边）
-    // 定位图案中心模块 (3,3)/(3,21)/(21,3) 恒为暗（finder 3×3 中心）
-    CHECK_EQ_int(Px(fb, 36 + 3 * 5 + 2, 72 + 3 * 5 + 2), 0);    // 左上
-    CHECK_EQ_int(Px(fb, 36 + 21 * 5 + 2, 72 + 3 * 5 + 2), 0);   // 右上
-    CHECK_EQ_int(Px(fb, 36 + 3 * 5 + 2, 72 + 21 * 5 + 2), 0);   // 左下
-    PixelStats qr_area = CountRegion(fb, 36, 72, 160, 196);
+    CHECK_EQ_int(ring_nonwhite, 0);  // 静区（环 + 画布余量）全白
+    // 定位图案中心模块恒暗：v3 → finder 位于模块 (3,3)/(25,3)/(3,25)
+    CHECK_EQ_int(Px(fb, qx + 3 * mod + mod / 2, qy + 3 * mod + mod / 2), 0);      // 左上
+    CHECK_EQ_int(Px(fb, qx + 25 * mod + mod / 2, qy + 3 * mod + mod / 2), 0);     // 右上
+    CHECK_EQ_int(Px(fb, qx + 3 * mod + mod / 2, qy + 25 * mod + mod / 2), 0);     // 左下
+    PixelStats qr_area = CountRegion(fb, qx, qy, qx + qr_w, qy + qr_w);
     CHECK(qr_area.black > 500);   // QR 暗模块
     CHECK(qr_area.white > 500);   // QR 亮模块
     PixelStats url_area = CountRegion(fb, 196, 52, 396, 128);
-    CHECK(url_area.white > 100);  // "访问地址" + URL 文本
+    CHECK(url_area.white > 100);  // "访问地址" + URL 文本（裸地址，不含 token）
     PixelStats status_area = CountRegion(fb, 196, 130, 396, 182);
     CHECK(status_area.white > 30);  // 状态行（服务运行中）
+    // 模块矩阵指纹（FNV-1a 逐模块中心采样）：形态断言的"图案确实随 token 变"判据
+    auto module_hash = [&](void) {
+        unsigned long long h = 1469598103934665603ULL;
+        for (int r = 0; r < grid; ++r) {
+            for (int c = 0; c < grid; ++c) {
+                const bool dark =
+                    Px(fb, qx + c * mod + mod / 2, qy + r * mod + mod / 2) < 128;
+                h = (h ^ (dark ? 1ULL : 0ULL)) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    const unsigned long long hash_a = module_hash();
     {
         char png[512];
         std::snprintf(png, sizeof(png), "%s\\rlcd_sim_webcfg_snapshot.png",
@@ -1656,7 +1690,46 @@ int main() {
         if (rlcd_sim::WritePngFile(png, fb, SimApp::kWidth, SimApp::kHeight)) {
             std::printf("webcfg 页快照已写出：%s\n", png);
         }
+        // 工单 60：QR 实际内容一并写出 → verify_qr.py 以它为基准串（消除"测试注入
+        // URL vs 验证脚本默认 URL"的口径漂移；token 化后两者必须同源）
+        char txt[512];
+        std::snprintf(txt, sizeof(txt), "%s\\rlcd_sim_webcfg_url.txt", tmp ? tmp : ".");
+        if (std::FILE* fh = std::fopen(txt, "wb")) {
+            std::fwrite(scan.data(), 1, scan.size(), fh);
+            std::fclose(fh);
+            std::printf("webcfg QR 内容已写出：%s（%s）\n", txt, scan.c_str());
+        }
     }
+
+    // 12.2b **形态断言**（工单 60 基线语义核定）：真机每次 Start 的 token 随机 →
+    //      QR 字节不可复现，故 23 号基线的"每次不同"维度改由形态守门：换 token
+    //      重渲染后 ① 几何形态恒定（版本/模块/静区/finder 位置/环全白）② 模块图案
+    //      改变（token 确实进了 QR）。字节基线本身仍保留（mock token 确定性）。
+    app.mocks().webcfg.SetToken("ffffffffffff");
+    webcfg.OnEnter();  // 强制 Refresh（不动服务开/关计数，不改路由栈）
+    PumpFrames(app, t, 4);
+    CHECK_EQ_str(webcfg.scan_url_text().c_str(), "http://10.0.0.23/?t=ffffffffffff");
+    const auto geo_b = rlcd_ui::WebConfigModel::QrGeometryFor(webcfg.scan_url_text().size());
+    CHECK_EQ_int(geo_b.version, geo.version);        // 版本恒定（token 长度固定 → 包络内）
+    CHECK_EQ_int(geo_b.module_px, geo.module_px);    // 模块尺寸恒定（4px）
+    CHECK_EQ_int(geo_b.margin_px, geo.margin_px);
+    CHECK_EQ_int(geo_b.quiet_modules, geo.quiet_modules);
+    int ring_b = 0;
+    for (int y = 52; y < 52 + 165; ++y) {
+        for (int x = 16; x < 16 + 165; ++x) {
+            const bool in_qr = x >= qx && x < qx + qr_w && y >= qy && y < qy + qr_w;
+            if (!in_qr && Px(fb, x, y) != 255) ++ring_b;
+        }
+    }
+    CHECK_EQ_int(ring_b, 0);
+    CHECK_EQ_int(Px(fb, qx + 3 * mod + mod / 2, qy + 3 * mod + mod / 2), 0);
+    CHECK_EQ_int(Px(fb, qx + 25 * mod + mod / 2, qy + 25 * mod + mod / 2), 0);
+    const unsigned long long hash_b = module_hash();
+    CHECK(hash_a != hash_b);  // 图案随 token 改变（QR 内容确实是扫码串）
+    app.mocks().webcfg.SetToken("0a1b2c3d4e5f");  // 还原（后续断言/截图用确定性 token）
+    webcfg.OnEnter();
+    PumpFrames(app, t, 4);
+    CHECK_EQ_int(module_hash(), hash_a);  // 同 token → 同图案（渲染确定性）
 
     // 12.3 页内 KEY 长按 = 关闭服务（状态行同步）
     LongPress(app, t, rlcd_ui::Key::kUser);
@@ -4004,6 +4077,147 @@ int main() {
 
         // 23.4 零新增 API 请求：三字段纯只读缓存消费（仍 now/7d/24h 三条周期）
         CHECK_EQ_int(app.mocks().weather.refresh_count(), rc0);
+    }
+
+    // ========== 24. 工单 57：数据到达活刷新 + 单端点失败回填（两场景回归） ==========
+    // 契约固化（票 57 缺口②）：页面构建早于数据到达时，provider 缓存更新经
+    // 页内轮询（home 250ms / weather 1Hz OnRedraw）+ 内容 diff 自动补画上屏，
+    // **无需切页重建**；增量重绘与驱逐重建像素级一致（无残影/漏画）；单端点
+    // 缺失仅对应区隐藏，回填时成功区像素级零扰动（"成功才覆盖"的渲染侧镜像）。
+    // 时钟冻结（1796434800 = 2026-12-05 09:40 CST）：分钟 tick 门控路径不可能
+    // 触发——本段任何上屏都只能来自活刷新路径（隔离证明）。
+    {
+        app.mocks().clock.SetUnixSeconds(1796434800);
+        app.mocks().clock.SetTimeSynced(true);
+        app.mocks().weather.SetConfigured(true);
+
+        // 数据组（v1 fixture 同场景语义：苏州 2026-12-05 09:30 多云 12°）
+        rlcd_ui::WeatherNow n57;
+        n57.city = "苏州"; n57.text = "多云"; n57.temp_c = 12.34f; n57.feels_like_c = 4.21f;
+        n57.humidity_percent = 100; n57.uv_index = 5; n57.wind_dir = "东北风";
+        n57.wind_speed_kmh = 33.012f; n57.sunrise = "06:32"; n57.sunset = "16:51";
+        n57.update_time = "09:30"; n57.valid = true; n57.icon_code = 101;
+        n57.fetched_unix = 1796434200;  // 09:30 → 冻结钟下恒新鲜
+        n57.pressure_hpa = 1018; n57.visibility_km = 25; n57.cloud_percent = 40;
+        n57.attribution = "https://developer.qweather.com/attribution.html";
+        std::vector<rlcd_ui::WeatherForecastDay> f57(2);
+        f57[0].year = 2026; f57[0].month = 12; f57[0].day = 5;
+        f57[0].text_day = "多云"; f57[0].temp_max_c = 14.18f; f57[0].temp_min_c = 8.02f;
+        f57[0].icon_code = 101;
+        f57[1].year = 2026; f57[1].month = 12; f57[1].day = 6;
+        f57[1].text_day = "雷阵雨"; f57[1].temp_max_c = 13.4f; f57[1].temp_min_c = -9.44f;
+        f57[1].icon_code = 302;
+        std::vector<rlcd_ui::WeatherHour> h57(6);
+        const float ht[6] = {12.16f, 13.0f, 14.4f, -9.31f, 40.0f, 15.2f};
+        const int hp[6] = {0, 10, 20, 80, 0, 100};
+        const int hi[6] = {101, 101, 100, 402, -1, -1};
+        for (int i = 0; i < 6; ++i) {
+            h57[static_cast<size_t>(i)].hour = 10 + i;
+            h57[static_cast<size_t>(i)].temp_c = ht[i];
+            h57[static_cast<size_t>(i)].pop = hp[i];
+            h57[static_cast<size_t>(i)].icon_code = hi[i];
+        }
+
+        // ---- 24.1 场景①天气页：构建后数据晚到 → ≤1 tick 活刷新上屏 ----
+        rlcd_ui::WeatherNow empty57;  // valid=false（boot 首拉未完成形态）
+        app.mocks().weather.SetNow(empty57);
+        app.mocks().weather.SetForecast({});
+        app.mocks().weather.SetHourly({});
+        app.router().NavigateTo("weather");
+        PumpFrames(app, t, 45);
+        auto& wx57 = app.weather();
+        CHECK(wx57.status() == rlcd_ui::WeatherStatus::kNoData);  // 降级空态不白屏
+        CHECK(!wx57.chart().visible());                           // 折线图区隐藏
+        CHECK(wx57.day_text(0).empty());                          // 预报带文本空
+        CHECK(wx57.temps_text(0).empty());
+        // 注：fresh-build 引导态存在幽灵数据件（guide_visible_ 默认 true →
+        // SetMode(true) 短路，now_block_/列图标以构建默认可见——06 基线即此
+        // 外观，t44 起遗留；转换态 guide 才是全隐藏，21.8 断言）。空态像素
+        // 断言避开幽灵区，取折线图干净子区 y230..287（引导文案止 y218）。
+        const PixelStats chart_empty = CountRegion(fb, 4, 230, 396, 287);
+        CHECK_EQ_int(chart_empty.white, 0);
+        // 数据到达（fetch 完成注入；冻结钟 → 只能靠活刷新路径上屏）
+        app.mocks().weather.SetNow(n57);
+        app.mocks().weather.SetForecast(f57);
+        app.mocks().weather.SetHourly(h57);
+        PumpFrames(app, t, 45);                     // ≈1.5s，无切页无重建
+        CHECK(wx57.status() == rlcd_ui::WeatherStatus::kLive);
+        CHECK_EQ_str(wx57.temp_text().c_str(), "12°");
+        CHECK_EQ_str(wx57.day_text(0).c_str(), "今天");
+        CHECK_EQ_str(wx57.day_text(1).c_str(), "明天");
+        CHECK_EQ_str(wx57.temps_text(0).c_str(), "14°/8°");
+        CHECK(wx57.chart().visible());
+        CHECK_EQ_str(wx57.ftext(1).c_str(), "雷阵雨");
+        const PixelStats chart_full = CountRegion(fb, 4, 230, 396, 287);
+        CHECK(chart_full.white > 200);              // 折线图区回填（线+标签+柱墨迹）
+        // 增量重绘 == 驱逐重建：像素级一致（活刷新无残影/漏画）
+        const std::vector<uint8_t> live57(fb, fb + kPixels);
+        app.router().NavigateTo("menu");
+        PumpFrames(app, t, 4);
+        app.router().NavigateTo("weather");
+        PumpFrames(app, t, 45);
+        CHECK(live57 == std::vector<uint8_t>(fb, fb + kPixels));
+
+        // ---- 24.2 场景②：单端点缺失→该区隐藏；回填→成功区像素级零扰动 ----
+        // hourly 缺失（= hourly 端点失败退避窗形态；current/daily 成功区在显）
+        app.mocks().weather.SetHourly({});
+        PumpFrames(app, t, 45);
+        CHECK(!wx57.chart().visible());
+        const PixelStats head_b = CountRegion(fb, 0, 24, 399, 95);
+        const PixelStats band_b = CountRegion(fb, 0, 98, 399, 199);
+        // 重试轮回填：hourly 到达 → 折线图区亮起，头部/预报带逐像素不变
+        app.mocks().weather.SetHourly(h57);
+        PumpFrames(app, t, 45);
+        CHECK(wx57.chart().visible());
+        const PixelStats head_a = CountRegion(fb, 0, 24, 399, 95);
+        const PixelStats band_a = CountRegion(fb, 0, 98, 399, 199);
+        CHECK_EQ_int(head_a.black, head_b.black);   // 成功区零扰动（头部）
+        CHECK_EQ_int(band_a.black, band_b.black);   // 成功区零扰动（预报带）
+        // daily 缺失→回填 同款（预报带区隔离；hourly 缓存在 → 折线图独立于 daily）
+        app.mocks().weather.SetForecast({});
+        PumpFrames(app, t, 45);
+        CHECK(wx57.chart().visible());              // 折线图不受 daily 缺失扰动
+        const PixelStats head_b2 = CountRegion(fb, 0, 24, 399, 95);
+        app.mocks().weather.SetForecast(f57);
+        PumpFrames(app, t, 45);
+        CHECK_EQ_str(wx57.day_text(0).c_str(), "今天");
+        const PixelStats head_a2 = CountRegion(fb, 0, 24, 399, 95);
+        CHECK_EQ_int(head_a2.black, head_b2.black);
+        // 等值数据重复注入：内容 diff → 全帧字节级零变化（"文本不变不写"的
+        // sim 等价面 = 活刷新不制造无谓脏区/整屏推送）
+        const std::vector<uint8_t> steady57(fb, fb + kPixels);
+        app.mocks().weather.SetNow(n57);
+        app.mocks().weather.SetForecast(f57);
+        app.mocks().weather.SetHourly(h57);
+        PumpFrames(app, t, 45);
+        CHECK(steady57 == std::vector<uint8_t>(fb, fb + kPixels));
+
+        // ---- 24.3 场景①主页侧：空缓存构建 → 数据到达 ≤250ms 轮询回填九格阵 ----
+        app.mocks().weather.SetNow(empty57);
+        app.mocks().weather.SetForecast({});
+        app.mocks().weather.SetHourly({});
+        app.router().NavigateTo("home");
+        PumpFrames(app, t, 12);
+        auto& home57 = app.home();
+        CHECK(home57.metric_text(0).empty());       // 体感格空（无数据态）
+        CHECK(home57.metric_text(1).empty());
+        CHECK(home57.sun_text().empty());           // 日出落行隐藏
+        app.mocks().weather.SetNow(n57);
+        app.mocks().weather.SetForecast(f57);
+        app.mocks().weather.SetHourly(h57);
+        PumpFrames(app, t, 12);                     // ≈400ms：跨一个 250ms 轮询拍
+        CHECK_EQ_str(home57.metric_text(0).c_str(), "4°");      // 体感
+        CHECK_EQ_str(home57.metric_text(1).c_str(), "100%");    // 湿度
+        CHECK_EQ_str(home57.metric_text(2).c_str(), "UV5");     // UV（v1 current 直填）
+        CHECK_EQ_str(home57.metric_text(3).c_str(), "NE33");    // 风（罗盘缩写+取整）
+        CHECK_EQ_str(home57.metric_text(4).c_str(), "100%");    // pop 当日峰值
+        CHECK_EQ_str(home57.metric_text(5).c_str(), "8°/14°");  // 今日温度范围
+        CHECK_EQ_str(home57.metric_text(6).c_str(), "1018hPa"); // 工单 53 三字段
+        CHECK_EQ_str(home57.metric_text(7).c_str(), "25km");
+        CHECK_EQ_str(home57.metric_text(8).c_str(), "40%");
+        CHECK_EQ_str(home57.sun_text().c_str(), "↑06:32 ↓16:51");
+        // 归属行门控联动（票 59 R4 契约在活刷新路径同样成立）
+        CHECK(home57.chrome().attribution_visible());
     }
 
     std::printf("sim render tests: %d checks, %d failures\n", g_checks, g_failures);

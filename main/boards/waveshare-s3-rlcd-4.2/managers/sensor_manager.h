@@ -25,8 +25,8 @@ public:
     // 读取温湿度（每次调用都会发起 I2C 通信）
     SensorData getTempHumidity();
     
-    // RTC 时间操作
-    void getRtcTime(struct tm *timeinfo);
+    // RTC 时间操作（工单 51：RTC 固定存 UTC；读取失败返回 false，出参不应用）
+    bool getRtcTime(struct tm *timeinfo);
     void setRtcTime(struct tm *timeinfo);
 
     // NTP 网络时间同步已收敛到 managers/time_sync.h（工单 20，单一职责点）；

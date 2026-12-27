@@ -19,57 +19,29 @@
 
 #include "sim/core/png_writer.h"
 #include "sim/core/sim_app.h"
+#include "sim/core/shot_harness.h"  // 工单 51 延后项 4：共享截图 harness
 
 namespace {
 
 using rlcd_sim::SimApp;
 
-uint32_t g_t = 0;
-std::string g_out = ".";
-int g_ok = 0;
-int g_fail = 0;
+// 共享 harness（工单 51 延后项 4）：Pump/Shot/按键序列 = sim/core/shot_harness.h
+// 单一实现；g_* 引用绑定让直接推进时间/统计的代码点保持原形态
+uint32_t& g_t = rlcd_sim::shot_harness::T();
+std::string& g_out = rlcd_sim::shot_harness::Out();
+int& g_ok = rlcd_sim::shot_harness::OkCount();
+int& g_fail = rlcd_sim::shot_harness::FailCount();
+using rlcd_sim::shot_harness::Pump;
+using rlcd_sim::shot_harness::ShortPress;
+using rlcd_sim::shot_harness::LongPress;
+using rlcd_sim::shot_harness::DoublePress;
 
-// 推进 frames 帧，每帧 33ms（LV_DEF_REFR_PERIOD，与渲染测试同参数）
-void Pump(SimApp& app, int frames) {
-    for (int i = 0; i < frames; ++i) {
-        g_t += 33;
-        app.Step(g_t);
-    }
-}
 
-void ShortPress(SimApp& app, rlcd_ui::Key key) {
-    g_t += 10; app.PressDown(key, g_t);
-    g_t += 60; app.PressUp(key, g_t);
-    Pump(app, 15);  // 双击窗口(400ms)期满，松手短按生效
-}
 
-void LongPress(SimApp& app, rlcd_ui::Key key) {
-    app.PressDown(key, g_t);
-    Pump(app, 25);  // ~825ms：超过双键统一 550ms 长按阈值
-    app.PressUp(key, g_t);
-    Pump(app, 3);
-}
 
-// 窗口内第二击按下即发 DoubleClick（key_state_machine 语义，渲染测试同款时序）
-void DoublePress(SimApp& app, rlcd_ui::Key key) {
-    g_t += 10; app.PressDown(key, g_t);
-    g_t += 60; app.PressUp(key, g_t);
-    Pump(app, 4);
-    g_t += 100;
-    app.PressDown(key, g_t);
-    Pump(app, 2);
-    app.PressUp(key, g_t);
-    Pump(app, 6);
-}
 
 bool Shot(SimApp& app, const char* name, int settle_frames = 6) {
-    Pump(app, settle_frames);
-    char path[1024];
-    std::snprintf(path, sizeof(path), "%s/%s", g_out.c_str(), name);
-    bool ok = rlcd_sim::WritePngFile(path, app.framebuffer(), SimApp::kWidth, SimApp::kHeight);
-    std::printf("%s %s\n", ok ? "OK  " : "FAIL", path);
-    if (ok) ++g_ok; else ++g_fail;
-    return ok;
+    return rlcd_sim::shot_harness::Shot(app, name, settle_frames);
 }
 
 }  // namespace

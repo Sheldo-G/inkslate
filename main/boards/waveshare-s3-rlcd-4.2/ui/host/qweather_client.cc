@@ -4,6 +4,7 @@
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <zlib.h>
 
 #include <cmath>
@@ -18,6 +19,7 @@
 #include "ui/apps/webcfg_model.h"    // 文本 key 契约（weather.api_key/api_host/city）
 #include "ui/host/device_services.h" // DeviceSettings()
 #include "ui/host/ui_host.h"         // RequestRedraw（PostRedraw 投递 UI 线程）
+#include "ui/host/weather_retry_policy.h"  // 工单 57：退避重试纯策略（宿主断言同源）
 
 #define TAG "QWeather"
 
@@ -142,9 +144,28 @@ std::vector<WeatherHour> QWeatherClient::GetHourly() {
 }
 
 void QWeatherClient::RequestRefresh() {
+    force_full_.store(true);  // 工单 57：手动触发 = 全量轮 + 退避计数重置（逃生门）
     if (wake_ != nullptr) {
         xSemaphoreGive(wake_);  // 多余 give 被二值信号量吸收，安全
     }
+}
+
+bool QWeatherClient::AnyRetryPending() const {
+    for (int i = 0; i < 3; ++i) {
+        const int f = ep_fails_[i].load();
+        if (f >= 1 && f <= kWeatherRetryMax) {
+            return true;
+        }
+    }
+    const int g = geo_fails_.load();
+    return g >= 1 && g <= kWeatherRetryMax;
+}
+
+void QWeatherClient::ResetRetryCounters() {
+    for (int i = 0; i < 3; ++i) {
+        ep_fails_[i].store(0);
+    }
+    geo_fails_.store(0);
 }
 
 void QWeatherClient::SetCity(const std::string& city) {
@@ -206,23 +227,29 @@ std::string QWeatherClient::StatusText() {
         error = last_error_;
     }
     const Config cfg = LoadConfig();
-    char buf[320];
+    // 工单 57：端点级连续失败计数入 status（0=正常；>上限 3 = exhausted 等大周期）
+    const char* retry_fmt = " | 连败: 实况%d 每日%d 逐时%d geo%d(上限%d)";
+    char retry_seg[96];
+    std::snprintf(retry_seg, sizeof(retry_seg), retry_fmt, ep_fails_[0].load(),
+                  ep_fails_[1].load(), ep_fails_[2].load(), geo_fails_.load(),
+                  kWeatherRetryMax);
+    char buf[400];
     if (now.valid) {
         std::snprintf(buf, sizeof(buf),
                       "城市: %s | Key: %s | 数据: %s %s %.0f°C | 预报: %d 天 | 逐小时: %d 条 | "
-                      "刷新中: %s | 最近错误: %s",
+                      "刷新中: %s | 最近错误: %s%s",
                       cfg.city.c_str(), cfg.ok() ? "已配置" : "未配置",
                       now.city.c_str(), now.text.c_str(), now.temp_c,
                       static_cast<int>(forecast.size()),
                       static_cast<int>(hourly.size()),
                       refreshing_.load() ? "是" : "否",
-                      error.empty() ? "-" : error.c_str());
+                      error.empty() ? "-" : error.c_str(), retry_seg);
     } else {
         std::snprintf(buf, sizeof(buf),
-                      "城市: %s | Key: %s | 数据: 无 | 刷新中: %s | 最近错误: %s",
+                      "城市: %s | Key: %s | 数据: 无 | 刷新中: %s | 最近错误: %s%s",
                       cfg.city.c_str(), cfg.ok() ? "已配置" : "未配置",
                       refreshing_.load() ? "是" : "否",
-                      error.empty() ? "-" : error.c_str());
+                      error.empty() ? "-" : error.c_str(), retry_seg);
     }
     return buf;
 }
@@ -272,16 +299,41 @@ void QWeatherClient::TaskMain(void* arg) {
             continue;
         }
 
+        // 工单 57：轮次模式——存在退避待重试的失败端点即重试轮（只重拉失败
+        // 端点，成功区缓存零扰动）；手动刷新（force_full_）恒全量轮且计数重置
+        // （用户意图=立即全量 + exhausted 逃生门）。
+        const bool forced = self->force_full_.exchange(false);
+        if (forced) {
+            self->ResetRetryCounters();
+        }
+        const bool retry_round = !forced && self->AnyRetryPending();
         self->refreshing_ = true;
         // 工单 25：拉取窗口打点——量化 HTTPS TLS 握手 + gzip 解压 + cJSON 解析的
         // 内部 SRAM 瞬态（boot 首拉 t≈20s 与 MQTT/NTP burst 的叠加是 boot min
         // 归因的关键变量；周期拉取每次一对日志，噪声可接受）
         LogHeapProbe("qweather_fetch_begin");
-        const bool ok = self->RunFetchCycle(cfg);
+        self->RunFetchCycle(cfg, retry_round);
         LogHeapProbe("qweather_fetch_end");
         self->refreshing_ = false;
-        if (!ok) {
-            wait_ms = self->ever_succeeded_.load() ? kRefreshCycleMs : kRetryMs;
+        // 退避调度（工单 57，policy 纯函数宿主断言同源）：失败端点最早重试点 +
+        // jitter 防风暴；无待重试（全成功 / 全 exhausted）→ 30min 全量大周期。
+        // 旧"从未成功 2min 短重试"语义由 backoff 首档（恰 2min）连续承接。
+        uint32_t earliest = 0;
+        const uint32_t jitter = esp_random() % (kWeatherRetryJitterMaxMs + 1);
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t d = WeatherRetryDelayMs(self->ep_fails_[i].load(), jitter);
+            if (d > 0 && (earliest == 0 || d < earliest)) {
+                earliest = d;
+            }
+        }
+        const uint32_t gd = WeatherRetryDelayMs(self->geo_fails_.load(), jitter);
+        if (gd > 0 && (earliest == 0 || gd < earliest)) {
+            earliest = gd;
+        }
+        if (earliest > 0) {
+            wait_ms = earliest;
+            ESP_LOGW(TAG, "退避重试：%lu 秒后重拉失败端点（重试轮只拉失败项，上限 %d 轮）",
+                     static_cast<unsigned long>(earliest / 1000), kWeatherRetryMax);
         }
     }
 }
@@ -293,13 +345,29 @@ QWeatherClient::Config QWeatherClient::LoadConfig() {
     cfg.host = StripScheme(WebConfigModel::GetTextValue(store, "weather.api_host"));
     if (IsWeatherPlaceholder(cfg.key)) cfg.key.clear();
     if (IsWeatherPlaceholder(cfg.host)) cfg.host.clear();
+    // 工单 60 S-06 **客户端执行闸**（第二道；第一道 = 配置面 WebConfigModel::
+    // SetTextValue 写入闸，Web/串口/MCP 三通道共用）。NVS 可能被旧固件、其它写入
+    // 路径或脏数据带进非官方域——执行侧独立复核：非和风官方域一律忽略（回落出厂
+    // 默认），**绝不把 X-QW-Api-Key 发往该域**（断"改 host 指向自签 TLS 域名外带
+    // Key"链，ADR-0002）。副作用：host 被忽略 → cfg.ok()=false → 天气页走未配置
+    // 引导态（降级契约，不伪造数据）。
+    if (!cfg.host.empty() && !IsOfficialWeatherHost(cfg.host)) {
+        ESP_LOGW(TAG, "weather.api_host 非和风官方域，已忽略（视同未配置）：%s",
+                 cfg.host.c_str());
+        cfg.host.clear();
+    }
     if (cfg.key.empty()) {
         const std::string fallback = WEATHER_API_KEY;
         if (!IsWeatherPlaceholder(fallback)) cfg.key = fallback;
     }
     if (cfg.host.empty()) {
         const std::string fallback = StripScheme(WEATHER_API_HOST);
-        if (!IsWeatherPlaceholder(fallback)) cfg.host = fallback;
+        // 出厂默认（编译期 secret_config.h）同样过白名单：占位值与非官方域都不采用
+        if (!IsWeatherPlaceholder(fallback) && IsOfficialWeatherHost(fallback)) {
+            cfg.host = fallback;
+        } else if (!fallback.empty() && !IsWeatherPlaceholder(fallback)) {
+            ESP_LOGW(TAG, "出厂默认 weather host 非官方域，已忽略：%s", fallback.c_str());
+        }
     }
     cfg.city = WeatherCityOr(store);
     configured_.store(cfg.ok());
@@ -315,6 +383,7 @@ std::string QWeatherClient::ResolveLocation(const Config& cfg) {
     //（v7 时代仅存 locid 的旧缓存自动触发 geo 重解析补存；locid 继续落 NVS
     // 作缓存参照，不再进请求 URL）。返回 "{lat}/{lon}" 路径段（两位小数）。
     if (cached_city == cfg.city && !loc_lat.empty() && !loc_lon.empty()) {
+        geo_fails_.store(0);  // 工单 57：缓存命中 = 定位链健康，记账即清
         return loc_lat + "/" + loc_lon;
     }
     const std::string url = "https://" + cfg.host +
@@ -322,16 +391,19 @@ std::string QWeatherClient::ResolveLocation(const Config& cfg) {
                             "&lang=zh&number=1";
     std::string body;
     if (!HttpGet(url, cfg.key, &body)) {
+        geo_fails_.store(geo_fails_.load() + 1);  // 工单 57：geo 失败记账（退避调度）
         return "";
     }
     double lat = 0, lon = 0;
     std::string name, id;
     if (!ParseCityLookup(body, &lat, &lon, &name, &id)) {
+        geo_fails_.store(geo_fails_.load() + 1);
         std::lock_guard<std::mutex> lock(mutex_);
         last_error_ = "GeoAPI 无匹配: " + cfg.city;
         ESP_LOGW(TAG, "GeoAPI 城市解析失败（city=%s）", cfg.city.c_str());
         return "";
     }
+    geo_fails_.store(0);
     char lat_s[16], lon_s[16];
     std::snprintf(lat_s, sizeof(lat_s), "%.2f", lat);  // v1 路径参数：最多两位小数
     std::snprintf(lon_s, sizeof(lon_s), "%.2f", lon);
@@ -359,39 +431,78 @@ bool QWeatherClient::HttpGet(const std::string& url, const std::string& api_key,
     esp_http_client_set_header(client, "Accept-Encoding", "gzip");
     esp_http_client_set_header(client, "User-Agent", "rlcd-esp32-weather/1.0");
     bool ok = false;
-    if (esp_http_client_open(client, 0) == ESP_OK &&
-        esp_http_client_fetch_headers(client) >= 0) {
-        // 工单 33：拉取瞬态归因打点——boot 全程 min 的最深谷点实测出现在本窗口
-        // （evidence/t33 base_boot1/2：fetch 期 minimal 632-2808B）。headers 完成
-        // = DNS+TCP+TLS 握手已支付；body 完成 = 响应体（gzip 原文）已入堆。
-        // 与 fetch_begin/end 组合可把瞬态拆到 握手/下载/解析 三段。
-        LogHeapProbe("qw_http_headers");
-        const int status = esp_http_client_get_status_code(client);
-        if (status == 200) {
-            std::string raw;
-            char buf[1024];
-            int n = 0;
-            while ((n = esp_http_client_read(client, buf, static_cast<int>(sizeof(buf)))) > 0) {
-                if (raw.size() < 131072) {
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        // 工单 51（审计 P2）：留存 Content-Length（chunked/未知时为 0）供读完
+        // 后核对字节数——截断响应不再冒充成功。
+        const int content_length = esp_http_client_fetch_headers(client);
+        if (content_length >= 0) {
+            // 工单 33：拉取瞬态归因打点——boot 全程 min 的最深谷点实测出现在本窗口
+            // （evidence/t33 base_boot1/2：fetch 期 minimal 632-2808B）。headers 完成
+            // = DNS+TCP+TLS 握手已支付；body 完成 = 响应体（gzip 原文）已入堆。
+            // 与 fetch_begin/end 组合可把瞬态拆到 握手/下载/解析 三段。
+            LogHeapProbe("qw_http_headers");
+            const int status = esp_http_client_get_status_code(client);
+            if (status == 200) {
+                std::string raw;
+                char buf[1024];
+                int n = 0;
+                bool read_error = false;   // 工单 51：esp_http_client_read <0 = 传输错误，
+                bool oversize = false;     //  与 0（EOF）区分；超限=异常而非静默丢弃
+                while ((n = esp_http_client_read(client, buf, static_cast<int>(sizeof(buf)))) > 0) {
+                    if (raw.size() + static_cast<size_t>(n) > 131072) {
+                        oversize = true;
+                        break;
+                    }
                     raw.append(buf, static_cast<size_t>(n));
                 }
-            }
-            LogHeapProbe("qw_http_body");
-            if (!raw.empty()) {
-                std::string inflated;
-                if (InflateGzip(raw, &inflated)) {
-                    *body = std::move(inflated);
-                } else {
-                    *body = std::move(raw);
+                if (n < 0) {
+                    read_error = true;
                 }
-                ok = true;
+                if (!read_error && !oversize && content_length > 0 &&
+                    raw.size() != static_cast<size_t>(content_length)) {
+                    read_error = true;  // 字节数与 Content-Length 不符 = 截断/协议异常
+                }
+                LogHeapProbe("qw_http_body");
+                if (read_error || oversize || raw.empty()) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    last_error_ = oversize ? "响应超限(>128KiB)"
+                                           : (read_error ? "响应读取错误/截断" : "空响应");
+                    ESP_LOGW(TAG, "响应异常: %s (%s)", url.c_str(), last_error_.c_str());
+                } else {
+                    // gzip 严格判（工单 51）：带 gzip magic → 解压必须成功，失败不再
+                    // 回退把压缩字节当 body（旧回退使坏 gzip 响应以 ok 进解析层，失败
+                    // 归因混乱）；无 magic = identity 响应直接采用（本端恒发
+                    // Accept-Encoding: gzip，服务器可自选编码，两态均合法）。
+                    const bool gzipped = raw.size() >= 2 &&
+                                         static_cast<uint8_t>(raw[0]) == 0x1f &&
+                                         static_cast<uint8_t>(raw[1]) == 0x8b;
+                    if (gzipped) {
+                        std::string inflated;
+                        if (InflateGzip(raw, &inflated)) {
+                            *body = std::move(inflated);
+                            ok = true;
+                        } else {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            last_error_ = "gzip 解压失败";
+                            ESP_LOGW(TAG, "gzip 解压失败 (raw=%u B): %s",
+                                     static_cast<unsigned>(raw.size()), url.c_str());
+                        }
+                    } else {
+                        *body = std::move(raw);
+                        ok = true;
+                    }
+                }
+            } else {
+                std::lock_guard<std::mutex> lock(mutex_);
+                char err[64];
+                std::snprintf(err, sizeof(err), "HTTP %d", status);
+                last_error_ = err;
+                ESP_LOGW(TAG, "请求失败 %s (HTTP %d)", url.c_str(), status);
             }
         } else {
             std::lock_guard<std::mutex> lock(mutex_);
-            char err[64];
-            std::snprintf(err, sizeof(err), "HTTP %d", status);
-            last_error_ = err;
-            ESP_LOGW(TAG, "请求失败 %s (HTTP %d)", url.c_str(), status);
+            last_error_ = "响应头读取失败";
+            ESP_LOGW(TAG, "请求失败（headers）: %s", url.c_str());
         }
     } else {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -402,10 +513,20 @@ bool QWeatherClient::HttpGet(const std::string& url, const std::string& api_key,
     return ok;
 }
 
-bool QWeatherClient::RunFetchCycle(const Config& cfg) {
-    const std::string location = ResolveLocation(cfg);  // "{lat}/{lon}" 路径段
+void QWeatherClient::RunFetchCycle(const Config& cfg, bool retry_only) {
+    // 工单 57：端点粒度独立拉取/记账/提交。retry_only = 退避重试轮，只重拉
+    // 连败计数 >0 的端点（配额节约 + 成功区缓存零扰动）；全量轮（30min 大
+    // 周期 / 手动刷新）拉全三端点。缓存提交保持"成功才覆盖"（票 49）且逐
+    // 端点独立——v7 时代 current 失败即丢弃同轮 daily/hourly 结果的三区
+    // 寿命耦合一并解除（票 57 缺口①的提交侧配套）。
+    const bool want[3] = {
+        !retry_only || ep_fails_[0].load() > 0,
+        !retry_only || ep_fails_[1].load() > 0,
+        !retry_only || ep_fails_[2].load() > 0,
+    };
+    const std::string location = ResolveLocation(cfg);  // "{lat}/{lon}"（geo 记账内置）
     if (location.empty()) {
-        return false;
+        return;  // 全端点依赖经纬度：geo 失败本轮零天气请求（退避由 geo_fails_ 调度）
     }
     // 工单 58：v1 路径式 URL（localTime=true 本地时间形态——update_time/日期/
     // 日出日落语义依赖；lang=zh 现象文案本地化）。路径段为纯数字无需编码。
@@ -414,45 +535,59 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
     WeatherNow now;
     bool now_ok = false;
     std::string body;
-    if (HttpGet(base + "current/" + location + "?lang=zh&localTime=true",
-                cfg.key, &body)) {
-        now_ok = ParseWeatherCurrent(body, &now);
-        if (!now_ok) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            last_error_ = "实况响应解析失败";
-            ESP_LOGW(TAG, "实况响应解析失败 (len=%zu)", body.size());
+    if (want[0]) {
+        if (HttpGet(base + "current/" + location + "?lang=zh&localTime=true",
+                    cfg.key, &body)) {
+            now_ok = ParseWeatherCurrent(body, &now);
+            if (!now_ok) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                last_error_ = "实况响应解析失败";
+                ESP_LOGW(TAG, "实况响应解析失败 (len=%zu)", body.size());
+            }
         }
+        ep_fails_[0].store(now_ok ? 0 : ep_fails_[0].load() + 1);
     }
     std::vector<WeatherForecastDay> days;
     bool days_ok = false;
-    if (HttpGet(base + "daily/" + location + "?days=5&lang=zh&localTime=true",
-                cfg.key, &body)) {
-        days_ok = ParseWeatherDaily(body, 5, &days, now_ok ? &now : nullptr);
-        if (!days_ok) {
-            ESP_LOGW(TAG, "每日预报解析失败/为空 (len=%zu)", body.size());
+    if (want[1]) {
+        if (HttpGet(base + "daily/" + location + "?days=5&lang=zh&localTime=true",
+                    cfg.key, &body)) {
+            days_ok = ParseWeatherDaily(body, 5, &days, now_ok ? &now : nullptr);
+            if (!days_ok) {
+                ESP_LOGW(TAG, "每日预报解析失败/为空 (len=%zu)", body.size());
+            }
         }
+        ep_fails_[1].store(days_ok ? 0 : ep_fails_[1].load() + 1);
     }
     // 工单 44（票 58 切 v1）：逐小时（折线图数据源）。独立请求、独立成败——
     // 失败/HTTP 4xx（403 额度/429 限流 → HttpGet 拒绝，Parse 不触及）只影响
-    // 折线图区：保留上次成功的 hourly 缓存（与 forecast_ 同款"成功才覆盖"
-    // 纪律），current/daily 区完全不受影响。
+    // 折线图区：保留上次成功的 hourly 缓存，current/daily 区完全不受影响。
     std::vector<WeatherHour> hours;
     bool hours_ok = false;
-    if (HttpGet(base + "hourly/" + location + "?hours=24&lang=zh&localTime=true",
-                cfg.key, &body)) {
-        hours_ok = ParseWeatherHourly(body, 24, &hours);
-        if (!hours_ok) {
-            ESP_LOGW(TAG, "逐小时解析失败/为空 (len=%zu)：折线图区维持缓存/隐藏",
-                     body.size());
+    if (want[2]) {
+        if (HttpGet(base + "hourly/" + location + "?hours=24&lang=zh&localTime=true",
+                    cfg.key, &body)) {
+            hours_ok = ParseWeatherHourly(body, 24, &hours);
+            if (!hours_ok) {
+                ESP_LOGW(TAG, "逐小时解析失败/为空 (len=%zu)：折线图区维持缓存/隐藏",
+                         body.size());
+            }
+        } else {
+            ESP_LOGW(TAG, "逐小时请求失败：折线图区维持缓存/隐藏（不影响 current/daily）");
         }
-    } else {
-        ESP_LOGW(TAG, "逐小时请求失败：折线图区维持缓存/隐藏（不影响 current/daily）");
+        ep_fails_[2].store(hours_ok ? 0 : ep_fails_[2].load() + 1);
     }
-    if (!now_ok) {
-        return false;
+
+    // ---- 逐端点独立提交（票 49 "成功才覆盖"语义在端点粒度保持）----
+    const bool any_ok = now_ok || days_ok || hours_ok;
+    const bool scope_all_ok = (!want[0] || now_ok) && (!want[1] || days_ok) &&
+                              (!want[2] || hours_ok);
+    const bool fails_clear = ep_fails_[0].load() == 0 && ep_fails_[1].load() == 0 &&
+                             ep_fails_[2].load() == 0 && geo_fails_.load() == 0;
+    if (now_ok) {
+        now.city = cfg.city;  // 展示用户配置城市（GeoAPI 规范名仅日志）
+        now.fetched_unix = static_cast<int64_t>(std::time(nullptr));
     }
-    now.city = cfg.city;  // 展示用户配置城市（GeoAPI 规范名仅日志）
-    now.fetched_unix = static_cast<int64_t>(std::time(nullptr));
     // 日志计数在 move 前取（moved-from vector 的 size 不可依赖）
     const int days_n = days_ok ? static_cast<int>(days.size()) : 0;
     const int hours_n = hours_ok ? static_cast<int>(hours.size()) : 0;
@@ -461,45 +596,62 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
     const WeatherHour h0 = (hours_n > 0) ? hours[0] : WeatherHour();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        now_ = now;
+        if (now_ok) {
+            now_ = now;
+        }
         if (days_ok) {
             forecast_ = std::move(days);
         }
         if (hours_ok) {
             hourly_ = std::move(hours);
         }
-        last_error_.clear();
+        if (scope_all_ok && fails_clear) {
+            last_error_.clear();  // 本轮范围全成 + 无遗留连败：错误态清零
+        }
     }
-    ever_succeeded_ = true;
-
-    char temp_s[16];
-    std::snprintf(temp_s, sizeof(temp_s), "%d", static_cast<int>(std::lroundf(now.temp_c)));
-    RequestRedraw();  // 数据经 PostRedraw 回 UI 线程即时上屏
-    ESP_LOGI(TAG, "天气更新成功: %s %s %s°C（预报 %d 天，逐小时 %d 条）", now.city.c_str(),
-             now.text.c_str(), temp_s, days_n, hours_n);
-    // 工单 53 Phase D 真凭据实调留证：三字段非空+量级核对（-1 = 缺字段/null，逐项降级）
-    ESP_LOGI(TAG, "天气三字段: 气压=%dhPa 能见度=%dkm 云量=%d%%", now.pressure_hpa,
-             now.visibility_km, now.cloud_percent);
-    // 工单 58 Phase D 真凭据实调留证（v1 复核四项，对照 R1 文档构造样）：
-    // ① 更新=validTime 本地形态 HH:MM（localTime=true；空串 = ExtractHHMM 不兼容现网形态）
-    // ② 首条日期 vs 今日=daily 本地日界（localTime=true 下首条应=设备当天，时区 +8）
-    // ③ 现象码三段（current/daily 首条/hourly 首条）=condition.code 值域抽样，应落
-    //    61 码映射表（100..999）；首时 vs 现时=hourly 本地小时对齐（差 0..1h 正常）
-    // ④ UV=current.uvIndex 直填（-1=缺字段；v1 起不依赖 daily 成功，票 58 路径简化）
-    std::time_t now_t = std::time(nullptr);
-    struct tm lt = {};
-    localtime_r(&now_t, &lt);
-    ESP_LOGI(TAG,
-             "天气v1复核: UV=%d 更新=%s 现象码=%d/%d/%d 首条=%04d-%02d-%02d(今日%04d-%02d-%02d)"
-             " 首时=%d(现%d时)",
-             now.uv_index, now.update_time.c_str(), now.icon_code, d0.icon_code,
-             h0.icon_code, d0.year, d0.month, d0.day, lt.tm_year + 1900, lt.tm_mon + 1,
-             lt.tm_mday, h0.hour, lt.tm_hour);
-    // 工单 59 R3 增补：归因透传现网实证（R2 差异声明决策点的活数据采集——
-    // 现网 metadata.attributions 实态是 URL 还是名称形态，本行一锤定音；
-    // 空 [] = 上游未带归因 → 归属行隐藏）
-    ESP_LOGI(TAG, "天气归因: [%s]", now.attribution.c_str());
-    return true;
+    if (!any_ok) {
+        return;  // 全败：缓存保留降级显示（退避调度由 TaskMain 按 policy 计算）
+    }
+    if (now_ok) {
+        ever_succeeded_ = true;
+    }
+    // 工单 57 数据到达活刷新（缺口②客户端侧）：任一端点成功 → PostRedraw 即时
+    // 上屏——重试轮 daily/hourly 单独回填也触发（旧实现仅 now_ok 才刷）。
+    // 页面侧活刷新（home 250ms 轮询 / weather 1Hz OnRedraw 内容 diff）为另
+    // 一半，sim §24 两场景断言固化契约。
+    RequestRedraw();
+    if (now_ok) {
+        char temp_s[16];
+        std::snprintf(temp_s, sizeof(temp_s), "%d",
+                      static_cast<int>(std::lroundf(now.temp_c)));
+        ESP_LOGI(TAG, "天气更新成功: %s %s %s°C（预报 %d 天，逐小时 %d 条）",
+                 now.city.c_str(), now.text.c_str(), temp_s, days_n, hours_n);
+        // 工单 53 Phase D 真凭据实调留证：三字段非空+量级核对（-1 = 缺字段/null，逐项降级）
+        ESP_LOGI(TAG, "天气三字段: 气压=%dhPa 能见度=%dkm 云量=%d%%", now.pressure_hpa,
+                 now.visibility_km, now.cloud_percent);
+        // 工单 58 Phase D 真凭据实调留证（v1 复核四项，对照 R1 文档构造样）：
+        // ① 更新=validTime 本地形态 HH:MM（localTime=true；空串 = ExtractHHMM 不兼容现网形态）
+        // ② 首条日期 vs 今日=daily 本地日界（localTime=true 下首条应=设备当天，时区 +8）
+        // ③ 现象码三段（current/daily 首条/hourly 首条）=condition.code 值域抽样，应落
+        //    61 码映射表（100..999）；首时 vs 现时=hourly 本地小时对齐（差 0..1h 正常）
+        // ④ UV=current.uvIndex 直填（-1=缺字段；v1 起不依赖 daily 成功，票 58 路径简化）
+        std::time_t now_t = std::time(nullptr);
+        struct tm lt = {};
+        localtime_r(&now_t, &lt);
+        ESP_LOGI(TAG,
+                 "天气v1复核: UV=%d 更新=%s 现象码=%d/%d/%d 首条=%04d-%02d-%02d(今日%04d-%02d-%02d)"
+                 " 首时=%d(现%d时)",
+                 now.uv_index, now.update_time.c_str(), now.icon_code, d0.icon_code,
+                 h0.icon_code, d0.year, d0.month, d0.day, lt.tm_year + 1900, lt.tm_mon + 1,
+                 lt.tm_mday, h0.hour, lt.tm_hour);
+        // 工单 59 R3 增补：归因透传现网实证（决策点活数据；R4 起屏上文案为
+        // PageChrome 静态 "By QWeather"，本行仍是现网 attributions 形态审计通道）
+        ESP_LOGI(TAG, "天气归因: [%s]", now.attribution.c_str());
+    } else {
+        // 工单 57：重试轮 current 未参与/未成功但 daily/hourly 有回填——留痕
+        ESP_LOGI(TAG, "重试轮回填: 预报 %d 天，逐小时 %d 条（实况缓存保留，活刷新已投递）",
+                 days_n, hours_n);
+    }
 }
 
 }  // namespace host

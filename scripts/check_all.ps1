@@ -3,7 +3,16 @@
 # 用法：
 #   pwsh -File scripts/check_all.ps1              # 全量快速套件（宿主+4审计+格式+sim+QR+lunar）
 #   pwsh -File scripts/check_all.ps1 -Fast        # pre-commit 钩子快子集（格式审计+宿主+4审计+lunar，剔除 sim/cmake 慢段）
+#   pwsh -File scripts/check_all.ps1 -Strict      # 严格模式（工单 51/Q-08）：必需段 SKIP 判失败（退出 1）
 #   pwsh -File scripts/check_all.ps1 -WithDeviceBuild  # 追加设备构建段（需 IDF 环境）
+#
+# -Strict 口径（工单 51 票面裁决落档）：**所有被执行段均为必需段**——
+#   Fast 子集 = format/secrets/host/lunar；全量再加 sim/qr（干净开发机应全具备
+#   工具链，仅环境自愈失败才允许出现 SKIP）；-WithDeviceBuild 显式请求即必需
+#   device 段。必需段 SKIP → 退出 1（覆盖缺失不得冒充绿）。
+#   默认（非 Strict）模式保留 SKIP 容忍，但摘要标 "PASS with skips(n)" 显式
+#   提示未覆盖路径（审计 Q-03：不再用"全部通过"覆盖未执行段）。
+#   发布流水线与 pre-commit 钩子强制 -Strict（钩子重装 install_hooks.ps1 生效）。
 #
 # 段清单（全量模式）：
 #   1. format   ui/tests/audit_format.py          行宽审计（工单 36⑤）
@@ -16,10 +25,12 @@
 #                                                 未探测到 IDF 环境的段自动跳过 + 警告（不计失败）
 #
 # 依赖探测：g++（MinGW）、python、cmake/ninja（sim 段）、idf.py（device 段）——
-# 缺失的段标 SKIP + 黄字警告，其余段照常跑；任一段 FAIL → 退出码 1。
+# 缺失的段标 SKIP + 黄字警告（默认模式不计失败；-Strict 下判失败），其余段照常跑；
+# 任一段 FAIL → 退出码 1。
 # 长输出纪律：每段输出同时落 %TEMP%\rlcd_check_all\<段名>.log（屏幕照常直排，段内自带摘要）。
 param(
     [switch]$Fast,
+    [switch]$Strict,
     [switch]$WithDeviceBuild
 )
 $ErrorActionPreference = 'Continue'
@@ -131,6 +142,7 @@ function Invoke-Segment {
 }
 
 $mode = if ($Fast) { 'Fast（pre-commit 钩子子集）' } else { '全量快速套件' }
+if ($Strict) { $mode += ' + Strict（必需段 SKIP=失败，工单 51/Q-08）' }
 Write-Host "check_all —— 统一测试门禁（工单 36）模式：$mode" -ForegroundColor Cyan
 Write-Host "仓库：$repoRoot    日志目录：$logDir"
 
@@ -196,7 +208,9 @@ Write-Host "`n========== check_all 摘要（$mode，总耗时 $([math]::Round($s
 $results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 $failed = @($results | Where-Object { $_.状态 -eq 'FAIL' })
 $skipped = @($results | Where-Object { $_.状态 -eq 'SKIP' })
-if ($failed.Count -gt 0) {
+# 工单 51/Q-08：-Strict 下所有被执行段均为必需段，SKIP = 覆盖缺失 = 失败
+$strictSkipFail = if ($Strict) { $skipped } else { @() }
+if ($failed.Count -gt 0 -or $strictSkipFail.Count -gt 0) {
     # 失败自动落环境诊断（2026-12-20 现场排查教训：触发源在用户会话里不可见，必须留证）
     $diag = Join-Path $logDir 'diag.log'
     @(
@@ -209,9 +223,19 @@ if ($failed.Count -gt 0) {
         "locale vars: $((Get-ChildItem Env: | Where-Object { $_.Name -match '^(LC_|LANG|LANGUAGE|TMPDIR)' } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; ')"
         "PATH top 10: $(($env:PATH -split ';' | Select-Object -First 10) -join ' | ')"
     ) | Set-Content -Path $diag -Encoding UTF8
-    Write-Host "存在失败段：$($failed.段 -join ', ') —— 详见 %TEMP%\rlcd_check_all\ 对应日志与 diag.log（环境诊断）" -ForegroundColor Red
+    if ($failed.Count -gt 0) {
+        Write-Host "存在失败段：$($failed.段 -join ', ') —— 详见 %TEMP%\rlcd_check_all\ 对应日志与 diag.log（环境诊断）" -ForegroundColor Red
+    }
+    if ($strictSkipFail.Count -gt 0) {
+        Write-Host "[Strict] 必需段 SKIP 判失败：$($strictSkipFail.段 -join ', ') —— 补齐工具链/修复环境后重跑（诊断见 diag.log）" -ForegroundColor Red
+    }
     exit 1
 }
-$skipNote = if ($skipped.Count -gt 0) { "（跳过 $($skipped.Count) 段：$($skipped.段 -join ', ')）" } else { '' }
-Write-Host "全部通过：$(@($results | Where-Object { $_.状态 -eq 'PASS' }).Count) 段$skipNote" -ForegroundColor Green
+$passCount = @($results | Where-Object { $_.状态 -eq 'PASS' }).Count
+if ($skipped.Count -gt 0) {
+    # 默认模式：SKIP 容忍但不得冒充"全部通过"（审计 Q-03 假绿口径修正）
+    Write-Host "PASS with skips($($skipped.Count))：$passCount 段通过；跳过段：$($skipped.段 -join ', ')（未覆盖路径；-Strict 下判失败）" -ForegroundColor Yellow
+} else {
+    Write-Host "全部通过：$passCount 段（零跳过$(if ($Strict) { '；Strict' })）" -ForegroundColor Green
+}
 exit 0

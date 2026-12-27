@@ -248,6 +248,10 @@ else()
     add_executable(rlcd_t59_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t59_attr_shots.cc")
     target_link_libraries(rlcd_t59_shots PRIVATE sim_core)
 
+    # ---- 工单 57 天气韧性验收截图工具：数据晚到活刷新 + 单端点失败回填前后帧 ----
+    add_executable(rlcd_t57_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t57_resilience_shots.cc")
+    target_link_libraries(rlcd_t57_shots PRIVATE sim_core)
+
     # ---- 工单 43 主页仪表盘验收截图工具：全情绪画廊 + 两态全景 + 状态行全态 ----
     add_executable(rlcd_t43_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t43_home_shots.cc")
     target_link_libraries(rlcd_t43_shots PRIVATE sim_core)

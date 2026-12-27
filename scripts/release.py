@@ -1,6 +1,8 @@
 import sys
 import os
 import json
+import hashlib
+import subprocess
 import zipfile
 import argparse
 from pathlib import Path
@@ -44,18 +46,81 @@ def merge_bin() -> None:
         sys.exit(1)
 
 
-def zip_bin(name: str, version: str) -> None:
-    """Zip build/merged-binary.bin to releases/v{version}_{name}.zip"""
+def _sha256_file(path: Path) -> Optional[str]:
+    """文件 sha256（十六进制）；不存在返回 None。"""
+    if not path.exists():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_head() -> Optional[str]:
+    """当前 git HEAD 短哈希（非 git 环境/失败返回 None，不阻断发布）。"""
+    try:
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() if out.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def zip_bin(name: str, version: str, config_path: Optional[Path] = None) -> None:
+    """Zip build/merged-binary.bin to releases/v{version}_{name}.zip
+
+    工单 51（审计 Q-04）：
+    - 原子替换——先写 .tmp 再 os.replace，中途失败不留半包顶替正式名；
+    - 哈希清单输出——产物/裸 bin sha256 + git HEAD + 板级 config.json sha256
+      写 stdout 与 <zip>.sha256 旁文件（发布可追溯，旧包不可能冒充新包）。
+    """
     out_dir = Path("releases")
     out_dir.mkdir(exist_ok=True)
     output_path = out_dir / f"v{version}_{name}.zip"
+    tmp_path = Path(str(output_path) + ".tmp")
 
-    if output_path.exists():
-        output_path.unlink()
-
-    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
+    if tmp_path.exists():
+        tmp_path.unlink()
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
         zipf.write("build/merged-binary.bin", arcname="merged-binary.bin")
-    print(f"zip bin to {output_path} done")
+    os.replace(tmp_path, output_path)  # 原子替换（含覆盖旧包）
+
+    manifest = {
+        "artifact": output_path.name,
+        "artifact_sha256": _sha256_file(output_path),
+        "binary_sha256": _sha256_file(Path("build/merged-binary.bin")),
+        "git_commit": _git_head(),
+        "board_config": str(config_path) if config_path else None,
+        "board_config_sha256": _sha256_file(config_path) if config_path else None,
+    }
+    sidecar = Path(str(output_path) + ".sha256")
+    with sidecar.open("w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print(f"zip bin to {output_path} done (atomic)")
+    print(f"  artifact_sha256: {manifest['artifact_sha256']}")
+    print(f"  git_commit:      {manifest['git_commit']}")
+    print(f"  config_sha256:   {manifest['board_config_sha256']}")
+    print(f"  manifest:        {sidecar}")
+
+
+def _snapshot_sdkconfig() -> Optional[bytes]:
+    """读取当前 sdkconfig 原文（不存在返回 None），供发布后还原。"""
+    p = Path("sdkconfig")
+    return p.read_bytes() if p.exists() else None
+
+
+def _restore_sdkconfig(snapshot: Optional[bytes]) -> None:
+    """还原本机 sdkconfig（工单 51：发布循环不得污染开发配置）。"""
+    p = Path("sdkconfig")
+    try:
+        if snapshot is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(snapshot)
+    except OSError as e:
+        print(f"[WARN] sdkconfig 还原失败: {e}", file=sys.stderr)
 
 ################################################################################
 # board / variant related functions
@@ -86,7 +151,10 @@ def _collect_variants(config_filename: str = "config.json") -> list[dict[str, st
             for build in cfg.get("builds", []):
                 variants.append({"board": board_path.name, "name": build["name"]})
         except Exception as e:
+            # 失败关闭（工单 51 / 审计 Q-04）：坏 config.json 必须中止——旧实现
+            # 打印 ERROR 后继续，all 模式下该板变体会从发布批次静默缺失。
             print(f"[ERROR] 解析 {cfg_path} 失败: {e}", file=sys.stderr)
+            sys.exit(1)
     return variants
 
 
@@ -168,13 +236,16 @@ def _board_type_exists(board_type: str) -> bool:
 # Compile implementation
 ################################################################################
 
-def release(board_type: str, config_filename: str = "config.json", *, filter_name: Optional[str] = None) -> None:
+def release(board_type: str, config_filename: str = "config.json", *,
+            filter_name: Optional[str] = None, skip_existing: bool = False) -> None:
     """Compile and package all/specified variants of the specified board_type
 
     Args:
         board_type: directory name under main/boards
         config_filename: config.json name (default: config.json)
         filter_name: if specified, only compile the build["name"] that matches
+        skip_existing: True = 已存在的发布包跳过（旧行为，需显式 --skip-existing）；
+            缺省 False = 重建并原子替换（工单 51：固定版本下旧包不再被当新发布）
     """
     cfg_path = _BOARDS_DIR / board_type / config_filename
     if not cfg_path.exists():
@@ -195,51 +266,64 @@ def release(board_type: str, config_filename: str = "config.json", *, filter_nam
             print(f"[ERROR] 未在 {board_type} 的 {config_filename} 中找到变体 {filter_name}", file=sys.stderr)
             sys.exit(1)
 
-    for build in builds:
-        name = build["name"]
-        if not name.startswith(board_type):
-            raise ValueError(f"build.name {name} 必须以 {board_type} 开头")
+    # 工单 51（审计 Q-04）：本机 sdkconfig 快照 + finally 还原——发布循环不再
+    # 污染开发配置（旧实现 set-target/追加直接改本机文件且跨变体累积）。
+    sdkconfig_snapshot = _snapshot_sdkconfig()
+    try:
+        for build in builds:
+            name = build["name"]
+            if not name.startswith(board_type):
+                raise ValueError(f"build.name {name} 必须以 {board_type} 开头")
 
-        output_path = Path("releases") / f"v{project_version}_{name}.zip"
-        if output_path.exists():
-            print(f"跳过 {name} 因为 {output_path} 已存在")
-            continue
+            output_path = Path("releases") / f"v{project_version}_{name}.zip"
+            if output_path.exists():
+                if skip_existing:
+                    print(f"跳过 {name} 因为 {output_path} 已存在（--skip-existing）")
+                    continue
+                print(f"{output_path} 已存在：重建并原子替换（缺省不再沿用旧包）")
 
-        # Process sdkconfig_append
-        board_type_config = _find_board_config(board_type)
-        sdkconfig_append = [f"{board_type_config}=y"]
-        sdkconfig_append.extend(build.get("sdkconfig_append", []))
-        sdkconfig_append = _apply_auto_selects(sdkconfig_append)
+            # Process sdkconfig_append
+            board_type_config = _find_board_config(board_type)
+            sdkconfig_append = [f"{board_type_config}=y"]
+            sdkconfig_append.extend(build.get("sdkconfig_append", []))
+            sdkconfig_append = _apply_auto_selects(sdkconfig_append)
 
-        print("-" * 80)
-        print(f"name: {name}")
-        print(f"target: {target}")
-        for item in sdkconfig_append:
-            print(f"sdkconfig_append: {item}")
+            print("-" * 80)
+            print(f"name: {name}")
+            print(f"target: {target}")
+            for item in sdkconfig_append:
+                print(f"sdkconfig_append: {item}")
 
-        os.environ.pop("IDF_TARGET", None)
+            os.environ.pop("IDF_TARGET", None)
 
-        # Call set-target
-        if os.system(f"idf.py set-target {target}") != 0:
-            print("set-target failed", file=sys.stderr)
-            sys.exit(1)
+            # 干净可追踪配置（工单 51）：删除本机 sdkconfig，set-target 从被跟踪的
+            # sdkconfig.defaults* 重新生成后再追加本变体行——多变体循环零串味、
+            # 发布产物只由 tracked 配置决定（可复现）。
+            Path("sdkconfig").unlink(missing_ok=True)
 
-        # Append sdkconfig
-        with Path("sdkconfig").open("a") as f:
-            f.write("\n")
-            f.write("# Append by release.py\n")
-            for append in sdkconfig_append:
-                f.write(f"{append}\n")
-        # Build with macro BOARD_NAME defined to name
-        if os.system(f"idf.py -DBOARD_NAME={name} -DBOARD_TYPE={board_type} build") != 0:
-            print("build failed")
-            sys.exit(1)
+            # Call set-target
+            if os.system(f"idf.py set-target {target}") != 0:
+                print("set-target failed", file=sys.stderr)
+                sys.exit(1)
 
-        # merge-bin
-        merge_bin()
+            # Append sdkconfig
+            with Path("sdkconfig").open("a") as f:
+                f.write("\n")
+                f.write("# Append by release.py\n")
+                for append in sdkconfig_append:
+                    f.write(f"{append}\n")
+            # Build with macro BOARD_NAME defined to name
+            if os.system(f"idf.py -DBOARD_NAME={name} -DBOARD_TYPE={board_type} build") != 0:
+                print("build failed")
+                sys.exit(1)
 
-        # Zip
-        zip_bin(name, project_version)
+            # merge-bin
+            merge_bin()
+
+            # Zip（原子替换 + 哈希清单）
+            zip_bin(name, project_version, config_path=cfg_path)
+    finally:
+        _restore_sdkconfig(sdkconfig_snapshot)
 
 ################################################################################
 # CLI entry
@@ -252,6 +336,8 @@ if __name__ == "__main__":
     parser.add_argument("--list-boards", action="store_true", help="列出所有支持的 board 及变体列表")
     parser.add_argument("--json", action="store_true", help="配合 --list-boards，JSON 格式输出")
     parser.add_argument("--name", help="指定变体名称，仅编译匹配的变体")
+    parser.add_argument("--skip-existing", action="store_true",
+                        help="已存在的发布包跳过重建（旧行为）；缺省为重建并原子替换（工单 51）")
 
     args = parser.parse_args()
 
@@ -273,7 +359,9 @@ if __name__ == "__main__":
             print("未能从 compile_commands.json 解析 board_type", file=sys.stderr)
             sys.exit(1)
         project_ver = get_project_version()
-        zip_bin(curr_board_type, project_ver)
+        curr_cfg = _BOARDS_DIR / curr_board_type / args.config
+        zip_bin(curr_board_type, project_ver,
+                config_path=curr_cfg if curr_cfg.exists() else None)
         sys.exit(0)
 
     # Compile mode
@@ -302,4 +390,6 @@ if __name__ == "__main__":
         if bt == board_type_input and not cfg_path.exists():
             print(f"开发板 {bt} 未定义 {args.config} 配置文件，跳过")
             sys.exit(0)
-        release(bt, config_filename=args.config, filter_name=name_filter if bt == board_type_input else None)
+        release(bt, config_filename=args.config,
+                filter_name=name_filter if bt == board_type_input else None,
+                skip_existing=args.skip_existing)

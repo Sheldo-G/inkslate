@@ -368,7 +368,9 @@ class FakeBroker:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--listen", default="0.0.0.0")
+    ap.add_argument("--listen", default="127.0.0.1",
+                    help="监听地址，缺省 %(default)s（工单 51：loopback——调试注入器"
+                         "不默认暴露局域网；真机联调需显式 --listen 0.0.0.0 并在设备侧可达）")
     ap.add_argument("--port", type=int, default=1883)
     ap.add_argument("--cycles", type=int, default=5, help="failed cycles before healthy mode")
     ap.add_argument("--mode", choices=["rst", "window-zero"], default="rst")
@@ -378,6 +380,15 @@ def main():
     ap.add_argument("--seconds", type=int, default=240, help="total broker lifetime")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+
+    # 显式警告（工单 51 / 审计 Q-04）：非 loopback 监听 = 局域网可达的无认证
+    # 明文注入器；无 TLS 时任何同网段主机都可连接并被注入伪造 broker 流量
+    if args.listen not in ("127.0.0.1", "localhost", "::1"):
+        warn = (f"[WARN] 监听 {args.listen}:{args.port} —— 非 loopback，局域网内任意主机可连；"
+                "本调试 broker 无认证")
+        if not args.tls_cert:
+            warn += "且无 TLS（明文 MQTT）。仅限受控测试网络使用"
+        print(warn, file=sys.stderr)
     try:
         FakeBroker(args).run()
     except KeyboardInterrupt:

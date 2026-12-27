@@ -8,6 +8,7 @@
 
 #include "ui/framework/app_context.h"
 #include "ui/framework/key_semantics.h"
+#include "ui/apps/battery_cache.h"  // 工单 51 延后项 1：电量 10s 缓存共享件
 
 namespace rlcd_ui {
 
@@ -120,14 +121,15 @@ public:
     const std::string& center_text() const { return center_cache_; }// 温湿度/自定义
     const std::string& right_text() const { return right_cache_; }  // 电池 % 文本
     int wifi_level() const { return wifi_level_rendered_; }         // 0=off 1=low 2=good（-1=未渲染）
-    int battery_percent() const { return battery_level_; }          // 0..100；负=未知
-    bool charging() const { return charging_; }
+    int battery_percent() const { return battery_cache_.level(); }  // 0..100；负=未知（-2 未采样）
+    bool charging() const { return battery_cache_.charging(); }
 
 private:
     void RefreshLeft();
     void RefreshCenter();
     void RefreshRight();
-    static void SetLabelIfChanged(lv_obj_t* label, const char* text, std::string* cache);
+    // "文本变化才写" = ui/apps/label_util.h SetLabelIfChanged（工单 51 延后项 2：
+    // 原本页 static 版与 home_page SetTextIfChanged 收敛为共享件，调用形态不变）
 
     AppContext ctx_;
 
@@ -157,10 +159,8 @@ private:
     int wifi_level_rendered_ = -1;  // 上次渲染的 WiFi 档位（避免每帧重设 src）
     int batt_icon_rendered_ = -1;   // 上次渲染的电池图标档位
 
-    // 电量 10s 采样缓存（BatteryProvider 契约：含采样开销，低频调用；menu/music 同款）
-    int battery_level_ = -2;  // -2 = 尚未采样（-1 是"电量未知"合法值）
-    bool charging_ = false;
-    uint32_t last_battery_ms_ = 0;
+    // 电量 10s 采样缓存（工单 51 延后项 1：三份同款拷贝收敛为共享件）
+    BatteryCache battery_cache_;
 };
 
 }  // namespace rlcd_ui

@@ -508,6 +508,22 @@ constexpr int kBayer4[4][4] = {
     {3, 11, 1, 9},
     {15, 7, 13, 5},
 };
+
+// 夜半球像素点状化判定（工单 51 延后项 5：ComposeNightPixel 与 ComposeNightMap
+// 内层判定段结构去重——两者仅剩 level 来源差异：逐像素三角 vs 行/列预计算，
+// 整形判定单一来源，渲染逐位一致由既有 TestWorldClockNightDitherCompose /
+// TestWorldClockComposeNightMap 断言守门）。
+// level==0（白天）由调用方直接返回 base 不进本函数；坐标负值经 & 3 落 0..3
+// （补码语义，确定性）。
+inline uint16_t DitherNightPixel(int x, int y, uint16_t base_pixel, int level) {
+    const double t = (kBayer4[y & 3][x & 3] + 0.5) / 16.0;
+    if (base_pixel >= 0x8000) {
+        // 陆地白 → 点状化：晨昏保留 10/16、夜 4/16（阈值 < n/16 ⇔ Bayer 值 < n）
+        return (t < (level == 1 ? kDitherLandCivil : kDitherLandNight)) ? 0xFFFF : 0x0000;
+    }
+    // 海洋黑 → 晨昏/夜加 1/16 稀疏白点（海洋区昼夜可辨，晨昏线全域清晰）
+    return (t < kDitherOcean) ? 0xFFFF : 0x0000;
+}
 }  // namespace
 
 DayNightState ComputeDayNight(int64_t unix_seconds) {
@@ -549,15 +565,7 @@ uint16_t ComposeNightPixel(int x, int y, uint16_t base_pixel,
     if (level == 0) {
         return base_pixel;  // 白天：原样
     }
-    const int xi = x & 3;
-    const int yi = y & 3;  // 负坐标经 & 3 落 0..3（补码语义，确定性）
-    const double t = (kBayer4[yi][xi] + 0.5) / 16.0;
-    if (base_pixel >= 0x8000) {
-        // 陆地白 → 点状化：晨昏保留 10/16、夜 4/16（阈值 < n/16 ⇔ Bayer 值 < n）
-        return (t < (level == 1 ? kDitherLandCivil : kDitherLandNight)) ? 0xFFFF : 0x0000;
-    }
-    // 海洋黑 → 晨昏/夜加 1/16 稀疏白点（海洋区昼夜可辨，晨昏线全域清晰）
-    return (t < kDitherOcean) ? 0xFFFF : 0x0000;
+    return DitherNightPixel(x, y, base_pixel, level);
 }
 
 void ComposeNightMap(const DayNightState& state, const uint8_t* base_rgb565,
@@ -586,7 +594,6 @@ void ComposeNightMap(const DayNightState& state, const uint8_t* base_rgb565,
         const double b_row = std::cos(phi) * cos_dec;
         const uint8_t* src = base_rgb565 + static_cast<size_t>(y) * kMapWidth * 2;
         uint8_t* dst = out_rgb565 + static_cast<size_t>(y) * out_stride_bytes;
-        const int yi = y & 3;
         for (int x = 0; x < kMapWidth; ++x) {
             const uint16_t base_px =
                 static_cast<uint16_t>(src[x * 2] | (src[x * 2 + 1] << 8));
@@ -601,14 +608,7 @@ void ComposeNightMap(const DayNightState& state, const uint8_t* base_rgb565,
             }
             uint16_t v = base_px;
             if (level != 0) {
-                const double t = (kBayer4[yi][x & 3] + 0.5) / 16.0;
-                if (base_px >= 0x8000) {
-                    v = (t < (level == 1 ? kDitherLandCivil : kDitherLandNight))
-                            ? 0xFFFF
-                            : 0x0000;
-                } else {
-                    v = (t < kDitherOcean) ? 0xFFFF : 0x0000;
-                }
+                v = DitherNightPixel(x, y, base_px, level);  // 工单 51 延后项 5：判定段同源
             }
             dst[x * 2] = static_cast<uint8_t>(v & 0xFF);
             dst[x * 2 + 1] = static_cast<uint8_t>(v >> 8);

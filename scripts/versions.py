@@ -162,7 +162,16 @@ def extract_zip(zip_path, extract_path):
     if not os.path.exists(extract_path):
         os.makedirs(extract_path)
     print(f"Extracting {zip_path} to {extract_path}")
+    # Zip Slip 防护（工单 51 / 审计 Q-04）：extractall 前逐成员校验——绝对路径、
+    # 盘符、".." 规范化后落到目标目录之外的成员一律拒绝（下载来源的 zip 不可信，
+    # 恶意成员可覆写目标目录外任意可写文件）。
+    dest_root = os.path.realpath(extract_path)
     with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+        for member in zip_ref.infolist():
+            target = os.path.realpath(os.path.join(dest_root, member.filename))
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise ValueError(
+                    f"Unsafe path in zip (Zip Slip blocked): {member.filename!r}")
         zip_ref.extractall(extract_path)
 
 def upload_dir_to_oss(source_dir, target_dir):

@@ -68,6 +68,10 @@ ALLOW_FRAMEWORK_HEADERS = {
     "ui/framework/chat_flow_policy.h",
     "ui/apps/hello_page.h",
     "ui/apps/list_demo_page.h",
+    # 电量 10s 采样缓存共享件（工单 51 延后项 1：page_chrome/home/menu 三拷贝收敛）
+    "ui/apps/battery_cache.h",
+    # LVGL 标签/行样式共享小件（工单 51 延后项 2：SetLabelIfChanged/SetRowInverted）
+    "ui/apps/label_util.h",
     "ui/apps/menu_model.h",
     "ui/apps/menu_page.h",
     "ui/apps/music_model.h",

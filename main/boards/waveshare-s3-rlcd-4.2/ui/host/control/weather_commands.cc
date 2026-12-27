@@ -178,7 +178,10 @@ void RegisterWeatherMcpTools() {
                 return std::string("缺少参数：city");
             }
             std::string result = HandleWeatherCity(city);
-            ESP_LOGI(TAG, "MCP self.weather.set_city('%s') -> %s", city.c_str(), result.c_str());
+            // 工单 51（审计 P2 日志隐私）：城市名（位置信息）只记长度
+            ESP_LOGI(TAG, "MCP self.weather.set_city(len=%u) -> %u chars",
+                     static_cast<unsigned>(city.size()),
+                     static_cast<unsigned>(result.size()));
             return result;
         });
 
@@ -207,7 +210,8 @@ void RegisterWeatherMcpTools() {
                 return std::string("天气写入失败：请检查 city/text/temp 是否为空");
             }
 
-            ESP_LOGI(TAG, "AI写入天气成功: %s %s %s°C", city.c_str(), text.c_str(), temp.c_str());
+            // 工单 51（审计 P2 日志隐私）：城市名（位置信息）不进串口日志
+            ESP_LOGI(TAG, "AI写入天气成功: %s %s°C", text.c_str(), temp.c_str());
             return std::string("天气已更新：") + city + " " + text + " " + temp + "°C";
         });
 }

@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "sdcard_manager.h"             // SD I/O 租约（工单 51：录音期与重挂载互斥）
 #include "ui/apps/recorder_model.h"  // WAV 头/序号/守卫/格式化（宿主可测纯逻辑，契约唯一实现）
 
 // 录音机业务内核（工单 16，单例；对位 PomodoroManager 的角色）。
@@ -142,6 +144,9 @@ private:
 
     // 录音文件（writer 任务独占访问；startRecording 打开写占位头后移交）
     FILE* rec_file_ = nullptr;
+    // SD I/O 租约（工单 51 / 审计 D-04）：startRecording 取得（fopen 前），
+    // FinalizeInTask fclose 后释放；startRecording 中途失败路径即取即还。
+    std::unique_ptr<SdcardManager::IoLease> rec_lease_;
     std::string rec_path_;
     std::string rec_name_;
     uint32_t space_check_accum_ = 0;        // writer 任务私有的空间复查计数

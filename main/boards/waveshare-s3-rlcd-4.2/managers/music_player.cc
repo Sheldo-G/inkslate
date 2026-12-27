@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <memory>  // 工单 51：SD I/O 租约 unique_ptr 守卫
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -274,6 +275,10 @@ void MusicPlayer::PlayTask(void* arg) {
     rlcd_media::PcmRateConverter rate_cvt;
 
     FILE* fp = nullptr;
+    // SD I/O 租约（工单 51 / 审计 D-04）：fp 持有期间与 SD 重挂载互斥。
+    // 打开曲目前 acquire，close_track() 成对释放（任务退出 vTaskDeleteWithCaps
+    // 不回栈，故释放点必须在 close_track 而非依赖 unique_ptr 析构）。
+    std::unique_ptr<SdcardManager::IoLease> sd_lease;
     std::string open_path;
     uint32_t open_gen = 0;
     bool open_gen_valid = false;
@@ -292,6 +297,7 @@ void MusicPlayer::PlayTask(void* arg) {
             fclose(fp);
             fp = nullptr;
         }
+        sd_lease.reset();  // 租约随文件关闭成对释放（工单 51）
         open_path.clear();
         open_gen_valid = false;
         if (decoder != nullptr) {
@@ -368,9 +374,19 @@ void MusicPlayer::PlayTask(void* arg) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
+            // 工单 51：打开 SD 文件前先取 I/O 租约——重挂载进行中则本轮推迟
+            // （换曲窗口极短，用户无感；重挂载结束后下轮正常打开）
+            sd_lease = std::make_unique<SdcardManager::IoLease>();
+            if (!sd_lease->ok()) {
+                sd_lease.reset();
+                ESP_LOGW(TAG, "SD 卡重挂载进行中，推迟打开曲目: %s", path.c_str());
+                vTaskDelay(pdMS_TO_TICKS(300));
+                continue;
+            }
             fp = fopen(path.c_str(), "rb");
             if (fp == nullptr) {
                 ESP_LOGE(TAG, "无法打开曲目: %s（跳到下一曲）", path.c_str());
+                sd_lease.reset();  // 无文件可持：租约即还
                 std::lock_guard<std::mutex> lock(self->mutex_);
                 self->engine_.OnTrackEnded();  // 打不开按曲终决策走（next/loop 跳过坏文件）
                 continue;

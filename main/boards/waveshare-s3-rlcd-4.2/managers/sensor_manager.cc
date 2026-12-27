@@ -1,5 +1,6 @@
 #include "sensor_manager.h"
 #include "../secret_config.h"
+#include "time_sync.h"         // TimegmUtc（RTC 固定 UTC 存储的还原侧，工单 51）
 #include "timezone_config.h"  // 时区 NVS 优先应用（工单 07）
 #include "esp_log.h"
 #include <freertos/FreeRTOS.h>  // pdMS_TO_TICKS / vTaskDelay（原经 esp_sntp.h 传递引入，
@@ -37,28 +38,28 @@ void SensorManager::init(i2c_master_bus_handle_t bus_handle) {
 
     initSHTC3();
     initRTC();
-    
-    // 先设置时区！必须在任何 mktime/localtime 之前。
-    // 注意：RTC 存的是编译期默认时区（TIMEZONE_STRING）下的本地时间，mktime 还原
-    // epoch 必须用同一时区解释；还原完成后再切到用户设置时区（见下方 ApplyTimezoneEnv）。
-    setenv("TZ", TIMEZONE_STRING, 1);
-    tzset();
-    ESP_LOGI(TAG, "时区已设置: %s", TIMEZONE_STRING);
-    
-    // 启动时从硬件 RTC 恢复系统时间
-    // 这样即使没有网络，系统也能显示上次同步的时间
-    // 注意：RTC 存的是本地时间（CST+8），mktime 会根据已设置的时区转成 epoch
-    struct tm ti;
-    getRtcTime(&ti);
-    time_t t = mktime(&ti);
-    if (t > 1700000000) { // 检查 RTC 是否有有效时间（2023年以后）
-        struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-        settimeofday(&tv, NULL);
-        ESP_LOGI(TAG, "从 RTC 恢复时间成功");
+
+    // 启动时从硬件 RTC 恢复系统时间（即使没有网络，也能显示上次同步的时间）。
+    // 工单 51：RTC 固定存 UTC——还原用 time_sync::TimegmUtc（与写入侧 gmtime_r
+    // 对称，timegm 设备 newlib 不提供），与 TZ 无关，不再需要"先设编译期默认
+    // 时区再 mktime"的旧两步（旧方案在用户时区≠默认时区时重启偏移，审计 D-04）。
+    // 读取失败（I2C 故障）不应用未初始化 tm，直接跳过恢复等待 NTP。
+    struct tm ti = {};
+    if (getRtcTime(&ti)) {
+        time_t t = rlcd_board::time_sync::TimegmUtc(ti);
+        if (t > 1700000000) {  // 检查 RTC 是否有有效时间（2023年以后）
+            struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+            settimeofday(&tv, NULL);
+            ESP_LOGI(TAG, "从 RTC 恢复时间成功（UTC 存储）");
+        } else {
+            ESP_LOGW(TAG, "RTC 时间无效（epoch %ld），跳过恢复，等待 NTP 同步", (long)t);
+        }
+    } else {
+        ESP_LOGW(TAG, "RTC 读取失败（I2C），跳过时间恢复，等待 NTP 同步");
     }
 
-    // RTC epoch 还原完成后切到用户时区（NVS ui/timezone 优先，工单 07；
-    // 未设置时回退 TIMEZONE_STRING，行为与改造前一致）
+    // 应用用户时区（NVS ui/timezone 优先，工单 07；未设置时回退编译期默认
+    // TIMEZONE_STRING，行为与改造前一致）
     rlcd_board::ApplyTimezoneEnv();
     
     initialized_ = true;
@@ -103,19 +104,21 @@ SensorData SensorManager::getTempHumidity() {
 static uint8_t bcd2dec(uint8_t val) { return (val >> 4) * 10 + (val & 0x0f); }
 static uint8_t dec2bcd(uint8_t val) { return ((val / 10) << 4) + (val % 10); }
 
-void SensorManager::getRtcTime(struct tm *timeinfo) {
-    if (!pcf85063_handle_) return;
+bool SensorManager::getRtcTime(struct tm *timeinfo) {
+    if (!pcf85063_handle_) return false;
     uint8_t buf[7];
     uint8_t reg = 0x04;
-    if (i2c_master_transmit_receive(pcf85063_handle_, &reg, 1, buf, 7, pdMS_TO_TICKS(100)) == ESP_OK) {
-        timeinfo->tm_sec  = bcd2dec(buf[0] & 0x7F);
-        timeinfo->tm_min  = bcd2dec(buf[1] & 0x7F);
-        timeinfo->tm_hour = bcd2dec(buf[2] & 0x3F);
-        timeinfo->tm_mday = bcd2dec(buf[3] & 0x3F);
-        timeinfo->tm_wday = bcd2dec(buf[4] & 0x07);
-        timeinfo->tm_mon  = bcd2dec(buf[5] & 0x1F) - 1;
-        timeinfo->tm_year = bcd2dec(buf[6]) + 100;
+    if (i2c_master_transmit_receive(pcf85063_handle_, &reg, 1, buf, 7, pdMS_TO_TICKS(100)) != ESP_OK) {
+        return false;  // 工单 51：I2C 失败回报 false，调用方不得应用出参
     }
+    timeinfo->tm_sec  = bcd2dec(buf[0] & 0x7F);
+    timeinfo->tm_min  = bcd2dec(buf[1] & 0x7F);
+    timeinfo->tm_hour = bcd2dec(buf[2] & 0x3F);
+    timeinfo->tm_mday = bcd2dec(buf[3] & 0x3F);
+    timeinfo->tm_wday = bcd2dec(buf[4] & 0x07);
+    timeinfo->tm_mon  = bcd2dec(buf[5] & 0x1F) - 1;
+    timeinfo->tm_year = bcd2dec(buf[6]) + 100;
+    return true;
 }
 
 void SensorManager::setRtcTime(struct tm *timeinfo) {

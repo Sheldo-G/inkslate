@@ -10,6 +10,7 @@
 
 #include "ui/apps/home_combination.h"
 #include "ui/apps/home_model.h"
+#include "ui/apps/battery_cache.h"    // 工单 51 延后项 1：电量 10s 缓存共享件
 #include "ui/apps/page_chrome.h"
 #include "ui/apps/page_tick_timer.h"
 #include "ui/apps/pomodoro_model.h"   // PomodoroSource（b2 番茄钟运行态）
@@ -201,9 +202,7 @@ private:
     int64_t last_minute_stamp_ = -1;       // 绝对分钟戳（工单 10 决策 7 纪律）
     int weather_icon_rendered_ = -1;       // 天气图标档位（变化才换 src）
     std::string status_row_sig_;           // 状态行签名（id:variant:text 串联）
-    int battery_level_ = -2;               // -2 = 尚未采样（PageChrome 同款）
-    bool charging_ = false;
-    uint32_t last_battery_ms_ = 0;
+    BatteryCache battery_cache_;           // 电量 10s 缓存（工单 51 延后项 1 共享件）
     std::string hint_cache_;               // 当前提示行（两态切换判据）
 };
 

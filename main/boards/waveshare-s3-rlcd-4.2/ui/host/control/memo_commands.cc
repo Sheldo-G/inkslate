@@ -149,7 +149,11 @@ void RegisterMemoMcpTools() {
                 content = "";
             }
             std::string result = HandleMemoAdd(content);
-            ESP_LOGI(TAG, "MCP self.memo.add('%s') -> %s", content.c_str(), result.c_str());
+            // 工单 51（审计 P2 日志隐私）：正文/结果文本只记长度——串口日志留存
+            // 不再保留备忘个人内容（result 含正文回显，一并遮蔽）
+            ESP_LOGI(TAG, "MCP self.memo.add(len=%u) -> %u chars",
+                     static_cast<unsigned>(content.size()),
+                     static_cast<unsigned>(result.size()));
             return result;
         });
 
@@ -177,7 +181,9 @@ void RegisterMemoMcpTools() {
             int index = 0;
             try { index = properties["index"].value<int>(); } catch (...) { index = 0; }
             std::string result = HandleMemoDone(std::to_string(index));
-            ESP_LOGI(TAG, "MCP self.memo.done(%d) -> %s", index, result.c_str());
+            // 工单 51（审计 P2 日志隐私）：结果文本含条目正文回显，只记长度
+            ESP_LOGI(TAG, "MCP self.memo.done(%d) -> %u chars", index,
+                     static_cast<unsigned>(result.size()));
             return result;
         });
 

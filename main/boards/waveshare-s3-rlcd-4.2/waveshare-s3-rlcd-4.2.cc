@@ -342,76 +342,105 @@ private:
         display_->StartDataUpdateTask();
     }
 
-    uint16_t BatterygetVoltage(void) {
-        // 工单 35 round5：ADC 懒初始化+读取全程串行化。DataUpdateTask 首循环与
-        // 主菜单状态栏首刷（UI 线程）会在开机 ~4s 窗口并发进入本函数：无锁时
-        // 两任务对同一 function-static handle 并发 adc_oneshot_new_unit/
-        // curve-fitting cali/read → 真机实测挂死（menu Build 卡 statusbar 段）。
+    // 电池 ADC 懒初始化 + 单次读取（返回 true 才写出有效 *mv）。
+    // 工单 35 round5：全程互斥串行化。DataUpdateTask 首循环与主菜单状态栏首刷
+    // （UI 线程）会在开机 ~4s 窗口并发进入：无锁时两任务对同一 function-static
+    // handle 并发 adc_oneshot_new_unit/curve-fitting cali/read → 真机实测挂死
+    // （menu Build 卡 statusbar 段）。
+    // 工单 51（审计 D-04）：每步错误检查——初始化期任一步失败即释放已取得资源
+    // 并永久置败（旧实现校准失败时每次调用重复 new_unit 泄漏资源）；读取期
+    // 任一步失败返回 false，无效读数不再以 0 进 EMA（假低电量根因）。
+    bool BatteryReadVoltageMv(int* mv) {
         static std::mutex adc_mtx;
         std::lock_guard<std::mutex> adc_lk(adc_mtx);
         static bool initialized = false;
-        static adc_oneshot_unit_handle_t adc_handle;
+        static bool init_failed = false;
+        static adc_oneshot_unit_handle_t adc_handle = NULL;
         static adc_cali_handle_t cali_handle = NULL;
-        if (!initialized) {
+        if (!initialized && !init_failed) {
             adc_oneshot_unit_init_cfg_t init_config = {
                 .unit_id = ADC_UNIT_1,
             };
-            adc_oneshot_new_unit(&init_config, &adc_handle);
-    
-            adc_oneshot_chan_cfg_t ch_config = {
-                .atten = ADC_ATTEN_DB_12,
-                .bitwidth = ADC_BITWIDTH_12,
-            };
-            adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_3, &ch_config);
-    
-            adc_cali_curve_fitting_config_t cali_config = {
-                .unit_id = ADC_UNIT_1,
-                .atten = ADC_ATTEN_DB_12,
-                .bitwidth = ADC_BITWIDTH_12,
-            };
-            if (adc_cali_create_scheme_curve_fitting(&cali_config, &cali_handle) == ESP_OK) {
+            esp_err_t err = adc_oneshot_new_unit(&init_config, &adc_handle);
+            if (err == ESP_OK) {
+                adc_oneshot_chan_cfg_t ch_config = {
+                    .atten = ADC_ATTEN_DB_12,
+                    .bitwidth = ADC_BITWIDTH_12,
+                };
+                err = adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_3, &ch_config);
+            }
+            if (err == ESP_OK) {
+                adc_cali_curve_fitting_config_t cali_config = {
+                    .unit_id = ADC_UNIT_1,
+                    .atten = ADC_ATTEN_DB_12,
+                    .bitwidth = ADC_BITWIDTH_12,
+                };
+                err = adc_cali_create_scheme_curve_fitting(&cali_config, &cali_handle);
+            }
+            if (err == ESP_OK) {
                 initialized = true;
+            } else {
+                ESP_LOGE(TAG, "电池 ADC 初始化失败: %s（不再重试）", esp_err_to_name(err));
+                if (cali_handle != NULL) {
+                    adc_cali_delete_scheme_curve_fitting(cali_handle);
+                    cali_handle = NULL;
+                }
+                if (adc_handle != NULL) {
+                    adc_oneshot_del_unit(adc_handle);
+                    adc_handle = NULL;
+                }
+                init_failed = true;
             }
         }
-
-        if (initialized) {
-            int raw_value = 0;
-            int raw_voltage = 0;
-            int voltage = 0;
-            adc_oneshot_read(adc_handle, ADC_CHANNEL_3, &raw_value);
-            adc_cali_raw_to_voltage(cali_handle, raw_value, &raw_voltage);
-            voltage = raw_voltage * 3;  // 分压电阻比例
-            return (uint16_t)voltage;
+        if (!initialized) {
+            return false;
         }
-        return 0;
+        int raw_value = 0;
+        int raw_voltage = 0;
+        if (adc_oneshot_read(adc_handle, ADC_CHANNEL_3, &raw_value) != ESP_OK) {
+            return false;
+        }
+        if (adc_cali_raw_to_voltage(cali_handle, raw_value, &raw_voltage) != ESP_OK) {
+            return false;
+        }
+        *mv = raw_voltage * 3;  // 分压电阻比例
+        return true;
     }
 
     uint8_t BatterygetPercent() {
         // 静态变量用于指数移动平均（EMA）滤波，消除 ADC 噪声导致的电量漂移
         static float ema_voltage = 0.0f;    // 平滑后的电压值
         static bool ema_initialized = false;
+        static int last_percent = 0;        // 工单 51：采样全失败期间保持上次值
         const float alpha = 0.1f;           // 平滑系数：越小越平滑（0.1 ≈ 约 10 次采样才能跟上真实变化）
 
-        // 采样 10 次取平均（减少瞬时噪声）
-        int voltage = 0;
+        // 采样 10 次，仅对有效读数取平均（减少瞬时噪声；失败读数不进平均）
+        long sum = 0;
+        int valid_count = 0;
         for (uint8_t i = 0; i < 10; i++) {
-            voltage += BatterygetVoltage();
+            int mv = 0;
+            if (BatteryReadVoltageMv(&mv)) {
+                sum += mv;
+                ++valid_count;
+            }
         }
-        voltage /= 10;
+        if (valid_count > 0) {
+            const int voltage = static_cast<int>(sum / valid_count);
+            // EMA 滤波：new_value = alpha * 当前值 + (1-alpha) * 历史值
+            if (!ema_initialized) {
+                ema_voltage = (float)voltage;
+                ema_initialized = true;
+            } else {
+                ema_voltage = alpha * (float)voltage + (1.0f - alpha) * ema_voltage;
+            }
 
-        // EMA 滤波：new_value = alpha * 当前值 + (1-alpha) * 历史值
-        if (!ema_initialized) {
-            ema_voltage = (float)voltage;
-            ema_initialized = true;
-        } else {
-            ema_voltage = alpha * (float)voltage + (1.0f - alpha) * ema_voltage;
+            int smoothed = (int)(ema_voltage + 0.5f);  // 四舍五入
+            // 电压→百分比映射（抛物线拟合）
+            int percent = (-1 * smoothed * smoothed + 9016 * smoothed - 19189000) / 10000;
+            percent = (percent > 100) ? 100 : (percent < 0) ? 0 : percent;
+            last_percent = percent;
         }
-
-        int smoothed = (int)(ema_voltage + 0.5f);  // 四舍五入
-        // 电压→百分比映射（抛物线拟合）
-        int percent = (-1 * smoothed * smoothed + 9016 * smoothed - 19189000) / 10000;
-        percent = (percent > 100) ? 100 : (percent < 0) ? 0 : percent;
-        return (uint8_t)percent;
+        return (uint8_t)last_percent;
     }
 
 public:

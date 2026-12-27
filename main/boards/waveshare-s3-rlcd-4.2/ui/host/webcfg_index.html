@@ -40,7 +40,9 @@ ul.saved .rm { color:var(--bad); background:none; border:none; padding:2px 6px; 
 </head>
 <body>
 <h1>RLCD 设备配置</h1>
-<p class="sub">Waveshare ESP32-S3-RLCD-4.2 · 仅局域网 · 10 分钟无操作自动关闭（<span id="count">--:--</span>）</p>
+<p class="sub">Waveshare ESP32-S3-RLCD-4.2 · 仅局域网 · 扫码持证 · 10 分钟无操作自动关闭（<span id="count">--:--</span>）</p>
+
+<div id="denied" class="warn" style="display:none"></div>
 
 <div class="card">
   <h2>设备状态</h2>
@@ -121,19 +123,25 @@ ul.saved .rm { color:var(--bad); background:none; border:none; padding:2px 6px; 
   <div class="row">
     <label>API Key</label>
     <input type="text" id="wx_key" placeholder="dev.qweather.com 申请的 Key" autocomplete="off">
-    <button class="pri" onclick="saveText('weather.api_key',$('wx_key').value)">保存</button>
+    <button class="pri" onclick="saveKey()">保存</button>
+    <button class="dan" onclick="clearKey()">清除</button>
   </div>
+  <p class="hint" id="wx_key_state">设备侧状态：加载中…</p>
   <div class="row">
     <label>API Host</label>
     <input type="text" id="wx_host" placeholder="xxx.re.qweatherapi.com" autocomplete="off">
-    <button class="pri" onclick="saveText('weather.api_host',$('wx_host').value)">保存</button>
+    <button class="pri" onclick="saveHost()">保存</button>
   </div>
   <div class="row">
     <label>城市</label>
     <input type="text" id="wx_city" placeholder="如：苏州">
     <button class="pri" onclick="saveText('weather.city',$('wx_city').value)">保存</button>
   </div>
-  <p class="hint">写入 NVS weather.api_key / weather.api_host / weather.city，天气 App 使用同名配置。</p>
+  <p class="hint">写入 NVS weather.api_key / weather.api_host / weather.city，天气 App 使用同名配置。<br>
+  <b>Key 只写不读</b>：设备只回传掩码形（前 4 位 + ***）与"已配置"布尔，原值不出设备；输入框留空 = 不修改，删除请点「清除」。<br>
+  <b>Host 白名单</b>：仅接受和风官方域名 <code>*.qweatherapi.com</code>（控制台-设置里的专用 API Host）与
+  <code>*.qweather.com</code>（api/devapi/geoapi，官方 2026 起逐步停服）；其它域名（含自建/自签 TLS 域名）一律拒绝——
+  防止把 API Key 发到非官方服务器。页面校验 + 设备执行双闸。</p>
 </div>
 
 <div class="card">
@@ -210,6 +218,23 @@ ul.saved .rm { color:var(--bad); background:none; border:none; padding:2px 6px; 
 const $ = id => document.getElementById(id);
 let idleLeft = 0, idleTimer = null;
 
+// ---- 会话令牌（工单 60）----
+// 设备每次开启 Web 配置生成随机 token 并嵌进屏幕二维码（?t=…）：扫码即自动持证，
+// 零输入成本。所有 /api/* 请求都必须带上它，否则设备回 403（静态页本身可开，
+// 但读不到、改不了任何配置）。令牌生命周期 = 服务窗口：10 分钟无请求自动关闭或
+// 手动关闭即失效，重开换新令牌 → 旧页面失效需重新扫码。
+// 跨源简单 POST 拿不到令牌（不在 URL 里、不在 cookie 里）→ CSRF 顺带消解，
+// 因此设备侧不再叠 Origin/Referer/Content-Type 强制栈（落档 ADR-0002）。
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+
+function showDenied(msg) {
+  const el = $("denied");
+  el.textContent = "⚠ " + msg;
+  el.style.display = "";
+  idleLeft = 0;
+  renderCount();
+}
+
 function toast(msg, ok) {
   const t = $("toast");
   t.textContent = (ok === false ? "✗ " : ok === true ? "✓ " : "") + msg;
@@ -240,7 +265,26 @@ async function api(path, method, body) {
     opt.headers = { "Content-Type": "application/json" };
     opt.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opt);
+  // 令牌透传：GET/POST 一律走 query 参数（设备闸门只认 ?t=，请求体契约零改动）
+  const url = TOKEN ? path + (path.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(TOKEN)
+                    : path;
+  let res;
+  try {
+    res = await fetch(url, opt);
+  } catch (e) {
+    showDenied("无法连接设备（服务可能已自动关闭或 IP 变化）：" + e.message);
+    return { ok: false, message: "无法连接设备", denied: true };
+  }
+  if (res.status === 403) {
+    let msg = "会话令牌缺失或无效：请扫描设备屏幕上的二维码重新打开本页" +
+              "（令牌随服务窗口失效，10 分钟无请求或关闭服务后需重新扫码）";
+    try {
+      const e = await res.json();
+      if (e && e.message) msg = e.message;
+    } catch (ignore) { /* 403 响应体非 JSON 时用默认文案 */ }
+    showDenied(msg);
+    return { ok: false, message: msg, denied: true };
+  }
   const data = await res.json();
   if (typeof data.idle_remaining_s === "number") syncIdle(data.idle_remaining_s);
   else syncIdle(600);  // 写操作成功也视为一次请求（服务端已刷新计时）
@@ -250,6 +294,7 @@ async function api(path, method, body) {
 async function loadAll() {
   try {
     const d = await api("/api/config");
+    if (d.denied) return;  // 403/连接失败：横幅已说明原因，不用空数据覆盖界面
     // 基本设置
     const s = d.settings || {};
     $("volume").value = s.volume || 0;      $("volumeV").textContent = s.volume || "0";
@@ -257,9 +302,17 @@ async function loadAll() {
     $("menu_layout").value = s.menu_layout || "slide";
     $("hour_format").value = s.hour_format || "24";
     fillTz(s.timezone || "CST-8");
-    // 文本配置
+    // 文本配置（工单 60：秘密类只有掩码形 —— 输入框恒留空 = 不修改）
     const x = d.text || {};
-    $("wx_key").value = x["weather.api_key"] || "";
+    const sec = (d.secrets || {})["weather.api_key"] || {};
+    keyMasked = sec.masked || "";
+    $("wx_key").value = "";
+    $("wx_key").placeholder = sec.configured
+      ? "已配置 " + keyMasked + "（留空 = 不修改）"
+      : "dev.qweather.com 申请的 Key";
+    $("wx_key_state").textContent = "设备侧状态：" + (sec.configured
+      ? "已配置 " + keyMasked + "（原值不出设备，只回传掩码）"
+      : "未配置（天气回退固件出厂默认；填 Key 后生效）");
     $("wx_host").value = x["weather.api_host"] || "";
     $("wx_city").value = x["weather.city"] || "";
     $("c1").value = x["clock.city1"] || "";
@@ -320,6 +373,49 @@ async function saveSetting(key, value) {
 async function saveText(key, value) {
   const d = await api("/api/text", "POST", { key, value });
   toast(d.message || (d.ok ? "已保存" : "保存失败"), d.ok);
+  return d;
+}
+
+// ---- 天气 API Key（工单 60：只写不读，掩码态显示）----
+let keyMasked = "";  // GET 回传的掩码形（"abcd***"；"" = 未配置）
+
+async function saveKey() {
+  const v = $("wx_key").value.trim();
+  if (!v) return toast("留空 = 不修改。要删除已存 Key 请点「清除」", false);
+  if (/\*\*\*$/.test(v)) {
+    return toast("这是设备回传的掩码形（只有前 4 位），请粘贴完整的新 Key", false);
+  }
+  const d = await saveText("weather.api_key", v);
+  if (d.ok) { $("wx_key").value = ""; loadAll(); }  // 立即回到掩码态（不回显新值）
+}
+
+async function clearKey() {
+  if (!confirm("确认清除设备上已保存的和风 API Key？\n清除后天气回退固件出厂默认（未配置则显示引导页）。")) return;
+  const d = await api("/api/text", "POST", { key: "weather.api_key", value: "" });
+  toast(d.message || (d.ok ? "已清除" : "清除失败"), d.ok);
+  if (d.ok) { $("wx_key").value = ""; loadAll(); }
+}
+
+// ---- 天气 API Host（工单 60：官方域白名单，页面校验 = 第一道，设备执行 = 第二道）----
+// 归一化与判据镜像设备侧 NormalizeWeatherHost / IsOfficialWeatherHost
+//（ui/apps/weather_model.cc，后缀来源见该文件注释）。
+const HOST_ALLOWED = /(^|\.)qweatherapi\.com$|(^|\.)qweather\.com$/i;
+
+function normalizeHost(raw) {
+  return String(raw || "").trim().toLowerCase()
+    .replace(/^(https?:)?\/\//, "")
+    .split(/[\/?#]/)[0]
+    .replace(/\.+$/, "");
+}
+
+async function saveHost() {
+  const raw = $("wx_host").value;
+  const h = normalizeHost(raw);
+  if (h && !HOST_ALLOWED.test(h)) {
+    return toast("非和风官方域名，已拒绝：" + h + "（仅 *.qweatherapi.com / *.qweather.com）", false);
+  }
+  const d = await saveText("weather.api_host", raw);
+  if (d.ok) loadAll();  // 回读设备归一化后的落盘值
 }
 
 async function saveWifi() {
@@ -431,6 +527,10 @@ async function reboot() {
   const n = new Date();
   $("cal_date").value = n.getFullYear() + "-" + String(n.getMonth() + 1).padStart(2, "0") + "-" + String(n.getDate()).padStart(2, "0");
 })();
+if (!TOKEN) {
+  showDenied("未携带会话令牌：本页只能看界面，读写配置的请求会被设备拒绝（403）。" +
+             "请扫描设备屏幕上的二维码打开本页 —— 扫码即自动持证。");
+}
 loadAll();
 memoReload();
 </script>

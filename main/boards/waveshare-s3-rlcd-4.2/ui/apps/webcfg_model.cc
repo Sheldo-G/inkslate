@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "ui/apps/settings_model.h"  // 值类 key 分类的单一事实来源（同一校验路径）
+#include "ui/apps/weather_model.h"   // 工单 60 S-06：和风 host 官方域白名单（写入闸）
 
 namespace rlcd_ui {
 namespace {
@@ -34,15 +35,28 @@ std::string Trim(const std::string& s) {
 // "weather.apihost"（15）。消费方一律经 WebConfigModel::Get/SetTextValue
 // 以 web_key 访问，物理 key 不外泄。
 const WebConfigModel::TextKey kTextKeys[] = {
-    {"weather.api_key", "ui", "weather.api_key", 64},
-    {"weather.api_host", "ui", "weather.apihost", 128},
-    {"weather.city", "ui", "weather.city", 64},
-    {"clock.city1", "ui", "clock.city1", 64},
-    {"clock.city2", "ui", "clock.city2", 64},
-    {"clock.city3", "ui", "clock.city3", 64},
+    // secret=true（工单 60 S-05）：GET 只回掩码形 + configured，原值不出设备。
+    {"weather.api_key", "ui", "weather.api_key", 64, true},
+    // api_host 属半敏感（官方文档：API Host 本身是身份认证的一部分）——不掩码，
+    // 但写入受官方域白名单闸（ weather_model.h IsOfficialWeatherHost），且只对
+    // 持会话 token 的请求可见。
+    {"weather.api_host", "ui", "weather.apihost", 128, false},
+    {"weather.city", "ui", "weather.city", 64, false},
+    {"clock.city1", "ui", "clock.city1", 64, false},
+    {"clock.city2", "ui", "clock.city2", 64, false},
+    {"clock.city3", "ui", "clock.city3", 64, false},
 };
 
 constexpr size_t kTextKeyCount = sizeof(kTextKeys) / sizeof(kTextKeys[0]);
+
+// QR byte 模式容量（ECC M，ISO/IEC 18004 表 7 摘 v1..v6）——QrGeometryFor 用
+// 最小可容版本，与 lv_qrcode 的 qrcodegen_getMinFitVersion(Ecc_MEDIUM, len) 同判据。
+// v6 上限 134B 远超本设备 URL 包络（≤42B），扩表需求出现即说明 URL 设计跑偏。
+constexpr int kQrByteCapM[] = {14, 26, 42, 62, 84, 106};
+// 同版本各 ECC 档 byte 容量（boostEcl：版本不变前提下 H→Q→M 取第一个装得下的），
+// 仅用于 ecc_boost 诊断字段（矩阵正确性由 sim/tests/verify_qr.py 独立基准核）。
+constexpr int kQrByteCapH[] = {7, 14, 24, 34, 44, 58};
+constexpr int kQrByteCapQ[] = {11, 20, 32, 46, 60, 74};
 
 }  // namespace
 
@@ -58,11 +72,123 @@ std::string WebConfigModel::BuildUrl(const std::string& ip, uint16_t port) {
     return url;
 }
 
+// ---------- 会话 token（工单 60 S-07） ----------
+
+std::string WebConfigModel::BuildScanUrl(const std::string& base_url, const std::string& token) {
+    if (base_url.empty()) {
+        return "";  // 未连 WiFi：无地址可扫（页面显示"URL 不可用"）
+    }
+    if (!IsTokenWellFormed(token)) {
+        return base_url;  // 降级窗口：裸地址（/api/* 全拒，页面据 403 提示重新扫码）
+    }
+    // base_url 形如 "http://ip/" 或 "http://ip:port/"（恒以 '/' 结尾）→ 直接接 query
+    const bool has_query = base_url.find('?') != std::string::npos;
+    return base_url + (has_query ? "&t=" : "?t=") + token;
+}
+
+bool WebConfigModel::IsTokenWellFormed(const std::string& token) {
+    if (token.size() != kTokenHexChars) {
+        return false;
+    }
+    for (const char c : token) {
+        const bool hex_lower = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex_lower) {
+            return false;  // 大写/非 hex 一律不合法（生成侧只产小写，收紧判据）
+        }
+    }
+    return true;
+}
+
+bool WebConfigModel::TokensEqual(const std::string& expected, const std::string& presented) {
+    if (expected.empty()) {
+        return false;  // 空 token 永不放行（纵深防御：调用方漏判空也不会开门）
+    }
+    if (expected.size() != presented.size()) {
+        return false;  // 长度不等即拒（长度本身非秘密：token 恒 kTokenHexChars）
+    }
+    unsigned diff = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        diff |= static_cast<unsigned>(static_cast<unsigned char>(expected[i]) ^
+                                      static_cast<unsigned char>(presented[i]));
+    }
+    return diff == 0;  // 无短路：逐字符恒定时间比较
+}
+
+// ---------- 秘密类掩码（工单 60 S-05） ----------
+
+bool WebConfigModel::IsSecretTextKey(const char* web_key) {
+    const TextKey* tk = FindTextKey(web_key);
+    return tk != nullptr && tk->secret;
+}
+
+std::string WebConfigModel::MaskSecret(const std::string& value) {
+    if (value.empty()) {
+        return "";  // 未配置：空串（configured=false 由端点另给，不以 "***" 冒充已配置）
+    }
+    if (value.size() <= kSecretVisiblePrefix) {
+        return kSecretMaskTail;  // 短值全掩（前缀就会泄露全部内容）
+    }
+    return value.substr(0, kSecretVisiblePrefix) + kSecretMaskTail;
+}
+
+bool WebConfigModel::LooksMasked(const std::string& value) {
+    const std::string tail = kSecretMaskTail;
+    return value.size() >= tail.size() &&
+           value.compare(value.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// ---------- QR 几何形态（工单 60：token URL 版本/模块/静区包络断言） ----------
+
+WebConfigModel::QrGeometry WebConfigModel::QrGeometryFor(size_t url_bytes, int canvas_px,
+                                                         int ring_px) {
+    QrGeometry geo;
+    const int cap_count = static_cast<int>(sizeof(kQrByteCapM) / sizeof(kQrByteCapM[0]));
+    const int n = static_cast<int>(url_bytes);
+    int version = 0;
+    for (int i = 0; i < cap_count; ++i) {
+        if (kQrByteCapM[i] >= n) {
+            version = i + 1;  // 最小可容版本（ECC M 判据，同 qrcodegen_getMinFitVersion）
+            break;
+        }
+    }
+    if (version == 0) {
+        return geo;  // 超容量表：全 0（调用方断言"不该发生"）
+    }
+    geo.version = version;
+    geo.grid = version * 4 + 17;
+    // boostEcl：同版本下 H→Q→M 取第一个装得下的（镜像 lv_qrcode/qrcodegen 行为）
+    const int idx = version - 1;
+    geo.ecc_boost = (kQrByteCapH[idx] >= n) ? 3 : ((kQrByteCapQ[idx] >= n) ? 2 : 1);
+    if (canvas_px > 0 && geo.grid > 0) {
+        geo.module_px = canvas_px / geo.grid;          // 整数除法：模块恒整数像素
+        const int scaled = geo.module_px * geo.grid;
+        geo.margin_px = (canvas_px - scaled) / 2;      // 余量居中（画布内留白）
+    }
+    if (geo.module_px > 0) {
+        // 静区 = 白底环 + 画布内余量（lv_qrcode 未画满画布时该余量是亮色）
+        geo.quiet_modules = (ring_px + geo.margin_px) / geo.module_px;
+    }
+    return geo;
+}
+
 bool WebConfigModel::Open(uint32_t now_ms) {
+    return Open(now_ms, "");  // 降级窗口：空 token = /api/* 全拒
+}
+
+bool WebConfigModel::Open(uint32_t now_ms, const std::string& token) {
     running_ = true;
     last_request_ms_ = now_ms;
     request_count_ = 0;
+    // 形态不合法（含空）→ 记空 token：服务仍开（页面/静态 HTML 可达），但闸门全拒。
+    session_token_ = IsTokenWellFormed(token) ? token : std::string();
     return true;
+}
+
+bool WebConfigModel::Authorize(const std::string& presented_token) const {
+    if (!running_ || session_token_.empty()) {
+        return false;  // 窗口外（未开/已关/空闲超时）或降级窗口 → 一律拒
+    }
+    return TokensEqual(session_token_, presented_token);
 }
 
 void WebConfigModel::NotifyRequest(uint32_t now_ms) {
@@ -82,12 +208,13 @@ bool WebConfigModel::Tick(uint32_t now_ms) {
     if (elapsed < kIdleTimeoutMs) {
         return false;
     }
-    running_ = false;
+    Close();  // 超时 = 窗口结束：token 同步失效（工单 60：生命周期=服务窗口）
     return true;
 }
 
 void WebConfigModel::Close() {
     running_ = false;
+    session_token_.clear();  // 工单 60：token 不跨窗口存活（重开必换新）
 }
 
 uint32_t WebConfigModel::IdleRemainingMs(uint32_t now_ms) const {
@@ -176,7 +303,25 @@ bool WebConfigModel::SetTextValue(SettingsStore* store, const char* web_key,
                     std::to_string(tk->max_len) + " 字节，收到 " +
                     std::to_string(trimmed.size()) + "）");
     }
-    store->SetString(tk->ns, tk->nvs_key, trimmed);
+    // 工单 60 S-05：秘密类拒绝掩码形写回——前端"留空=不修改"，若把 GET 读到的
+    // 掩码再存回来会毁掉真实 Key；显式清除仍走空值路径（语义不变）。
+    if (tk->secret && LooksMasked(trimmed)) {
+        return fail(std::string(tk->web_key) + " 收到掩码形值（" + trimmed +
+                    "），已拒绝：留空 = 清除，重填 = 覆盖为完整新值");
+    }
+    std::string stored = trimmed;
+    // 工单 60 S-06：weather.api_host 官方域白名单 = 配置面写入闸（客户端执行闸在
+    // qweather_client LoadConfig；双闸断"改 host → X-QW-Api-Key 外带自签域"链）。
+    // 空值放行 = 清除（设备侧回退编译期出厂默认，见 weather_model.h）。
+    if (std::strcmp(tk->web_key, "weather.api_host") == 0 && !trimmed.empty()) {
+        const std::string normalized = NormalizeWeatherHost(trimmed);
+        if (!IsOfficialWeatherHost(normalized)) {
+            return fail(std::string("weather.api_host 非和风官方域名，已拒绝写入：'") +
+                        trimmed + "'。" + WeatherHostAllowedHint());
+        }
+        stored = normalized;  // 落盘归一化形（剥 scheme/路径 + 小写），消费方零解析
+    }
+    store->SetString(tk->ns, tk->nvs_key, stored);
     return true;
 }
 

@@ -46,11 +46,18 @@ std::string HandleWebCfgStatus() {
     return WebConfigServer::Instance().StatusText();
 }
 
-// ---------- webcfg selftest（工单 08 设备端端到端自检） ----------
+// ---------- webcfg selftest（工单 08 设备端端到端自检；工单 60 扩为持证契约） ----------
 // LAN 空口路径受环境制约（共享真机/AP 策略，见工单 Comments），故经 lwIP loopback
 // （CONFIG_LWIP_NETIF_LOOPBACK=y）让设备以 esp_http_client 向自身发真实 HTTP 请求，
 // 端到端跑全链路：内嵌 HTML 送达 / JSON 快照 / 值类分发（与串口/MCP 同一函数）/
 // 文本 key 契约落盘 / 日程未就绪降级 / WiFi 校验拒绝。结果逐条记日志。
+//
+// 工单 60（票 32 契约适配）：selftest **持 token**（不开豁免通道）——豁免 = 生产
+// 代码里多一条"无 token 也放行"的分支，正是加固要消灭的东西；改走
+// WebConfigServer::SessionToken() 取本窗口令牌拼 `?t=`，与手机扫码同一持证形态。
+// 并新增三组反向断言（真机自证闸门生效）：① 无/错 token 的读与改一律 403 且状态
+// 零改动；② `GET /` 静态页豁免（200，零秘密）；③ GET 响应 Key 掩码（原值零出现）
+// 与非官方 host 拒写（NVS 零改动）。落档见 ADR-0002 与 ui/README §2.12。
 void WebCfgSelfTestTask(void*) {
     int pass = 0;
     int fail = 0;
@@ -70,12 +77,23 @@ void WebCfgSelfTestTask(void*) {
         return;
     }
     const std::string host = base.substr(0, base.size() - 1);  // 去尾 '/'
+    // 工单 60：本服务窗口的会话令牌（空 = 降级窗口，API 全拒 → 下方持证项会 FAIL
+    // 并暴露异常，属期望行为：真机 Start 恒发 token）
+    const std::string token = WebConfigServer::Instance().SessionToken();
 
-    // 同步 HTTP 请求（loopback → 本机 httpd 任务处理）；返回状态码，-1 = 连接失败
-    auto request = [&host](const char* method, const char* path, const char* body,
-                           std::string* out_body) -> int {
+    // 同步 HTTP 请求（loopback → 本机 httpd 任务处理）；返回状态码，-1 = 连接失败。
+    // with_token=false → 完全不带 ?t=（未持证对端形态）；token_override 非空 →
+    // 带指定值（错令牌形态）。
+    auto request = [&host, &token](const char* method, const char* path, const char* body,
+                                   std::string* out_body, bool with_token = true,
+                                   const char* token_override = nullptr) -> int {
         esp_http_client_config_t cfg = {};
-        const std::string url = host + path;
+        std::string url = host + path;
+        const std::string presented = (token_override != nullptr) ? token_override
+                                     : (with_token ? token : std::string());
+        if (!presented.empty()) {
+            url += "?t=" + presented;
+        }
         cfg.url = url.c_str();
         cfg.method = (std::strcmp(method, "POST") == 0) ? HTTP_METHOD_POST : HTTP_METHOD_GET;
         cfg.timeout_ms = 5000;
@@ -109,20 +127,21 @@ void WebCfgSelfTestTask(void*) {
         return status;
     };
 
-    // 1. 内嵌单文件配置页送达
+    // 1. 内嵌单文件配置页送达（**无 token**：静态页是唯一豁免端点，零秘密）
     std::string html;
-    const int s1 = request("GET", "/", nullptr, &html);
+    const int s1 = request("GET", "/", nullptr, &html, /*with_token=*/false);
     check(s1 == 200 && html.find("RLCD 设备配置") != std::string::npos &&
               html.find("<!DOCTYPE html>") != std::string::npos,
-          "GET / 内嵌页", "status=" + std::to_string(s1) + " bytes=" + std::to_string(html.size()));
+          "GET / 内嵌页（无 token 豁免）",
+          "status=" + std::to_string(s1) + " bytes=" + std::to_string(html.size()));
 
-    // 2. 全量快照 JSON
+    // 2. 全量快照 JSON（持证）
     std::string cfg;
     const int s2 = request("GET", "/api/config", nullptr, &cfg);
     check(s2 == 200 && cfg.find("\"settings\"") != std::string::npos &&
               cfg.find("\"calendar\"") != std::string::npos &&
               cfg.find("weather.api_key") != std::string::npos,
-          "GET /api/config 快照", "status=" + std::to_string(s2));
+          "GET /api/config 快照（持证）", "status=" + std::to_string(s2));
 
     // 3. 值类分发：与串口/MCP 同一 ApplySettingKeyValue；改后读回再还原
     const std::string vol_before = rlcd_ui::host::ReadSettingValue("volume");
@@ -165,7 +184,67 @@ void WebCfgSelfTestTask(void*) {
     check(s7 == 200 && info.find("\"version\"") != std::string::npos,
           "GET /api/info", "resp=" + info.substr(0, 80));
 
-    ESP_LOGI(TAG, "selftest 完成: pass=%d fail=%d", pass, fail);
+    // ===== 工单 60 新增：token 闸门 / 掩码 / host 白名单 真机自证 =====
+
+    // 8. 无 token 读敏感 = 403（响应体零配置数据）
+    std::string noauth;
+    const int s8 = request("GET", "/api/config", nullptr, &noauth, /*with_token=*/false);
+    check(s8 == 403 && noauth.find("\"ok\":false") != std::string::npos &&
+              noauth.find("token_required") != std::string::npos &&
+              noauth.find("\"settings\"") == std::string::npos,
+          "无 token GET /api/config = 403", "status=" + std::to_string(s8));
+
+    // 9. 无 token 改状态 = 403 且 NVS 零改动（音量保持原值）
+    const std::string vol_now = rlcd_ui::host::ReadSettingValue("volume");
+    const int s9 = request("POST", "/api/settings", R"({"key":"volume","value":"5"})",
+                           &resp, /*with_token=*/false);
+    check(s9 == 403 && rlcd_ui::host::ReadSettingValue("volume") == vol_now,
+          "无 token POST /api/settings = 403（状态零改动）",
+          "status=" + std::to_string(s9) + " volume=" +
+              rlcd_ui::host::ReadSettingValue("volume"));
+
+    // 10. 错 token（形态合法、值不符）= 403
+    const int s10 = request("GET", "/api/config", nullptr, &resp, true, "ffffffffffff");
+    check(s10 == 403, "错 token GET /api/config = 403", "status=" + std::to_string(s10));
+
+    // 11. Key 掩码（S-05）：持证 GET 响应**零原值** + 掩码形/configured 就位
+    const std::string raw_key =
+        WebConfigModel::GetTextValue(DeviceSettings(), "weather.api_key");
+    const std::string masked = WebConfigModel::MaskSecret(raw_key);
+    const bool mask_ok = raw_key.empty()
+        ? cfg.find("\"configured\":false") != std::string::npos
+        : (cfg.find(raw_key) == std::string::npos && !masked.empty() &&
+           cfg.find(masked) != std::string::npos &&
+           cfg.find("\"configured\":true") != std::string::npos);
+    check(mask_ok, "GET /api/config Key 掩码（原值零出现）",
+          std::string("configured=") + (raw_key.empty() ? "false" : "true") +
+              " masked=" + masked + " rawlen=" + std::to_string(raw_key.size()));
+
+    // 12. host 白名单（S-06 配置面写入闸）：非官方域拒写 + NVS 零改动
+    const std::string host_before =
+        WebConfigModel::GetTextValue(DeviceSettings(), "weather.api_host");
+    const int s12 = request("POST", "/api/text",
+                            R"({"key":"weather.api_host","value":"evil.self-signed.example"})",
+                            &resp);
+    check(s12 == 200 && resp.find("\"ok\":false") != std::string::npos &&
+              WebConfigModel::GetTextValue(DeviceSettings(), "weather.api_host") == host_before,
+          "POST /api/text 非官方 host 拒绝（NVS 零改动）", "resp=" + resp.substr(0, 90));
+
+    // 13. host 白名单放行 + 归一化（scheme/大小写/路径剥离）；随后还原原值
+    const int s13 = request("POST", "/api/text",
+                            R"({"key":"weather.api_host",)"
+                            R"("value":"https://Test.QWeatherAPI.com/x"})", &resp);
+    const std::string host_after =
+        WebConfigModel::GetTextValue(DeviceSettings(), "weather.api_host");
+    check(s13 == 200 && resp.find("\"ok\":true") != std::string::npos &&
+              host_after == "test.qweatherapi.com",
+          "POST /api/text 官方 host 放行+归一化", "stored=" + host_after);
+    const std::string host_restore =
+        R"({"key":"weather.api_host","value":")" + host_before + R"("})";
+    request("POST", "/api/text", host_restore.c_str(), nullptr);
+
+    ESP_LOGI(TAG, "selftest 完成: pass=%d fail=%d（含工单 60 token/掩码/白名单 6 项）",
+             pass, fail);
     vTaskDelete(nullptr);
 }
 
@@ -179,7 +258,8 @@ std::string HandleWebCfgSelftest() {
     if (xTaskCreate(WebCfgSelfTestTask, "webcfg_selftest", 6144, nullptr, 3, nullptr) != pdPASS) {
         return "selftest 任务创建失败";
     }
-    return "selftest 已启动（逐条结果见日志 selftest PASS/FAIL）";
+    return "selftest 已启动（13 项逐条结果见日志 selftest PASS/FAIL；"
+           "含工单 60 token 闸门/Key 掩码/host 白名单反向断言）";
 }
 
 // 串口 `webcfg on|off|status|selftest` 分发（不带参数 = status，与 screen 命令同款约定）
@@ -239,7 +319,13 @@ void RegisterWebCfgMcpTools() {
         "clock cities, volume/contrast/timezone, calendar, reboot) from a phone.\n"
         "Use when user says: '打开网页配置', '打开Web配置', '我要用手机改设置', "
         "'open web config', 'open the config page'.\n"
-        "The server auto-closes after 10 minutes without requests. LAN only, no auth.\n"
+        "The server auto-closes after 10 minutes without requests. LAN only. Since the "
+        "config-plane hardening pass each service window gets a random session token "
+        "embedded in the on-screen QR code: the phone that scans the QR is authorized "
+        "automatically, while every /api/* request without a valid token is rejected "
+        "with 403 (the static page itself stays reachable). Secret values (weather API "
+        "key) are returned masked, and the weather API host must be an official QWeather "
+        "domain. The token is intentionally NOT part of this reply.\n"
         "Equivalent serial command: webcfg on. Use self.settings.set(textcfg,'open') "
         "for the same effect.",
         PropertyList(),

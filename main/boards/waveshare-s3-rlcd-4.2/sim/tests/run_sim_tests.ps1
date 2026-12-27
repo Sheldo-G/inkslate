@@ -46,18 +46,26 @@ Pop-Location
 # ---- 阶段 3（工单 31，可选）：QR 矩阵离线验证（python qrcode/numpy/cv2）----
 # 依赖缺失时跳过不阻塞（pip install qrcode numpy opencv-python-headless 启用）；
 # 输入 = 阶段 2 §12 写出的 %TEMP%\rlcd_sim_webcfg_snapshot.png
+# 工单 51（审计 Q-03）：跳过时如实报告"未执行"——旧文案把跳过打印成"全部通过：
+# …QR 离线验证"（假绿）；QR 的强制门禁在 check_all.ps1 独立 qr 段（-Strict 必需）。
 Write-Host "`n== 阶段 3：QR 矩阵离线验证（工单 31）==" -ForegroundColor Cyan
 $qrExit = 0
+$qrRan = $false
 python -c "import qrcode, numpy, cv2" 2>$null
 if ($LASTEXITCODE -eq 0) {
     python (Join-Path $testsDir 'verify_qr.py')
     $qrExit = $LASTEXITCODE
+    $qrRan = ($qrExit -eq 0)
 } else {
     Write-Host "跳过：python 依赖缺失（qrcode/numpy/opencv-python-headless）" -ForegroundColor Yellow
 }
 
 if ($coreExit -eq 0 -and $renderExit -eq 0 -and $qrExit -eq 0) {
-    Write-Host "`n全部通过：模拟器核心 + 渲染快照 + QR 离线验证" -ForegroundColor Green
+    if ($qrRan) {
+        Write-Host "`n全部通过：模拟器核心 + 渲染快照 + QR 离线验证" -ForegroundColor Green
+    } else {
+        Write-Host "`n通过（QR 离线验证未执行——python 依赖缺失被跳过；覆盖口径见 check_all qr 段）：模拟器核心 + 渲染快照" -ForegroundColor Yellow
+    }
     exit 0
 }
 Write-Host "`n存在失败（core=$coreExit render=$renderExit qr=$qrExit）" -ForegroundColor Red

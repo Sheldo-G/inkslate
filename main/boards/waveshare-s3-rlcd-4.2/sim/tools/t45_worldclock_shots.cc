@@ -13,31 +13,23 @@
 
 #include "sim/core/png_writer.h"
 #include "sim/core/sim_app.h"
+#include "sim/core/shot_harness.h"  // 工单 51 延后项 4：共享截图 harness
 
 namespace {
 
 using rlcd_sim::SimApp;
 
-uint32_t g_t = 0;
-std::string g_out = ".";
-int g_ok = 0;
-int g_fail = 0;
+// 共享 harness（工单 51 延后项 4）：Pump/Shot/按键序列 = sim/core/shot_harness.h
+// 单一实现；g_* 引用绑定让直接推进时间/统计的代码点保持原形态
+uint32_t& g_t = rlcd_sim::shot_harness::T();
+std::string& g_out = rlcd_sim::shot_harness::Out();
+int& g_ok = rlcd_sim::shot_harness::OkCount();
+int& g_fail = rlcd_sim::shot_harness::FailCount();
+using rlcd_sim::shot_harness::Pump;
 
-void Pump(SimApp& app, int frames) {
-    for (int i = 0; i < frames; ++i) {
-        g_t += 33;
-        app.Step(g_t);
-    }
-}
 
 bool Shot(SimApp& app, const char* name, int settle_frames = 8) {
-    Pump(app, settle_frames);
-    char path[1024];
-    std::snprintf(path, sizeof(path), "%s/%s", g_out.c_str(), name);
-    bool ok = rlcd_sim::WritePngFile(path, app.framebuffer(), SimApp::kWidth, SimApp::kHeight);
-    std::printf("%s %s\n", ok ? "OK  " : "FAIL", path);
-    if (ok) ++g_ok; else ++g_fail;
-    return ok;
+    return rlcd_sim::shot_harness::Shot(app, name, settle_frames);
 }
 
 // 三城市注入（控制面同路径：写 SettingsStore + PostTask ReloadCities）

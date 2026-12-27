@@ -40,12 +40,14 @@
 │   KeyStateMachine（松手短按/长按/双击，与模拟器同一份实现）          │
 ├────────────────────────────────────────────────────────────────┤
 │ App 页面（ui/apps，只依赖 LVGL API + 抽象服务接口）                │
-│   menu / chat / weather / worldclock / calendar / settings      │
-│   / pomodoro / music / webcfg / hello / listdemo                │
+│   menu / home / weather / worldclock / calendar / dayview        │
+│   / settings / pomodoro / music / recorder / pics / memo         │
+│   / webcfg / hello / listdemo（注册 15 页，ui_host.cc）            │
 ├────────────────────────────────────────────────────────────────┤
-│ Page↔Services 唯一新接缝：NavRouter / SettingsStore /             │
-│ WeatherProvider / CalendarStore / AudioControl / ChatFeed /       │
-│ ClockProvider / BatteryProvider / SystemControl / WebConfigControl│
+│ Page↔Services 唯一新接缝（services.h 13 类）：NavRouter /          │
+│ SettingsStore / WeatherProvider / CalendarStore / MemoStore /    │
+│ AudioControl / ChatFeed / ClockProvider / BatteryProvider /      │
+│ EnvSensorProvider / SystemControl / WebConfigControl / PicsProvider│
 │   真机 = ui/host/device_services.cc；模拟器 = Mock（假数据注入）    │
 ├────────────────────────────────────────────────────────────────┤
 │ 板级宿主：CustomLcdDisplay（RLCD 驱动 + LVGL flush 按帧批处理）    │
@@ -75,12 +77,14 @@
 ## App 清单与主菜单槽位表
 
 主菜单 9 个固定槽位（注册表驱动：**页面已注册即点亮，未注册置灰占位**），
-非槽位页面按注册序追加在末尾。当前固件注册 13 个页面（9 槽位全点亮 +
-追加 4 页）：
+非槽位页面按注册序追加在末尾（隐藏名单除外）。当前固件注册 **15 个页面**
+（9 槽位全点亮 + menu 自身 + 追加 5 页；源码实数核定 `ui/host/ui_host.cc`
+注册表，工单 51/Q-05）。可见菜单 **12 条** = 9 槽位 + hello/memo/webcfg
+（dayview/listdemo 在隐藏名单，网格排布 4×3 单页不翻页）：
 
 | # | 槽位 id | 名称 | 状态 | 说明 |
 |---|---|---|---|---|
-| 1 | `chat` | AI对话 | ✅ | 全屏表情 + 对话转录；对话激活（双击 BOOT/唤醒词）自动进入，结束自动退回 |
+| 1 | `home` | 主页 | ✅ | 主页仪表盘（工单 43）：时钟带/天气带/表情中区/备忘右列；AI 对话能力内嵌主页（旧独立 chat 页已随工单 47 拆除），对话激活（双击 BOOT/唤醒词）自动进入，结束自动退回；开机默认页 |
 | 2 | `weather` | 天气 | ✅ | 和风直连：实况行 + 增强行（湿度/UV/风/日出日落）+ 今天起 5 列预报 |
 | 3 | `worldclock` | 世界时钟 | ✅ | 点阵世界地图 + 三城市时间（NVS 持久化，POSIX TZ 自动夏令时） |
 | 4 | `calendar` | 月历 | ✅ | 公历+农历+节气网格、日程高亮、1 小时内反白、底部"接下来 3 条日程" |
@@ -89,8 +93,11 @@
 | 7 | `recorder` | 录音机 | ✅ | 麦克风旁路采集写 WAV 到 SD（与唤醒词共存）+ 列表/回放/删除节奏（工单 16） |
 | 8 | `pics` | 图片浏览 | ✅ | JPEG 解码 + Floyd/Bayer 抖动 1-bit 上屏，cover/contain，单页双视图（工单 17） |
 | 9 | `settings` | 设置 | ✅ | 音量/对比度/菜单排布/天气城市/时区/12·24小时制/WiFi/SD卡/系统信息/版本/Web配置入口 |
+| 追加 | `hello` | 示范页 | ✅ | 框架示范页（演示/验收用，工单 18 决策保留在菜单末尾） |
+| 追加 | `memo` | 备忘 | ✅ | 无日期纯待办清单（≤8 条，NVS 持久化；主页右列同步、双击勾选，工单 43 顶替 listdemo 菜单位） |
 | 追加 | `webcfg` | Web配置 | ✅ | 服务开启后显示 URL + 二维码（三入口：语音/串口/设置页） |
-| 追加 | `hello` / `listdemo` | 示范页 | ✅ | 框架示范与列表交互（含删除节奏）演示/验收用（工单 18 决策：保留在菜单末尾，见工单 18 Comments） |
+| 隐藏 | `dayview` | 日视图 | ✅ | 月历的单日时间线子视图（工单 41；入口 = 月历 KEY 长按/语音/串口，不进主菜单） |
+| 隐藏 | `listdemo` | 列表演示 | ✅ | 列表交互（含删除节奏）演示页（工单 43 起不进菜单；保留注册供框架渲染测试） |
 
 菜单排布：滑动（弹簧缓动，默认）/ 网格（4×3 分页），NVS 记忆（`ui/menu_layout`）。
 
@@ -133,7 +140,7 @@
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `self.ui.navigate` | `page`：menu/chat/settings/calendar/worldclock/weather/hello/listdemo/pomodoro/webcfg/music | 打开/切换页面（"打开天气"；页面 id `menu` 也可开主菜单） |
+| `self.ui.navigate` | `page`：menu/home/settings/calendar/dayview/worldclock/weather/hello/listdemo/memo/pomodoro/recorder/webcfg/music/pics（15 注册页；设备端工具描述由 PageIdList() 动态生成） | 打开/切换页面（"打开天气"；页面 id `menu` 也可开主菜单） |
 | `self.ui.home` | — | 直达主菜单并清返回栈（"回主菜单/打开菜单"专用，工单 30） |
 | `self.ui.back` | — | 仅返回上一级（单步退栈，不直达主菜单）；无历史时回主菜单 |
 | `self.settings.get` | `key`（空串=列出全部）：volume/contrast/menu_layout/timezone/hour_format/sysinfo/version | 读设置（sysinfo/version 只读） |
@@ -213,14 +220,24 @@ USB-Serial-JTAG 口静默行监听：直接发命令行，回显以 `ControlPlan
 复杂文本（WiFi 密码、和风 Key、城市名）不在两键屏上输入，走手机 Web 页（spec 用户故事 38/39）：
 
 1. **三入口开启**：语音"打开网页配置" / 串口 `webcfg on` / 设置页「Web配置」条目。
-2. 屏幕（webcfg 页）显示 **URL + 二维码**，手机扫码直达（同一局域网）。
+2. 屏幕（webcfg 页）显示 **URL + 二维码**，手机扫码直达（同一局域网）。二维码里带
+   本次服务窗口的**会话令牌**（`?t=`），扫码即自动持证；手动输入屏显地址只能打开
+   静态页面，读写配置的请求一律 403（工单 60）。
 3. 页面覆盖：WiFi 凭据、天气 Key/Host/城市、世界时钟三城市、音量/对比度/时区/小时制、
-   日程批量增删、固件信息、远程重启。
-4. **10 分钟无请求自动关闭**；仅限局域网访问、无鉴权（用完即关不留尾巴）。
+   日程批量增删、备忘批量编辑、固件信息、远程重启。
+4. **10 分钟无请求自动关闭**；仅限局域网访问（用完即关不留尾巴）。**工单 60 加固**
+   （处置与理由见 `docs/adr/0002-webcfg-config-plane-hardening.md`）：
+   ① 全部 `/api/*` 端点需扫码得到的会话令牌，无/错令牌 → 403（CSRF 顺带消解）；
+   ② 和风 API Key **只写不读**——GET 只回掩码形（前 4 + `***`）与"已配置"布尔，
+   原值不出设备，页面输入框留空 = 不修改；
+   ③ 天气 API Host 只接受和风官方域名（`*.qweatherapi.com` / `*.qweather.com`），
+   配置页与设备执行双闸——防止把 API Key 发往自建/自签域名。
 5. **内存警示（工单 32 裁决，2026-12-07）**：webcfg 服务运行 + 请求处理存在
    ~19-22K 内部 SRAM 瞬态；在当前平台期水位（空闲 ≈31-32K）下，合成请求突发与
    `webcfg selftest`（环回并发）的谷点会破 15KB 会话线（实测 9400 / 84），功能均
-   优雅降级、selftest 7/7 全过；优化移交 P3（与平台期 forensic 同票）。
+   优雅降级、selftest 全过（工单 60 起 selftest 由 7 项扩为 **13 项**：新增无/错
+   令牌 403、静态页豁免、Key 掩码原值零出现、非官方 host 拒写等反向断言，
+   **持令牌**跑真实路径、不开豁免通道）；优化移交 P3（与平台期 forensic 同票）。
 
 ---
 
@@ -232,12 +249,18 @@ USB-Serial-JTAG 口静默行监听：直接发命令行，回显以 `ControlPlan
 [`sim/README.md`](sim/README.md)。
 
 宿主断言测试（秒级，不烧录）：`pwsh -File ui/tests/run_tests.ps1`
-（框架/模型 1338 checks + include 审计 + contract 审计）。
+（框架/模型宿主断言 + include 审计 + contract 审计 + 构建配置审计；断言数以
+`run_tests.ps1` 实跑输出为准，工单 51 时点 10316 checks）。
 
 **截图集导出工具（工单 18）**：`cmake --build sim/build/native --target rlcd_sim_shots`
 后 `rlcd_sim_shots.exe <输出目录>`——脚本化走查 15 页 + 关键状态（主页两态/删除节奏闪烁/
 天气极值/月历反白/日视图时间线/音乐双模式/备忘列表/按键反馈瞬时态）导出 32 张 400×300 PNG；设计基线入库于
 [`docs/screenshots/`](../../../docs/screenshots/)（源码 `sim/tools/screenshot_dump.cc`）。
+**23 号（`23_webcfg_qr.png`）口径（工单 60）**：QR 内容 = 裸地址 + 会话令牌，真机令牌每次
+开启随机 → 真机 QR 字节不可复现；23 号仍是**字节基线**（模拟器用确定性 mock 令牌，可复现；
+工单 60 一次性重抓：v2/25 模块/5px → v3/29 模块/4px，静区 4 → 6 模块），"每次不同"维度由
+**形态断言**覆盖（宿主 `WebConfigModel::QrGeometryFor` 长度包络 + sim §12.2b 换令牌重渲染 +
+`sim/tests/verify_qr.py` 版本无关化）。基线计数仍 **32 张**。
 
 ---
 
@@ -348,6 +371,18 @@ python scripts/rlcd_serial_capture.py --port COM10 --seconds 45 --out boot.log -
 
 首次编译前：`secret_config.h.example` 复制为 `secret_config.h`（和风 Key/Host、时区、NTP）。
 
+**组件依赖版本治理（工单 51/Q-02）**：`main/idf_component.yml` 声明版本**范围**
+（`~`/`>=` 等），仓库根 `dependencies.lock` 锁定**解析结果**并已入库——可复现构建
+由 lock 治理（同一 commit 任何机器/CI 解析出同一组件版本集），克隆后直接构建、
+无需人工干预。**升级步骤（单列执行，不与功能提交混批）**：
+
+1. 需放宽/调整范围时改 `main/idf_component.yml`（保持范围式声明，勿随意钉死单版本）；
+2. 删除 `dependencies.lock` 与 `managed_components/` → `idf.py reconfigure` 重新解析生成 lock；
+3. 审查 `git diff dependencies.lock`：逐项核对版本跳变与上游 changelog（跨大版本升级单独评估）;
+4. 全量门禁 `pwsh -File scripts/check_all.ps1` + 设备构建 `idf.py build` EXIT=0；涉及
+   渲染/UI 组件（lvgl/esp_lvgl_port 等）另跑 WASM 重建 + 截图基线核对；
+5. yml 与 lock 同一提交（message 注明组件名与旧→新版本），真机烧录轮复验后合入。
+
 ---
 
 ## 省电与功耗
@@ -408,5 +443,8 @@ MIT（随 xiaozhi-esp32）。图形资产来自公有领域素材离线生成；
 
 ---
 
-**最后更新：** 2026-12-07（工单 18：P2 收官回归——13 页/25 工具/按键终稿全表复测、
+**最后更新：** 2026-12-27（工单 51/Q-05：页数/服务数以源码实数核定——注册 15 页/
+可见菜单 12 条/services.h 13 类；chat 残留三处清零（架构图/槽位表/navigate 参数表），
+chat 页已随工单 43 主页升格 + 47 拆除退役）
+（前次：2026-12-07 工单 18：P2 收官回归——按键终稿全表复测、
 内存红线静窗复基线 + 天气首刷错峰、用户手册/截图集/人工补测清单交付）

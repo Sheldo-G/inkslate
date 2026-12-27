@@ -68,7 +68,11 @@ bool EqIgnoreCase(const std::string& a, const char* b) {
     return true;
 }
 
-// 严格十进制整数解析（可带前导 '-'；空串/夹杂非数字 → false）
+// 严格十进制整数解析（可带前导 '-'；空串/夹杂非数字/超 int 范围 → false）。
+// 工单 51（审计 P2）：atoi 对超 int 输入是 UB → strtol + 显式范围检查。设备
+// （ESP32）与宿主（MinGW）long 均为 32 位：超范围输入 strtol 饱和到
+// LONG_MAX/LONG_MIN，等同于 int 边界值进入调用方的 min/max 截断——确定性
+// 行为替代 UB；64 位 long 平台则由范围检查直接拒绝。
 bool ParseIntStrict(const std::string& s, int* out) {
     if (s.empty()) return false;
     size_t i = (s[0] == '-') ? 1 : 0;
@@ -76,11 +80,136 @@ bool ParseIntStrict(const std::string& s, int* out) {
     for (; i < s.size(); ++i) {
         if (s[i] < '0' || s[i] > '9') return false;
     }
-    *out = std::atoi(s.c_str());
+    const long v = std::strtol(s.c_str(), nullptr, 10);
+    // 32 位 long 平台（设备/MinGW）下 LONG_MIN/MAX 即 int32 界，比较恒假会触发
+    // -Wtype-limits：升 long long 再比较，64 位 long 平台则真实拦截越界
+    const long long w = static_cast<long long>(v);
+    if (w < -2147483648LL || w > 2147483647LL) return false;  // INT32 范围
+    *out = static_cast<int>(v);
     return true;
 }
 
+// ---------- POSIX TZ 语法扫描器（工单 51；文法契约见 settings_model.h） ----------
+
+bool TzIsDigit(char c) { return c >= '0' && c <= '9'; }
+bool TzIsAlpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+struct TzScanner {
+    const std::string& s;
+    size_t i = 0;
+    explicit TzScanner(const std::string& str) : s(str) {}
+    bool Eof() const { return i >= s.size(); }
+    char Peek() const { return Eof() ? '\0' : s[i]; }
+
+    // 1..max_digits 位十进制数（可含前导 0）；无数字/超 max_val → false
+    bool ReadNum(int max_digits, int max_val, int* out) {
+        int v = 0;
+        int n = 0;
+        while (!Eof() && TzIsDigit(Peek()) && n < max_digits) {
+            v = v * 10 + (Peek() - '0');
+            ++i;
+            ++n;
+        }
+        if (n == 0 || v > max_val) return false;
+        // 数字串比 max_digits 更长（如 hh=123）→ 后随数字使语法失配
+        *out = v;
+        return true;
+    }
+    // offset/time：["+"|"-"] hh [":" mm [":" ss]]（POSIX hh ≤ 24）
+    bool ReadOffset() {
+        if (Peek() == '+' || Peek() == '-') ++i;
+        int hh = 0;
+        if (!ReadNum(2, 24, &hh)) return false;
+        if (Peek() == ':') {
+            ++i;
+            int mm = 0;
+            if (!ReadNum(2, 59, &mm)) return false;
+            if (Peek() == ':') {
+                ++i;
+                int ss = 0;
+                if (!ReadNum(2, 59, &ss)) return false;
+            }
+        }
+        return true;
+    }
+    // 时区名：≥3 字母，或 '<' 字母/数字/+/− ≥1 字符 '>'
+    bool ReadName() {
+        if (Peek() == '<') {
+            ++i;
+            size_t n = 0;
+            while (!Eof() && Peek() != '>') {
+                const char c = Peek();
+                if (!(TzIsAlpha(c) || TzIsDigit(c) || c == '+' || c == '-')) return false;
+                ++i;
+                ++n;
+            }
+            if (n == 0 || Eof()) return false;
+            ++i;  // '>'
+            return true;
+        }
+        size_t n = 0;
+        while (!Eof() && TzIsAlpha(Peek())) {
+            ++i;
+            ++n;
+        }
+        return n >= 3;
+    }
+    // DST 切换规则：M m.w.d[/time] | J n[/time]（n 1-365）| n[/time]（n 0-365）
+    bool ReadRule() {
+        if (Peek() == 'M') {
+            ++i;
+            int m = 0, w = 0, d = 0;
+            if (!ReadNum(2, 12, &m) || m < 1) return false;
+            if (Peek() != '.') return false;
+            ++i;
+            if (!ReadNum(1, 5, &w) || w < 1) return false;
+            if (Peek() != '.') return false;
+            ++i;
+            if (!ReadNum(1, 6, &d)) return false;
+        } else if (Peek() == 'J') {
+            ++i;
+            int n = 0;
+            if (!ReadNum(3, 365, &n) || n < 1) return false;
+        } else {
+            int n = 0;
+            if (!ReadNum(3, 365, &n)) return false;
+        }
+        if (Peek() == '/') {
+            ++i;
+            if (!ReadOffset()) return false;
+        }
+        return true;
+    }
+};
+
 }  // namespace
+
+bool SettingsModel::IsValidPosixTz(const std::string& tz) {
+    // 长度上限 = 持久化契约（SetValueFromString 历来 ≤40；含界内自校验便于
+    // webcfg 等其它入口直接复用本函数）
+    if (tz.empty() || tz.size() > 40) return false;
+    TzScanner sc(tz);
+    if (!sc.ReadName()) return false;   // std 名
+    if (sc.Eof()) return true;          // 裸名（如 "UTC"，offset 缺省 0）
+    if (sc.Peek() != '+' && sc.Peek() != '-' && !TzIsDigit(sc.Peek())) return false;
+    if (!sc.ReadOffset()) return false;  // std offset
+    if (sc.Eof()) return true;           // "CST-8"
+    if (!sc.ReadName()) return false;    // dst 名
+    if (!sc.Eof() &&
+        (sc.Peek() == '+' || sc.Peek() == '-' || TzIsDigit(sc.Peek()))) {
+        if (!sc.ReadOffset()) return false;  // dst offset（可选，缺省 std+1h）
+    }
+    if (sc.Eof()) return true;           // "PST8PDT" / "GMT0BST"
+    if (sc.Peek() != ',') return false;
+    ++sc.i;
+    if (!sc.ReadRule()) return false;
+    if (sc.Peek() != ',') return false;
+    ++sc.i;
+    if (!sc.ReadRule()) return false;
+    return sc.Eof();                     // 规则后不得有余字符
+}
 
 // 条目表 = spec"设置页条目清单"（顺序即屏显顺序；key 为对外契约不可漂移）
 const SettingsModel::Entry SettingsModel::kEntries[] = {
@@ -382,12 +511,18 @@ bool SettingsModel::SetValueFromString(const char* key, const char* value,
     }
 
     // kChoice：选项匹配（大小写不敏感，落盘规范值）；timezone 放行自定义 POSIX 串
+    //（工单 51：先过 IsValidPosixTz 语法白名单——旧实现任意 ≤40 字符串直通
+    // setenv/tzset，错误文案却声称有校验，审计 P2 判定"文案夸大校验"）
     int idx = OptionIndexOf(*e, raw);
     std::string canonical;
     if (idx >= 0) {
         canonical = e->options[idx].value;
     } else if (std::strcmp(e->key, "timezone") == 0 && !raw.empty() && raw.size() <= 40) {
-        canonical = raw;  // 预设外的 POSIX TZ 串原样接受（如 "GMT0BST,M3.5.0,M10.5.0"）
+        if (!IsValidPosixTz(raw)) {
+            return fail(std::string("timezone POSIX TZ 语法无效 '") + raw +
+                        "'（形如 GMT0BST,M3.5.0,M10.5.0；预设见 get timezone）");
+        }
+        canonical = raw;  // 预设外的 POSIX TZ 串校验通过后原样接受
     } else {
         std::string opts;
         for (size_t i = 0; i < e->option_count; ++i) {

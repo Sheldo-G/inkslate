@@ -10,6 +10,7 @@
 
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_random.h>  // 工单 60：会话 token 熵源（硬件 RNG）
 #include <esp_system.h>  // esp_restart
 #include <esp_timer.h>
 #include <cJSON.h>
@@ -106,6 +107,57 @@ int JsonInt(const cJSON* obj, const char* field, int def) {
     return cJSON_IsNumber(item) ? item->valueint : def;
 }
 
+// ---------- 会话 token 闸门（工单 60 S-07） ----------
+
+// 生成 12 位小写 hex token（48 bit 熵，esp_random = 硬件 RNG）。
+// 形态与长度约束见 webcfg_model.h（kTokenHexChars：把扫码 URL 锁在 QR v3 内）。
+std::string MakeSessionToken() {
+    static const char* kHex = "0123456789abcdef";
+    uint64_t bits = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    std::string token;
+    token.reserve(WebConfigModel::kTokenHexChars);
+    for (size_t i = 0; i < WebConfigModel::kTokenHexChars; ++i) {
+        token.push_back(kHex[bits & 0xF]);
+        bits >>= 4;
+    }
+    return token;
+}
+
+// 取 URL query 参数（`?t=<token>`）；无 query/无该键 → ""。
+// 注：httpd_query_key_value 不做 URL 解码（token 是纯 hex，无需解码）。
+std::string QueryParam(httpd_req_t* req, const char* key) {
+    char query[96] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+        return "";
+    }
+    char value[32] = {0};
+    if (httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) {
+        return "";
+    }
+    return value;
+}
+
+// 全部 /api/* handler 的第一句：持证 → 刷新空闲计时并放行；未持证 → 403 + JSON
+// 说明（页面据此提示"重新扫码"），**不触碰任何配置数据、不刷新空闲计时**
+//（不受信 LAN 对端无法靠打 API 把服务窗口一直续命）。
+// 审计守门：ui/tests/audit_contract.py D 段要求每个 Handle* 都调用本函数——
+// 新增端点漏闸门 = 门禁红。`GET /`（静态内嵌页，零秘密）是唯一豁免。
+bool GateToken(httpd_req_t* req) {
+    auto& srv = WebConfigServer::Instance();
+    if (srv.AuthorizeToken(QueryParam(req, "t"))) {
+        srv.NotifyRequest();
+        return true;
+    }
+    ESP_LOGW(TAG, "403 拒绝（无/错会话令牌）: %s", req->uri);
+    httpd_resp_set_status(req, "403 Forbidden");
+    cJSON* root = MakeResult(false,
+        "缺少或无效的会话令牌：请扫描设备屏幕上的二维码打开本页"
+        "（令牌随服务窗口生效，10 分钟无请求或关闭服务后失效）");
+    cJSON_AddStringToObject(root, "error", "token_required");
+    SendJson(req, root);
+    return false;
+}
+
 // 固件信息（与 MCP self.system.info 同数据源：DeviceSystemControl::GetSystemInfo）
 cJSON* BuildInfoJson() {
     const SystemInfoSnapshot s = DeviceSystem()->GetSystemInfo();
@@ -133,7 +185,11 @@ const char* kTextKeys[] = {"weather.api_key", "weather.api_host", "weather.city"
 // ---------- HTTP handlers（httpd 任务上下文；每请求刷新空闲计时） ----------
 
 esp_err_t HandleIndex(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    // 工单 60：**唯一不过 token 闸门的端点**——内嵌静态页零秘密（配置数据全在
+    // /api/*），手动输地址也能打开页面看到"请扫码"引导；页面自行从 location.search
+    // 读 ?t= 并在后续 API 调用中透传。此处仍刷新空闲计时（合法页面加载/刷新）。
+    auto& index_srv = WebConfigServer::Instance();
+    index_srv.NotifyRequest();  // 静态页豁免闸门（见上注释）
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     const char* html = _binary_webcfg_index_html_start;
@@ -143,8 +199,10 @@ esp_err_t HandleIndex(httpd_req_t* req) {
 }
 
 esp_err_t HandleConfigGet(httpd_req_t* req) {
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无 token 读敏感 = 403（不构造任何快照）
+    }
     auto& srv = WebConfigServer::Instance();
-    srv.NotifyRequest();
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "running", srv.IsRunning());
     cJSON_AddNumberToObject(root, "idle_remaining_s", srv.IdleRemainingSeconds());
@@ -153,10 +211,26 @@ esp_err_t HandleConfigGet(httpd_req_t* req) {
     for (const char* key : kSettingsKeys) {
         cJSON_AddStringToObject(settings, key, ReadSettingValue(key).c_str());
     }
+    // 文本类（工单 60 S-05 掩码口径）：
+    //   · 秘密 key（表驱动 IsSecretTextKey，当前 = weather.api_key）→ text.<key>
+    //     只回掩码形（前 4 + "***"，未配置 = ""），另给 secrets.<key>.configured
+    //     布尔——**原值不出设备**（页面输入框留空 = 不修改）；
+    //   · 非秘密（城市/世界时钟）原值；weather.api_host 属半敏感（官方文档：API
+    //     Host 本身是认证的一部分）——写入受官方域白名单闸（S-06），读取仅对持证
+    //     者原值可见（不落掩码，否则用户无法核对填的是哪个 Host）。
     cJSON* text = cJSON_AddObjectToObject(root, "text");
+    cJSON* secrets = cJSON_AddObjectToObject(root, "secrets");
     for (const char* key : kTextKeys) {
-        cJSON_AddStringToObject(text, key,
-                                WebConfigModel::GetTextValue(DeviceSettings(), key).c_str());
+        const std::string raw = WebConfigModel::GetTextValue(DeviceSettings(), key);
+        if (!WebConfigModel::IsSecretTextKey(key)) {
+            cJSON_AddStringToObject(text, key, raw.c_str());
+            continue;
+        }
+        const std::string masked = WebConfigModel::MaskSecret(raw);
+        cJSON_AddStringToObject(text, key, masked.c_str());
+        cJSON* item = cJSON_AddObjectToObject(secrets, key);
+        cJSON_AddBoolToObject(item, "configured", !raw.empty());
+        cJSON_AddStringToObject(item, "masked", masked.c_str());
     }
 
     // WiFi：当前连接 + 已存 SSID 列表（**不回传密码**，页面只做新增/覆盖）
@@ -194,7 +268,9 @@ esp_err_t HandleConfigGet(httpd_req_t* req) {
 
 // POST /api/settings {key,value}：与 MCP/串口同一 ApplySettingKeyValue 分发
 esp_err_t HandleSettingsPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         return SendJson(req, MakeResult(false, "请求体无效（过大或读取失败）"));
@@ -217,7 +293,9 @@ esp_err_t HandleSettingsPost(httpd_req_t* req) {
 
 // POST /api/text {key,value}：weather.*/clock.* 文本配置（NVS key 契约）
 esp_err_t HandleTextPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         return SendJson(req, MakeResult(false, "请求体无效（过大或读取失败）"));
@@ -266,7 +344,9 @@ void ScheduleWifiReconnect() {
 // POST /api/wifi {ssid,password}：写 SsidManager（NVS wifi 命名空间，与现有
 // 配网机制同一存储）+ 延迟重连。password 空 = 开放网络；WPA2 最短 8 位。
 esp_err_t HandleWifiPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         return SendJson(req, MakeResult(false, "请求体无效（过大或读取失败）"));
@@ -294,7 +374,9 @@ esp_err_t HandleWifiPost(httpd_req_t* req) {
 
 // GET /api/calendar：{ready, events[]}（工单 10 未接入 → ready=false）
 esp_err_t HandleCalendarGet(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     cJSON* root = cJSON_CreateObject();
     CalendarStore* store = DeviceCalendar();
     const bool ready = store != nullptr && store->Ready();
@@ -319,7 +401,9 @@ esp_err_t HandleCalendarGet(httpd_req_t* req) {
 // POST /api/calendar {action:"add"|"remove"|"clear", date,time,content | index}
 // date="YYYY-MM-DD"，time="HH:MM"（空=全天），index=0 基（按 List 顺序）。
 esp_err_t HandleCalendarPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         return SendJson(req, MakeResult(false, "请求体无效（过大或读取失败）"));
@@ -380,7 +464,9 @@ esp_err_t HandleCalendarPost(httpd_req_t* req) {
 
 // GET /api/memo：{ok, ready, items[{content,done}]}（工单 43 备忘批量编辑区）
 esp_err_t HandleMemoGet(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     cJSON* root = cJSON_CreateObject();
     MemoStore* store = DeviceMemo();
     const bool ready = store != nullptr && store->Ready();
@@ -404,7 +490,9 @@ esp_err_t HandleMemoGet(httpd_req_t* req) {
 // 250ms 轮询签名比较自同步，主页右列分钟 tick 重建（语音/串口入口另有
 // NotifyMemoChanged 即时投递，见 control/memo_commands.cc）。
 esp_err_t HandleMemoPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         return SendJson(req, MakeResult(false, "请求体无效（过大或读取失败）"));
@@ -453,7 +541,9 @@ esp_err_t HandleMemoPost(httpd_req_t* req) {
 }
 
 esp_err_t HandleInfoGet(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddItemToObject(root, "info", BuildInfoJson());
@@ -467,7 +557,9 @@ void RebootTimerCb(void*) {
 
 // POST /api/reboot：应答先送达，1s 后 esp_restart
 esp_err_t HandleRebootPost(httpd_req_t* req) {
-    WebConfigServer::Instance().NotifyRequest();
+    if (!GateToken(req)) {
+        return ESP_OK;  // 工单 60：无/错 token = 403（不执行任何读/改）
+    }
     static esp_timer_handle_t timer = nullptr;
     if (timer == nullptr) {
         const esp_timer_create_args_t args = {
@@ -565,7 +657,10 @@ bool WebConfigServer::Start(std::string* message) {
         }
         RegisterHandlers(server);
         server_ = server;
-        model_.Open(now);
+        // 工单 60 S-07：每次 Start 生成**新**会话 token（生命周期 = 本服务窗口；
+        // Stop/空闲超时即失效，重开必换）。token 只进 QR 扫码 URL 与串口 status，
+        // 不进 MCP/屏显开启文案（云端会话在 ADR-0001 威胁基线内，见 ADR-0002）。
+        model_.Open(now, MakeSessionToken());
         // 空闲检查定时器（5s 周期，仅服务运行期间跑）
         if (idle_timer_ == nullptr) {
             const esp_timer_create_args_t args = {
@@ -585,10 +680,14 @@ bool WebConfigServer::Start(std::string* message) {
                                      kIdleCheckPeriodUs);
         }
         if (message != nullptr) {
-            *message = "Web 配置已开启: " + url + "（10 分钟无请求自动关闭）";
+            // 文案长度与加固前持平（屏显状态行/设置页状态行宽度有限）：扫码持证 =
+            // token 语义的用户口径，令牌本体只进 QR（不上文本行，见 ADR-0002 §1）
+            *message = "Web 配置已开启: " + url + "（扫码持证 · 10 分钟自动关闭）";
         }
     }
-    ESP_LOGI(TAG, "Web 配置服务已开启: %s", GetUrl().c_str());
+    // 日志只落裸地址（token 不入日志——boot.log 会归档流转，少一处泄露面）
+    ESP_LOGI(TAG, "Web 配置服务已开启: %s（扫码持证；令牌见串口 webcfg status）",
+             GetUrl().c_str());
     return true;
 }
 
@@ -668,6 +767,27 @@ std::string WebConfigServer::GetUrl() {
     return WebConfigModel::BuildUrl(WifiManager::GetInstance().GetIpAddress());
 }
 
+std::string WebConfigServer::GetScanUrl() {
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        token = (server_ != nullptr) ? model_.session_token() : std::string();
+    }
+    // 未运行/降级窗口 → BuildScanUrl 退化为裸地址（页面可开、API 全 403）
+    return WebConfigModel::BuildScanUrl(GetUrl(), token);
+}
+
+std::string WebConfigServer::SessionToken() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (server_ != nullptr) ? model_.session_token() : std::string();
+}
+
+bool WebConfigServer::AuthorizeToken(const std::string& presented_token) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 判据本体在 apps 层（宿主可测）：窗口内 + token 非空 + 定长常量时间相等
+    return server_ != nullptr && model_.Authorize(presented_token);
+}
+
 uint32_t WebConfigServer::IdleRemainingSeconds() {
     std::lock_guard<std::mutex> lock(mutex_);
     return server_ != nullptr ? model_.IdleRemainingMs(NowMs()) / 1000 : 0;
@@ -679,9 +799,16 @@ std::string WebConfigServer::StatusText() {
         return "Web 配置: 未运行（webcfg on 开启，或设置页「Web 配置」条目）";
     }
     const uint32_t remain = model_.IdleRemainingMs(NowMs()) / 1000;
-    char buf[224];
-    std::snprintf(buf, sizeof(buf), "Web 配置: 运行中 %s | 请求 %u 次 | 自动关闭剩余 %u:%02u",
-                  GetUrl().c_str(), static_cast<unsigned>(model_.request_count()),
+    // 工单 60：串口 status 带本窗口令牌——串口是本地物理接口（ADR-0001 威胁基线
+    // 排除物理接触），开发/验收脚本据此持证复验（curl "http://ip/api/config?t=…"）；
+    // 屏显与 MCP 回执**不含**令牌（云端会话在基线内）。串口捕获日志按卫生规则落
+    // evidence（仓库外）+ 推送前秘密扫描门禁（scripts/audit_secrets.py）。
+    const std::string token = model_.session_token();
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "Web 配置: 运行中 %s | 令牌 %s | 请求 %u 次 | 自动关闭剩余 %u:%02u",
+                  GetUrl().c_str(), token.empty() ? "（无·API 全拒）" : token.c_str(),
+                  static_cast<unsigned>(model_.request_count()),
                   static_cast<unsigned>(remain / 60), static_cast<unsigned>(remain % 60));
     return buf;
 }

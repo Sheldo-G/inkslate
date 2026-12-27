@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <mutex>
+#include <atomic>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -215,7 +216,11 @@ private:
     bool voice_detected_ = false;
     bool service_stopped_ = true;
     bool audio_input_need_warmup_ = false;
-    bool external_playback_active_ = false;
+    // 工单 51（审计 D-04）：播放任务（SetExternalPlaybackActive）与省电定时器
+    // 回调（CheckAndUpdateAudioPowerState）跨线程读写——普通 bool 是数据竞争
+    // （UB）。改 std::atomic<bool>：该标志只做功率决策判据，无排序依赖，
+    // 默认 seq_cst 即可（开销可忽略，10s 级读写频率）。
+    std::atomic<bool> external_playback_active_{false};
     // 工单 33：output/opus 任务栈是否落 PSRAM（xTaskCreateWithCaps 成功与否；
     // 退出路径据此配对 vTaskDeleteWithCaps / vTaskDelete）
     bool output_task_ext_stack_ = false;

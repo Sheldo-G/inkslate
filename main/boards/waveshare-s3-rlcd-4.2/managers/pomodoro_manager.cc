@@ -16,6 +16,7 @@
 #include "assets/lang_config.h"
 #include <cstdio>
 #include <cstring>
+#include <memory>  // 工单 51：SD I/O 租约 unique_ptr 守卫
 #include <algorithm>
 
 // ===== 公开接口 =====
@@ -37,8 +38,20 @@ bool PomodoroManager::start(int minutes, bool white_noise) {
     total_seconds_.store(total_secs);
     state_.store(COUNTING);
 
-    // 启动倒计时主任务
-    xTaskCreatePinnedToCore(PomodoroTask, "pomodoro_task", 4 * 1024, this, 2, &pomodoro_task_handle_, 0);
+    // 启动倒计时主任务（工单 51 / 审计 D-04：创建结果必查——旧实现失败仍返回
+    // true 且状态停在 COUNTING，形成"假启动"。失败回滚状态返回 false，与
+    // startWhiteNoiseTask 的工单 38 判查同款语义）
+    if (xTaskCreatePinnedToCore(PomodoroTask, "pomodoro_task", 4 * 1024, this, 2,
+                                &pomodoro_task_handle_, 0) != pdPASS) {
+        pomodoro_task_handle_ = nullptr;
+        state_.store(IDLE);
+        remaining_seconds_.store(0);
+        total_seconds_.store(0);
+        ESP_LOGE(TAG, "番茄钟任务创建失败（internal free=%u largest=%u），不启动",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
 
     // 启动白噪音播放
     if (white_noise && SdcardManager::getInstance().isMounted()) {
@@ -251,6 +264,10 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
     // 工单 34②：让路输出门（原 noise_output_enabled 标志 + SetActive/EnableOutput
     // 成对迁移的共享实现；各调用点方法形态与原逐调用一致，见 yielding_playback.h）
     rlcd_media::PlaybackOutputGate gate(audio_svc, *codec);
+    // 工单 51（审计 D-04）：SD I/O 租约——文件持有期与 SD 重挂载互斥。
+    // 声明在 goto cleanup 之前（跨越非平凡初始化跳转非法）；释放点在各
+    // fclose 旁成对显式 reset（vTaskDeleteWithCaps 不回栈，不依赖析构）。
+    std::unique_ptr<SdcardManager::IoLease> sd_lease;
 
     // 工单 38：解码/文件缓冲改 PSRAM（旧代码 MALLOC_CAP_8BIT 全落内部 RAM：
     // 稳态 internal free≈8.5KB 连 10KB 缓冲都放不下；与 music_player/推流同纪律）
@@ -263,9 +280,16 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
 
     // 循环播放（文件播完后重新打开）
     while (!self->noise_stop_requested_.load()) {
+        sd_lease = std::make_unique<SdcardManager::IoLease>();
+        if (!sd_lease->ok()) {
+            sd_lease.reset();
+            ESP_LOGW(TAG, "SD 卡重挂载进行中，白噪音停止");
+            break;
+        }
         FILE* fp = fopen(file_path.c_str(), "rb");
         if (!fp) {
             ESP_LOGE(TAG, "无法打开白噪音文件: %s", file_path.c_str());
+            sd_lease.reset();
             break;
         }
         {
@@ -281,6 +305,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
         if (ret != ESP_AUDIO_ERR_OK) {
             ESP_LOGE(TAG, "注册默认解码器失败: %d", ret);
             fclose(fp);
+            sd_lease.reset();
             break;
         }
         ret = esp_audio_simple_dec_register_default();
@@ -288,6 +313,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
             ESP_LOGE(TAG, "注册简单解码器失败: %d", ret);
             esp_audio_dec_unregister_default();
             fclose(fp);
+            sd_lease.reset();
             break;
         }
         decoder_registered = true;
@@ -302,6 +328,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
         if (ret != ESP_AUDIO_ERR_OK || !decoder) {
             ESP_LOGE(TAG, "打开 MP3 解码器失败: %d", ret);
             fclose(fp);
+            sd_lease.reset();
             break;
         }
 
@@ -426,6 +453,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
 
 file_done:
         fclose(fp);
+        sd_lease.reset();  // 工单 51：文件关闭即还租约
 
         // 关闭解码器（每轮循环重新打开，确保状态干净）
         if (decoder) {

@@ -2,7 +2,7 @@
 #
 # 完成三步（每步先检测、已就绪则跳过）：
 #   1. sdkconfig 缺失或 CONFIG_IDF_TARGET 不是 "esp32s3" → idf.py set-target esp32s3
-#   2. sdkconfig 末尾追加 4 行板型配置（逐行查重再追加；Kconfig 取最后出现，
+#   2. sdkconfig 末尾追加 5 行板型配置（逐行查重再追加；Kconfig 取最后出现，
 #      覆盖 set-target 生成的默认板型与 "# CONFIG_... is not set" 行——工单 31 实证）
 #   3. main/boards/waveshare-s3-rlcd-4.2/secret_config.h 不存在 → 从 example 复制
 #
@@ -27,13 +27,16 @@ $sdkconfig = Join-Path $repoRoot 'sdkconfig'
 $logDir = Join-Path $env:TEMP 'rlcd_setup_build'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-# 4 行板型配置（与板级 config.json sdkconfig_append + AGENTS.md 构建清单三方同步，
-# 由 ui/tests/audit_build_config.py 守门；QR 行缺失时 webcfg 页二维码被编译裁掉，见工单 31）
+# 5 行板型配置（与板级 config.json sdkconfig_append + AGENTS.md 构建清单三方同步，
+# 由 ui/tests/audit_build_config.py 守门；QR 行缺失时 webcfg 页二维码被编译裁掉，见工单 31；
+# FONT_PLACEHOLDER 行缺失时缺字无占位回退——sdkconfig.defaults 全局为 n，板级必须显式开，
+# config.json 为规范源，见工单 51/Q-01）
 $requiredLines = @(
     'CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y',
     'CONFIG_USE_WECHAT_MESSAGE_STYLE=n',
     'CONFIG_USE_DEVICE_AEC=y',
-    'CONFIG_LV_USE_QRCODE=y'
+    'CONFIG_LV_USE_QRCODE=y',
+    'CONFIG_LV_USE_FONT_PLACEHOLDER=y'
 )
 
 function Show-Tail([string]$log, [int]$n = 15) {
@@ -125,7 +128,7 @@ if ($needSetTarget) {
     Write-Host "== sdkconfig 已存在且 target=esp32s3（跳过 set-target）==" -ForegroundColor Cyan
 }
 
-# ---------- 步骤 2：4 行板型配置查重追加 ----------
+# ---------- 步骤 2：5 行板型配置查重追加 ----------
 if (-not (Test-Path $sdkconfig)) {
     Write-Host "[FAIL] set-target 后仍无 sdkconfig：$sdkconfig" -ForegroundColor Red
     exit 1
@@ -133,12 +136,12 @@ if (-not (Test-Path $sdkconfig)) {
 $existing = @(Get-Content $sdkconfig)
 $missing = @($requiredLines | Where-Object { $existing -notcontains $_ })
 if ($missing.Count -gt 0) {
-    # 4 行均为 ASCII；不带 -Encoding，避免 Windows PowerShell 5.1 的 utf8 BOM 差异
+    # 5 行均为 ASCII；不带 -Encoding，避免 Windows PowerShell 5.1 的 utf8 BOM 差异
     Add-Content -Path $sdkconfig -Value $missing
     Write-Host "== sdkconfig 追加 $($missing.Count) 行板型配置（已查重）==" -ForegroundColor Cyan
     $missing | ForEach-Object { Write-Host "   + $_" }
 } else {
-    Write-Host "== sdkconfig 4 行板型配置已齐全（跳过追加）==" -ForegroundColor Cyan
+    Write-Host "== sdkconfig 5 行板型配置已齐全（跳过追加）==" -ForegroundColor Cyan
 }
 
 # ---------- 步骤 3：secret_config.h ----------
