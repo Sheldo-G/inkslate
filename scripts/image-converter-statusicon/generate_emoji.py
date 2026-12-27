@@ -4,7 +4,7 @@
 然后统一处理成 32x32 的 1-bit 黑白 PNG，用于 RLCD 单色屏显示。
 
 使用方法：
-1. 设置环境变量 GEMINI_API_KEY（或在脚本中直接修改）
+1. 设置环境变量 GEMINI_API_KEY（唯一注入途径，缺失时脚本立即失败）
 2. pip install google-genai Pillow
 3. python generate_emoji.py
 
@@ -33,8 +33,10 @@ except ImportError:
     sys.exit(1)
 
 # ===== 配置 =====
-# GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_API_KEY = "AIzaSyCTDVzSZotB8dd-M2ao3FAwtWIKc8-fIbM"
+# Key 仅经环境变量注入，缺失即失败关闭。
+# 2026-12-27：删除曾入库的硬编码字面量（溯源 fork 上游 a39b60c，经 v1.2 快照入公开仓；
+# 该 Key 经 Google 官方端点验证已失效 API_KEY_INVALID，历史残留为死值，不做历史重写）。
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 if not GEMINI_API_KEY:
     print("错误：请设置 GEMINI_API_KEY 环境变量")
     print("  export GEMINI_API_KEY='你的API密钥'")
