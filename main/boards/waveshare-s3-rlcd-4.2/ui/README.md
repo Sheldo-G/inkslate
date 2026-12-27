@@ -630,16 +630,24 @@ QR 几何契约：box 165px / 画布 125px = v2 25 模块 × 5px / 静区环 20p
 `assets/weather/ui_img_weather_*.c`（6 类 48×48 点阵图标 + `_inv` 反色变体，
 生成脚本 `scripts/generate_weather_icons.py`，RGB565 与既有 icons 同格式）。
 
-**页面布局（400×300，工单 44 紧凑化 + 工单 48 R2 头部整合终选）**：① 反色头部区
-y0..95（PageChrome 反色栏 中区=城市 kCustom + 白底头部行 y24..95：反色图标/48px
-大温度/现象/体感中列两行/更新戳六态右对齐顶行 + **图标化指标格两行**——湿度/UV |
-风 + 日出日落竖对，12×10 黑-on-白图标 `ComposeWeatherMetrics` 短值配对，
-generate_metric_icons.py 经 generate_weather_icons.py emit_c(inverted=True) 管线）
-→ ② 5 列预报 y98..199（星期/图标/"高温/低温"合并行/现象）→ ③ 24h 折线图区
-y202..287（HourChart：绘图区 52px = 48 R2 增强行让位增益；温度折线 2px 圆角 +
-每 3h 时间标签 5×7 + 最高/最低温 16px 标注 + 当前时刻竖虚线标记随分钟 tick +
-降水概率底部细柱 0..100%→0..14px；24h 无数据整块隐藏优雅降级）→ ④ 5×7 提示行。
-旧版"数据来源"署名行（44）与独立增强信息一行（44②→48 R2 撤除）均已删除。
+**页面布局（400×300，工单 44 紧凑化 + 工单 48 R2 头部整合终选 + 工单 59 归属行）**：
+① 反色头部区 y0..95（PageChrome 反色栏 中区=城市 kCustom + 白底头部行 y24..95：
+反色图标/48px 大温度/现象/体感中列两行/更新戳六态右对齐顶行 + **图标化指标格
+两行**——湿度/UV | 风 + 日出日落竖对，12×10 黑-on-白图标 `ComposeWeatherMetrics`
+短值配对，generate_metric_icons.py 经 generate_weather_icons.py emit_c(inverted=True)
+管线；底边带恒空白——R2 的 B 位归属行已随 R4 二次批注撤销，迁 ④ 提示带）
+→ ② 5 列预报
+y98..199（星期/图标/"高温/低温"合并行/现象）→ ③ 24h 折线图区 y202..287
+（HourChart：绘图区 52px = 48 R2 增强行让位增益；温度折线 2px 圆角 + 每 3h
+时间标签 5×7 + 最高/最低温 16px 标注 + 当前时刻竖虚线标记随分钟 tick + 降水
+概率底部细柱 0..100%→0..14px；24h 无数据整块隐藏优雅降级）→ ④ 5×7 提示行
++ **归属行右端**（工单 59 R4，用户二次批注："By QWeather 放屏幕右下角跟快捷键
+提示放一行贴下边缘"——PageChrome 静态文案 `kAttributionText` 右对齐 ink
+x328..393 与 hint 居中串零重叠【全页 hint 盘点票 59 Comments】；门控 = 渲染
+QWeather 数据的页面（home/weather）数据态 && attributions 非空，条款偏差
+【屏上品牌名≠数组 URL 内容】用户 2026-12-27 裁决接受并落档）。
+旧版独立"数据来源"署名行（44）与独立增强信息一行（44②→48 R2 撤除）已删除；
+v1 时代归因义务由 ④ 提示带归属行承接（59，条款 docs/terms/attribution/）。
 
 **直连链路（`QWeatherClient` 后台 FreeRTOS 任务，不阻塞 UI 线程）**：
 GeoAPI `/geo/v2/city/lookup`（城市名→经纬度，**结果缓存 NVS**
@@ -664,10 +672,15 @@ WebAPI v7 迁移——v7 于 2027-08-31 停服、2026-12-20 起新用户不可�
 problem+json 错误 body）→ 解析函数改结构校验，HTTP 层拒绝路径不变（票 44/53
 降级契约保持）。单位换算全部入解析层（风速 m/s→km/h、能见度 m→km、湿度/云量/
 pop [0,1]→%、风向 16 方位 compass 代码→中文八向 `WindDirCnFromCompass`），
-`services.h` 展示契约不变，页面/主页横幅消费端零改动。v7 解析函数保留为
-test-only 新旧并行验证参照（Phase D 实调绿后退役）。解析层纯函数 + 固定样例
-宿主测试的架构决策不变（工单 12 选型时预留的"只改 weather_model.cc 解析段"
-路径兑现）。
+`services.h` 展示契约不变，页面/主页横幅消费端零改动。v7 参照解析器已随票 59
+退役删除（票 58 Phase D 真机 v1 实调绿后条件成就；等价性验证结论归档
+evidence/t58/round1/parallel_verification.md）。归因透传（票 59，R4 用户二次
+批注终态）：`metadata.attributions` → `WeatherNow.attribution`（数组逗号拼接
+全量透传，入 "天气归因" 日志留证）→ **仅作显示门控**——屏上文案为 PageChrome
+静态 "By QWeather"（home/weather 数据态显示；条款偏差【品牌名≠数组 URL 内容】
+用户 2026-12-27 裁决接受，"特殊设备例外"协商列可选待办，票 59 Comments）。
+解析层纯函数 + 固定样例宿主测试的架构决策不变（工单 12 选型时预留的"只改
+weather_model.cc 解析段"路径兑现）。
 
 **降级（交付物 6，状态机 `ClassifyWeatherStatus`）**：无 Key 且无数据 →
 居中引导页（Web 配置页/`webcfg on` 填 Key）；已配置无数据 → "正在获取…/

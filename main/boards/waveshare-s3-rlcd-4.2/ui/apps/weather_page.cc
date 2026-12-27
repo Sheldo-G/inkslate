@@ -55,6 +55,9 @@ constexpr int kFtY = 183;                         //        现象文案
 constexpr int kColW = 80;
 constexpr int kIconSize = 48;
 constexpr int kChartX = 4, kChartY = 202, kChartW = 392, kChartH = 86;  // ③ 折线图区
+// 归属行（工单 59 R4 二次批注裁决）：撤 R2 头部底边带 B 位，迁至 chrome 底部
+// 快捷键提示带右端（PageChrome 归属行，"By QWeather" 静态文案右对齐贴屏幕下
+// 边缘）——本页只驱动显隐门控（RefreshAll：数据态 && attributions 非空）。
 
 // 点阵图标 → 资产（inverted=true 走反色变体，① 白底实况行用）
 const lv_image_dsc_t* IconImage(WeatherIcon icon, bool inverted) {
@@ -369,6 +372,14 @@ void WeatherPage::RefreshAll() {
         if (age < 0) age = -1;
     }
     status_ = ClassifyWeatherStatus(now.valid, configured, age);
+
+    // 归属行门控（工单 59 R4，chrome hint 带右端）：数据态（kLive/kStale——缓存
+    // 数据照常显示则归因照常伴随）&& attributions 非空（AI 覆盖写入无归因 →
+    // 隐藏，不 false attribution）；引导/kNoData 态 false。逻辑态未变短路，
+    // 1Hz 调用零脏区（分钟跳字 flush 基线不回退）。
+    chrome_.SetAttributionVisible((status_ == WeatherStatus::kLive ||
+                                   status_ == WeatherStatus::kStale) &&
+                                  !now.attribution.empty());
 
     // 城市（chrome 中区 kCustom；引导态回退配置城市）
     const std::string city = now.city.empty()

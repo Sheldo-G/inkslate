@@ -1,5 +1,5 @@
-// 天气模型实现（工单 12，工单 58 迁移 QWeather v1）：图标映射 / 降级状态机 /
-// 文案格式化 / QWeather v1 解析（v7 遗留解析保留为 test-only 新旧并行验证参照）。
+// 天气模型实现（工单 12，工单 58 迁移 QWeather v1，工单 59 v7 参照解析退役 +
+// attribution 归因透传）：图标映射 / 降级状态机 / 文案格式化 / QWeather v1 解析。
 // 纯逻辑零硬件依赖（include 审计约束）；宿主断言测试见 ui/tests/test_framework.cc §17，
 // 固定响应样例见 ui/tests/qweather_fixtures.h。
 #include "ui/apps/weather_model.h"
@@ -258,9 +258,9 @@ bool JNum(const JsonNode* node, const char* key, double* out) {
     return false;
 }
 
-// 顶层对象解析 + code=="200" 校验（v7/GeoAPI 状态码是字符串）。
-// 工单 58 后仅 v7 遗留解析（test-only）与 GeoAPI（ParseCityLookup，不在停服
-// 清单）使用——v1 成功响应无 code 信封，各 v1 解析函数走结构校验。
+// 顶层对象解析 + code=="200" 校验（GeoAPI 状态码是字符串；v7 遗留解析已随
+// 工单 59 退役）。仅 ParseCityLookup 使用——v1 成功响应无 code 信封，各 v1
+// 解析函数走结构校验。
 bool ParseOkRoot(const std::string& json, JsonNode* root) {
     if (json.empty() || root == nullptr) {
         return false;
@@ -425,20 +425,6 @@ size_t FindTopLevelMemberValue(const std::string& json, const char* key) {
         ++i;
     }
     return std::string::npos;
-}
-
-// 顶层 code 成员值是否为字符串 "200"（与 ParseOkRoot 的 JStr 判定同语义：
-// 仅认字符串形态；缺失/数字/其它值一律 false）
-bool TopLevelCodeIs200(const std::string& json) {
-    const size_t pos = FindTopLevelMemberValue(json, "code");
-    if (pos == std::string::npos || pos >= json.size() || json[pos] != '"') {
-        return false;
-    }
-    std::string value;
-    if (ReadJsonStringRaw(json, pos, &value) == std::string::npos) {
-        return false;
-    }
-    return value == "200";
 }
 
 // 迭代顶层数组的对象元素：value_pos = FindTopLevelMemberValue 的返回位置
@@ -900,6 +886,24 @@ bool ParseWeatherCurrent(const std::string& json, WeatherNow* out) {
     if (JNum(&root, "uvIndex", &v)) {
         parsed.uv_index = static_cast<int>(std::lround(v));
     }
+    // 归因透传（工单 59，R2 逗号 join）：metadata.attributions 字符串数组按
+    // ", " 拼接（多条目仍全量——条款 docs/terms/attribution/ 完整展示不删减）。
+    // v1 三端点文档实态 = 单条归因链接，页面取 current 的 attributions 作代表
+    //（daily/hourly 文档样例同值；上游若分化再升级合并策略——票 59 落档）。
+    // 非字符串/空元素跳过（形态容错，不因此整体拒绝实况）。
+    const JsonNode* meta = JGet(&root, "metadata");
+    const JsonNode* attrs = (meta != nullptr) ? JGet(meta, "attributions") : nullptr;
+    if (attrs != nullptr && attrs->type == JsonNode::Type::kArray) {
+        for (const JsonNode& a : attrs->children) {
+            if (a.type != JsonNode::Type::kString || a.str.empty()) {
+                continue;
+            }
+            if (!parsed.attribution.empty()) {
+                parsed.attribution += ", ";  // R2：多条目逗号 join（仍全量不删减）
+            }
+            parsed.attribution += a.str;
+        }
+    }
     // 数据时刻：validTime（localTime=true 本地形态 "...T09:30+08:00"；
     // ExtractHHMM 对 UTC "Z" 形态同样取 T 后 HH:MM，两形态兼容）
     parsed.update_time = ExtractHHMM(JStr(&root, "validTime"));
@@ -1034,168 +1038,6 @@ bool ParseWeatherHourly(const std::string& json, int max_hours,
             hour.icon_code = JNum(cond, "code", &v) ? static_cast<int>(std::lround(v)) : -1;
             hour.text = JStr(cond, "text");
         }
-        hours.push_back(hour);
-        return true;
-    });
-    if (!ok || hours.empty()) {
-        return false;
-    }
-    *out_hours = std::move(hours);
-    return true;
-}
-
-// ==================== QWeather v7 遗留解析（test-only 参照，工单 58） ====================
-// 新旧并行验证专用（设备代码零调用）；退役计划见 weather_model.h 声明处注释。
-
-bool ParseWeatherNowV7(const std::string& json, WeatherNow* out) {
-    if (out == nullptr) {
-        return false;
-    }
-    JsonNode root;
-    if (!ParseOkRoot(json, &root)) {
-        return false;
-    }
-    const JsonNode* now = JGet(&root, "now");
-    if (now == nullptr || now->type != JsonNode::Type::kObject) {
-        return false;
-    }
-    double temp = 0;
-    const std::string text = JStr(now, "text");
-    if (!JNum(now, "temp", &temp) || text.empty()) {
-        return false;  // 关键字段缺失：整体判失败（out 不修改）
-    }
-    WeatherNow parsed;
-    parsed.temp_c = static_cast<float>(temp);
-    parsed.text = text;
-    double v = 0;
-    parsed.feels_like_c = JNum(now, "feelsLike", &v) ? static_cast<float>(v) : parsed.temp_c;
-    parsed.humidity_percent = JNum(now, "humidity", &v) ? static_cast<int>(std::lround(v)) : -1;
-    parsed.wind_dir = JStr(now, "windDir");
-    parsed.wind_speed_kmh = JNum(now, "windSpeed", &v) ? static_cast<float>(v) : -1.0f;
-    parsed.icon_code = JNum(now, "icon", &v) ? static_cast<int>(std::lround(v)) : -1;
-    // 工单 53：气压 hPa / 能见度 km / 云量 %（官方文档双确认单位；v7 字符串数值；
-    // cloud 可 null → JNum false → -1 逐项降级哨兵）
-    parsed.pressure_hpa = JNum(now, "pressure", &v) ? static_cast<int>(std::lround(v)) : -1;
-    parsed.visibility_km = JNum(now, "vis", &v) ? static_cast<int>(std::lround(v)) : -1;
-    parsed.cloud_percent = JNum(now, "cloud", &v) ? static_cast<int>(std::lround(v)) : -1;
-    std::string hhmm = ExtractHHMM(JStr(now, "obsTime"));
-    if (hhmm.empty()) {
-        hhmm = ExtractHHMM(JStr(&root, "updateTime"));
-    }
-    parsed.update_time = hhmm;
-    parsed.valid = true;
-    *out = parsed;  // 全部字段就绪后一次性覆盖（失败路径不触碰 out）
-    return true;
-}
-
-bool ParseWeather7dV7(const std::string& json, int max_days,
-                      std::vector<WeatherForecastDay>* out_days,
-                      WeatherNow* today_supplement) {
-    if (out_days == nullptr || max_days <= 0) {
-        return false;
-    }
-    // 工单 49：逐元素流式解析（不再建全量 DOM），语义与旧版一致
-    if (!TopLevelCodeIs200(json)) {
-        return false;
-    }
-    const size_t daily_pos = FindTopLevelMemberValue(json, "daily");
-    if (daily_pos == std::string::npos) {
-        return false;
-    }
-    std::vector<WeatherForecastDay> days;
-    std::string elem;      // 元素缓冲复用（容量随首元素增长，后续零分配）
-    JsonNode d;            // 元素 DOM 复用（ParseObject 自清 children，容量跨元素保留）
-    bool supplement_done = (today_supplement == nullptr);
-    const bool ok = ForEachArrayObject(json, daily_pos,
-                                       [&](const char* text, size_t len) -> bool {
-        if (static_cast<int>(days.size()) >= max_days) {
-            return false;  // 停止扫描（旧版 break 语义）
-        }
-        elem.assign(text, len);
-        JsonParser parser(elem.c_str());
-        if (!parser.Parse(&d) || d.type != JsonNode::Type::kObject) {
-            return true;  // 畸形元素跳过（旧版非对象 continue 语义）
-        }
-        WeatherForecastDay day;
-        int y = 0, m = 0, dd = 0;
-        const std::string fx = JStr(&d, "fxDate");
-        if (fx.size() >= 10 && std::sscanf(fx.c_str(), "%d-%d-%d", &y, &m, &dd) == 3) {
-            day.year = y;
-            day.month = m;
-            day.day = dd;
-        }
-        double v = 0;
-        day.temp_max_c = JNum(&d, "tempMax", &v) ? static_cast<float>(v) : 0.0f;
-        day.temp_min_c = JNum(&d, "tempMin", &v) ? static_cast<float>(v) : 0.0f;
-        day.icon_code = JNum(&d, "iconDay", &v) ? static_cast<int>(std::lround(v)) : -1;
-        day.text_day = JStr(&d, "textDay");
-        days.push_back(day);
-        // 今天条目回填 UV/日出日落（旧版取 daily[0]；首个可解析对象元素等价——
-        // 7d 元素无跳过路径，首元素必入 days，失败路径不触碰 supplement）
-        if (!supplement_done) {
-            supplement_done = true;
-            if (JNum(&d, "uvIndex", &v)) {
-                today_supplement->uv_index = static_cast<int>(std::lround(v));
-            }
-            const std::string sunrise = ExtractHHMM(JStr(&d, "sunrise"));
-            const std::string sunset = ExtractHHMM(JStr(&d, "sunset"));
-            if (!sunrise.empty()) today_supplement->sunrise = sunrise;
-            if (!sunset.empty()) today_supplement->sunset = sunset;
-        }
-        return true;
-    });
-    if (!ok || days.empty()) {
-        return false;  // 零结果 / 非法：out 不修改
-    }
-    *out_days = std::move(days);
-    return true;
-}
-
-bool ParseWeather24hV7(const std::string& json, int max_hours,
-                       std::vector<WeatherHour>* out_hours) {
-    if (out_hours == nullptr || max_hours <= 0) {
-        return false;
-    }
-    // 工单 49：逐元素流式解析——全量 DOM（24 条 ≈360 节点 ≈30KB 内部 SRAM）
-    // 是 fetch 窗口内存谷点根因；元素级 DOM 峰值 ~2KB。语义与旧版一致
-    // （含 402/403 订阅档拒绝形态：code!="200"）。
-    if (!TopLevelCodeIs200(json)) {
-        return false;
-    }
-    const size_t hourly_pos = FindTopLevelMemberValue(json, "hourly");
-    if (hourly_pos == std::string::npos) {
-        return false;
-    }
-    std::vector<WeatherHour> hours;
-    std::string elem;
-    JsonNode h;
-    const bool ok = ForEachArrayObject(json, hourly_pos,
-                                       [&](const char* text, size_t len) -> bool {
-        if (static_cast<int>(hours.size()) >= max_hours) {
-            return false;  // 停止扫描（旧版 break 语义）
-        }
-        elem.assign(text, len);
-        JsonParser parser(elem.c_str());
-        if (!parser.Parse(&h) || h.type != JsonNode::Type::kObject) {
-            return true;
-        }
-        double temp = 0;
-        if (!JNum(&h, "temp", &temp)) {
-            return true;  // 温度是折线图必要字段：缺失该条跳过（不占 max 名额）
-        }
-        WeatherHour hour;
-        hour.temp_c = static_cast<float>(temp);
-        const std::string hhmm = ExtractHHMM(JStr(&h, "fxTime"));
-        if (hhmm.size() >= 2) {
-            hour.hour = std::atoi(hhmm.substr(0, 2).c_str());
-        }
-        double v = 0;
-        if (JNum(&h, "pop", &v)) {
-            int pop = static_cast<int>(std::lround(v));
-            hour.pop = pop < 0 ? 0 : (pop > 100 ? 100 : pop);  // 越界夹取
-        }
-        hour.icon_code = JNum(&h, "icon", &v) ? static_cast<int>(std::lround(v)) : -1;
-        hour.text = JStr(&h, "text");
         hours.push_back(hour);
         return true;
     });

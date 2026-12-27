@@ -68,6 +68,14 @@ struct WeatherNow {
     int pressure_hpa = -1;      // 气压 hPa（v1 "1018.2" → 1018）
     int visibility_km = -1;     // 能见度 km（v1 "25160 m" → 25）
     int cloud_percent = -1;     // 云量 %（v1 "0.4" → 40；API 可缺 → -1）
+    // ---- 工单 59 增量字段（同款只扩不破模式）：v1 响应 metadata.attributions
+    // 归因透传（字符串数组按 ", " 拼接全量不删减）。R4 消费口径（用户二次批注
+    // 裁决）：屏上文案 = PageChrome 静态 "By QWeather"，本字段仅作显示门控
+    // （非空 && 页面数据态 → 显示；空 = 响应无归因/AI 覆盖写入 → 隐藏，不
+    // false attribution）；字段内容全量入 "天气归因" 日志留证（现网 URL 形态，
+    // 59 Phase D 实证）。条款偏差（屏上品牌名≠数组内容）用户裁决接受，落档
+    // 票 59 Comments ----
+    std::string attribution;
 };
 
 struct WeatherForecastDay {

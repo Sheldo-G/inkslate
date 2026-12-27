@@ -413,6 +413,11 @@ void HomePage::Refresh() {
     if (ctx_.weather != nullptr) {
         weather = ctx_.weather->GetNow();
     }
+    // 归属行门控（工单 59 R4，chrome hint 带右端"By QWeather"）：主页渲染
+    // QWeather 数据（时钟带 chip / 横幅指标格）= now.valid 且归因非空 → 显示；
+    // 无数据/AI 覆盖写入（归因空）→ 隐藏（条款"归因随数据视图"+ 不 false
+    // attribution）。逻辑态未变短路，1Hz Refresh 零脏区。
+    chrome_.SetAttributionVisible(weather.valid && !weather.attribution.empty());
 
     // ---- 对话快照（ChatFeed 互斥缓存） ----
     ChatState state = ChatState::kIdle;

@@ -116,6 +116,26 @@ void PageChrome::Build(lv_obj_t* page_root, const char* hint_text) {
     lv_label_set_long_mode(hint_label_, LV_LABEL_LONG_CLIP);
     lv_label_set_text(hint_label_, hint_text_.c_str());
 
+    // ---- 归属行（工单 59 R4，用户二次批注："By QWeather 放屏幕右下角跟快捷键
+    // 提示放一行，贴着屏幕下边缘用当前字号"）----
+    // 与 hint 同几何（y=kHintY / h=kHintH / font_hint_5x7）→ 字形基线天然对齐；
+    // 右对齐盒 x324..394（右缘 6px 边距，ink x328..393）——与头部更新戳/指标格
+    // x394 同右缘纪律。全页 hint 串盘点（票 59 Comments）：归属显示页（home 两态
+    // 22/34 字符、weather 27 字符）居中 hint 右端 ≤x302，与 ink 左界 x328 零重叠
+    // ≥26px；其余页不显示（范围裁决），几何冲突页（recorder list 47 字符右端
+    // x341 等 4 页）恰证全局方案不可行。
+    attribution_label_ = lv_label_create(page_root);
+    lv_obj_set_style_text_font(attribution_label_, &font_hint_5x7, 0);
+    lv_obj_set_style_text_color(attribution_label_, lv_color_white(), 0);
+    lv_obj_set_size(attribution_label_, 70, kHintH);
+    lv_obj_set_pos(attribution_label_, 394 - 70, kHintY);
+    lv_obj_set_style_text_align(attribution_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(attribution_label_, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(attribution_label_, kAttributionText);
+    if (!attribution_visible_) {
+        lv_obj_add_flag(attribution_label_, LV_OBJ_FLAG_HIDDEN);  // 默认隐藏（门控在页面）
+    }
+
     // 首次全量刷新（Build 后立即呈现，不等下一次 OnRedraw）
     Refresh();
 }
@@ -137,6 +157,7 @@ void PageChrome::Destroy() {
     batt_img_ = nullptr;
     right_label_ = nullptr;
     hint_label_ = nullptr;
+    attribution_label_ = nullptr;  // 工单 59 R4：逻辑态 attribution_visible_ 跨重建保持
     left_cache_.clear();
     center_cache_.clear();
     right_cache_.clear();
@@ -175,6 +196,22 @@ void PageChrome::SetHintVisible(bool visible) {
         lv_obj_remove_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(hint_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void PageChrome::SetAttributionVisible(bool visible) {
+    // 逻辑态先行（Build 前调用也生效——Build 按逻辑态挂载）；未变短路：
+    // 页面 1Hz Refresh 内重复调用零脏区（"文本不变不写"的显隐版纪律）
+    if (attribution_visible_ == visible) {
+        return;
+    }
+    attribution_visible_ = visible;
+    if (attribution_label_ != nullptr) {
+        if (visible) {
+            lv_obj_remove_flag(attribution_label_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(attribution_label_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 

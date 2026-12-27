@@ -3538,6 +3538,26 @@ int main() {
         app.router().NavigateTo("home");
         PumpFrames(app, t, 12);
         CHECK(std::vector<uint8_t>(fb, fb + kPixels) == home_base);
+
+        // 21.5b 主页归属行（工单 59 R4 范围裁决：仅渲染 QWeather 数据的页面
+        // 显示——home 数据态 && 归因非空 → hint 带右端 "By QWeather"；home hint
+        // 22 字符居中右端 x266，隔离带 ≥61px 零重叠。21.5 逐字节基线比对已过后
+        // 注入，还原 w48 归位，不影响下游）
+        {
+            rlcd_ui::WeatherNow wattr = w48;
+            wattr.attribution = "QWeather";
+            app.mocks().weather.SetNow(wattr);
+            PumpFrames(app, t, 12);
+            CHECK(home48.chrome().attribution_visible());
+            PixelStats home_attr = CountRegion(fb, 328, 289, 394, 299);
+            CHECK(home_attr.white > 80);                // 右端归属墨迹（黑底白字）
+            PixelStats home_gap = CountRegion(fb, 270, 289, 327, 299);
+            CHECK_EQ_int(home_gap.white, 0);            // hint 与归属隔离带零墨迹
+            app.mocks().weather.SetNow(w48);            // 还原（w48 归因空 → 隐藏）
+            PumpFrames(app, t, 12);
+            CHECK(!home48.chrome().attribution_visible());
+        }
+
         // 还原 24h 默认曲线（本段恒温 hourly 仅为 pop 峰值指标；21.B 折线图
         // 断言期望默认 Mock 曲线 2..15）
         {
@@ -3571,7 +3591,8 @@ int main() {
         PixelStats head_ext = CountRegion(fb, 0, 88, 399, 95);
         CHECK(head_ext.white > 2000);                   // 头部白底延伸（旧增强行区并入）
         PixelStats old_info = CountRegion(fb, 8, 87, 392, 95);
-        CHECK(old_info.white > old_info.black * 3);     // 旧黑底白字增强行已撤（白底接管）
+        CHECK(old_info.white > old_info.black * 3);     // 旧黑底白字增强行已撤（白底接管；
+                                                        // R4 起恒空白——归属行迁 ④ 提示带，21.9）
         PixelStats grid48 = CountRegion(fb, 232, 46, 394, 86);
         CHECK(grid48.black > 40);                       // 指标格两行墨迹（含新日出落图标）
         PixelStats sunpair = CountRegion(fb, 344, 46, 398, 86);
@@ -3602,6 +3623,40 @@ int main() {
         app.mocks().weather.SetConfigured(true);
         app.mocks().weather.SetNow(sh);
         PumpFrames(app, t, 45);
+
+        // 21.9 归属行（工单 59 R4，用户二次批注裁决："By QWeather 放屏幕右下角
+        // 跟快捷键提示放一行贴下边缘"）：chrome 提示带右端右对齐静态文案
+        //（y289..299，与 hint 同几何基线对齐；ink x328..393）。门控 = 数据态 &&
+        // attributions 非空；与 hint 居中文案零重叠（weather hint 27 字符居中
+        // 右端 x281，隔离带 ≥46px；全页 hint 盘点见票 59 Comments）。R2 的 B 位
+        // 头部底边带已撤 → y87..95 恢复恒空白（21.6 old_info 语义复原）。
+        rlcd_ui::WeatherNow attr59 = sh;
+        attr59.attribution = "https://developer.qweather.com/attribution.html";
+        app.mocks().weather.SetNow(attr59);
+        PumpFrames(app, t, 45);
+        CHECK(wx48.chrome().attribution_visible());     // 数据态+归因非空 → 显示
+        PixelStats attr_ink = CountRegion(fb, 328, 289, 394, 299);
+        CHECK(attr_ink.white > 80);                     // "By QWeather" 白字墨迹（黑底）
+        PixelStats hint_ink = CountRegion(fb, 100, 289, 300, 299);
+        CHECK(hint_ink.white > 80);                     // hint 居中文案完好共存
+        PixelStats sep_gap = CountRegion(fb, 284, 289, 327, 299);
+        CHECK_EQ_int(sep_gap.white, 0);                 // hint 右端与归属间隔离带零墨迹
+        PixelStats strip59 = CountRegion(fb, 8, 87, 392, 95);
+        CHECK(strip59.white > strip59.black * 3);       // B 位已撤：头部底边带恒空白
+        PixelStats grid59 = CountRegion(fb, 232, 46, 394, 86);
+        CHECK_EQ_int(grid59.black, grid48.black);       // 指标格墨迹与基线等量（无 B 位残留）
+        // 引导态转换：数据态（归属显示中）→ 引导 → 门控隐藏
+        app.mocks().weather.SetNow(none48b);
+        app.mocks().weather.SetConfigured(false);
+        PumpFrames(app, t, 45);
+        CHECK(!wx48.chrome().attribution_visible());
+        // 无归因数据态（AI 覆盖写入形态）→ 隐藏（不 false attribution）
+        app.mocks().weather.SetConfigured(true);
+        app.mocks().weather.SetNow(sh);                 // sh.attribution 为空
+        PumpFrames(app, t, 45);
+        CHECK(!wx48.chrome().attribution_visible());
+        PixelStats attr_off = CountRegion(fb, 328, 289, 394, 299);
+        CHECK_EQ_int(attr_off.white, 0);
 
         // 还原注入
         app.mocks().calendar.Clear();

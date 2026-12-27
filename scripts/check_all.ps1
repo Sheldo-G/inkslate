@@ -7,6 +7,7 @@
 #
 # 段清单（全量模式）：
 #   1. format   ui/tests/audit_format.py          行宽审计（工单 36⑤）
+#   1b.secrets  scripts/audit_secrets.py          推送前秘密扫描（工单 59C；Fast 同款执行）
 #   2. host     ui/tests/run_tests.ps1            宿主框架测试 + include/contract/buildcfg 三审计
 #   3. lunar    test/host/lunar/build_and_run.ps1 农历/节气引擎宿主测试
 #   4. sim      sim/tests/run_sim_tests.ps1       模拟器 core + render（CMake/Ninja）
@@ -137,6 +138,12 @@ Write-Host "仓库：$repoRoot    日志目录：$logDir"
 Invoke-Segment -Name 'format' -Kind 'py' `
     -Target (Join-Path $boardDir 'ui\tests\audit_format.py') `
     -CountPattern '扫描 (\d+) 文件' -CountSuffix '文件' -SkipIfMissing 'python'
+
+# ---- 1b. 秘密扫描（工单 59C：推送前字面量凭据门禁；Fast 子集同款执行——
+#      P0 事故教训：秘密下架必须拦在 commit/push 前，30s 预算内）----
+Invoke-Segment -Name 'secrets' -Kind 'py' `
+    -Target (Join-Path $repoRoot 'scripts\audit_secrets.py') `
+    -CountPattern 'scanned=(\d+)' -CountSuffix '文件' -SkipIfMissing 'python'
 
 # ---- 2. 宿主框架测试 + include/contract/buildcfg 审计 ----
 Invoke-Segment -Name 'host' -Kind 'ps' `

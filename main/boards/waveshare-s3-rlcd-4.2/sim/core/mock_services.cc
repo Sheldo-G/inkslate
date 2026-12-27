@@ -128,6 +128,10 @@ MockWeather::MockWeather() {
     now_.pressure_hpa = 1013;
     now_.visibility_km = 16;
     now_.cloud_percent = 40;
+    // 工单 59 R2：归因透传默认假数据 = 规范实践形态（票 59 R2 批注口径 "By
+    // QWeather"；metadata 文档"数据提供方名称"合法形态）——现网证据 URL 形态
+    // 的对照渲染见 evidence/t59/round2 验收页（两形态同一渲染式，位置按最长预算）
+    now_.attribution = "QWeather";
 
     // 默认 5 日预报（今天 + 未来 4 天；6 类图标覆盖 5 类 + 混合归并样例：
     // 雷阵雨→雨、雨夹雪→雪；含 -9° 极寒边界）

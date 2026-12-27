@@ -341,6 +341,9 @@ int main(int argc, char** argv) {
         w.wind_speed_kmh = 12; w.sunrise = "06:32"; w.sunset = "17:45"; w.valid = true;
         // 工单 53 三字段（缺省 -1 逐项降级 → 格阵不全）：演示值取测试 fixture 同款
         w.pressure_hpa = 1018; w.visibility_km = 25; w.cloud_percent = 40;
+        // 工单 59 R4：归因透传（生产实况 = 和风数据必带 attributions）→ 主页
+        // hint 带右端 "By QWeather" 归属行上屏（范围裁决：home/weather 数据态）
+        w.attribution = "QWeather";
         app.mocks().weather.SetNow(w);
         app.router().NavigateTo("home");
         app.home().InvalidateData();

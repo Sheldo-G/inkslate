@@ -56,6 +56,15 @@ public:
     static constexpr int kContentBottom = kHintY;  // 页面内容区结束 y（提示行上方，不含）
     static constexpr int kContentH = kContentBottom - kContentTop;  // 可用内容高（265）
 
+    // 归属行文案（工单 59 R4，用户二次批注裁决原话："文字就保留By QWeather放到
+    // 屏幕右下角跟快捷键提示放一行，贴着屏幕下边缘用当前字号显示"）。静态字面
+    // 文案——合规偏差落档（票 59 Comments，用户 2026-12-27 裁决接受）：屏上品牌名
+    // ≠ metadata.attributions 数组内容（现网实证为归因 URL，59 Phase D 日志），
+    // 条款"完整展示数组内容"偏差由"特殊设备例外"协商待办兜底（不阻塞关单）。
+    // 显示门控 = 页面渲染 QWeather 数据 && attributions 非空（SetAttributionVisible；
+    // 归因触发语义保留——无归因数据（AI 覆盖写入）不 false attribution）。
+    static constexpr const char* kAttributionText = "By QWeather";
+
     // 状态栏中区内容模式（默认温湿度；工单 44 天气页定制"城市+实况"）
     enum class Center : uint8_t {
         kEnv,     // SHTC3 温湿度（默认）
@@ -92,6 +101,11 @@ public:
     // 动态更新提示行文案（多视图页用：music 列表/播放/推流三视图键位不同）。
     // 单视图页在 Build 时一次性传入 kHintText 即可，无需调用本方法。
     void SetHintText(const char* text);
+    // 归属行显隐（工单 59 R4）：逻辑态跨 Build/Destroy 保持（center_mode_ 同款），
+    // 未变短路不制造脏区（页面 1Hz Refresh 内调用安全——"文本不变不写"纪律的
+    // 显隐版）。仅渲染 QWeather 数据的页面在数据态开启（home/weather，条款
+    // "归因随数据视图"语义；范围裁决与全页 hint 几何盘点见票 59 Comments）。
+    void SetAttributionVisible(bool visible);
     // 语义标签版视图切换（工单 54）：Publish 进 KeySemanticsBoard + 提示行
     // 同源拼装一步到位（替换多视图页的 SetHintText 调用点）。
     void SetKeySemantics(const char* page_id, const KeySemantics& sem);
@@ -100,6 +114,7 @@ public:
     // ===== 测试/验收观测面（外部行为，不断言内部实现）=====
     bool bar_visible() const;
     bool hint_visible() const;
+    bool attribution_visible() const { return attribution_visible_; }  // 工单 59 R4 逻辑态
     const std::string& hint_text() const { return hint_text_; }
     const std::string& left_text() const { return left_cache_; }    // 时间+日期
     const std::string& center_text() const { return center_cache_; }// 温湿度/自定义
@@ -125,11 +140,16 @@ private:
     lv_obj_t* right_label_ = nullptr;  // 右：电池 % 文本
     // 底部提示行（5×7，白字黑底）
     lv_obj_t* hint_label_ = nullptr;
+    // 归属行（工单 59 R4）：提示带右端右对齐静态文案，与 hint 同几何
+    //（y=kHintY/h=kHintH/font_hint_5x7 → 基线天然对齐）；右缘 x394 与头部更新戳
+    // 同右缘纪律；ink x328..393（11 字符 adv 6px）
+    lv_obj_t* attribution_label_ = nullptr;
 
     // 配置（逻辑态，跨 Destroy/重建保持）
     Center center_mode_ = Center::kEnv;
     std::string center_custom_;
     std::string hint_text_;
+    bool attribution_visible_ = false;  // 工单 59 R4 归属行显隐（数据态门控由页面驱动）
     KeySemantics sem_;  // 工单 54：本页当前视图语义标签（单一事实源快照）
 
     // "变化才写"渲染缓存（视图态，Destroy 复位）

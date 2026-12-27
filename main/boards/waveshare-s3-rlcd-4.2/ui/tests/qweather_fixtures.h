@@ -1,17 +1,20 @@
 #ifndef RLCD_UI_TESTS_QWEATHER_FIXTURES_H
 #define RLCD_UI_TESTS_QWEATHER_FIXTURES_H
 
-// QWeather 固定响应样例（宿主测试用）。
+// QWeather 天气 API v1 固定响应样例（宿主测试用；工单 58 迁移引入，工单 59
+// v7 历史样例随 ParseWeather*V7 参照解析器一同退役删除——新旧并行验证结论已
+// 归档 evidence/t58/round1/parallel_verification.md）。
 //
-// ==== v1 样例（工单 58 迁移后主用）====
+// ==== v1 样例 ====
 // 字段形态事实源：dev.qweather.com 官方 v1 文档响应示例（/weather/v1/current、
 // /weather/v1/daily、/weather/v1/hourly，2026-12-26 抓取核对）；错误形态取
 // 错误码文档 problem+json 示例（HTTP 400/401/403）。数值为手工构造的测试值，
-// 与下方 v7 历史样例同场景对齐（苏州 2026-12-05 09:30 多云 12°），供新旧双
-// 解析器等价断言（公告迁移建议第 3 条）逐字段对照。
+// 场景锚定苏州 2026-12-05 09:30 多云 12°（v7 时代样例同场景，历史等价断言的
+// 期望值经票 59 移植为 v1 单侧绝对断言，见 test_framework §17）。
 // 溯源说明（票 58 纪律）：真 Key 仅存于设备 NVS（用户经 Web 配置页录入，
 // dev 机无明文），现网 curl 抓样不可行 → 按票面预案回退"按官方文档手工构造"；
-// 真 Key 实调对照留 Phase D 真机轮（现网响应与本样例的结构差异核对）。
+// 票 58 Phase D 真机实调已复核现网形态（localTime 本地时间串/daily 本地日界/
+// condition.code 值域，evidence/t58/phaseD/SUMMARY.md），与本样例结构一致。
 // v1 形态要点：无 code 信封（成功 = HTTP 200 + metadata）；数值为 JSON 数字
 // （非 v7 字符串）；嵌套 .value/.unit；湿度/云量/pop 为 [0,1] 比率；风速 m/s；
 // 能见度 m；风向为 16 方位 compass 代码；时间为 localTime=true 本地形态
@@ -82,7 +85,39 @@ static const char* const kWxV1CurrentNoUnitSample = R"JSON({
   "wind": { "speed": { "value": 9.17 } }
 })JSON";
 
-// /weather/v1/daily 样例（days=2，与 kWx7dSample 同场景：day1 多云 14/8°
+// /weather/v1/current 多条归因（工单 59 R2：条款要求数组内容全部展示——解析层
+// 按 ", " 逗号拼接仍全量；非字符串/空元素跳过不拒绝。天气端点文档实态为单条
+// URL，多条形态按 metadata 文档"归因链接、数据提供方名称或其他信息"构造）
+static const char* const kWxV1CurrentMultiAttrSample = R"JSON({
+  "metadata": {
+    "tag": "fixture-tag-multiattr",
+    "attributions": ["https://developer.qweather.com/attribution.html", "QWeather Data", 42, ""]
+  },
+  "validTime": "2026-12-05T09:30+08:00",
+  "condition": { "text": "多云", "code": "101" },
+  "temperature": { "value": 12.34, "unit": "°C" }
+})JSON";
+
+// /weather/v1/current 归因=数据提供方名称形态（metadata 文档：数组内容可为
+// "归因链接、数据提供方名称或其他必须展示的信息"）。R4 起屏上文案为 PageChrome
+// 静态 "By QWeather"（用户裁决），本字段仅作显示门控——两形态（URL/名称）
+// 门控语义一致，透传断言覆盖两形态。
+static const char* const kWxV1CurrentNameAttrSample = R"JSON({
+  "metadata": { "tag": "fixture-tag-nameattr", "attributions": ["QWeather"] },
+  "validTime": "2026-12-05T09:30+08:00",
+  "condition": { "text": "多云", "code": "101" },
+  "temperature": { "value": 12.34, "unit": "°C" }
+})JSON";
+
+// /weather/v1/current 无 metadata（归因缺失 → attribution 空串 → 归属行隐藏；
+// 实况主体照常有效——归因是展示增强不是关键字段）
+static const char* const kWxV1CurrentNoMetaSample = R"JSON({
+  "validTime": "2026-12-05T09:30+08:00",
+  "condition": { "text": "晴", "code": "100" },
+  "temperature": { "value": 12.0, "unit": "°C" }
+})JSON";
+
+// /weather/v1/daily 样例（days=2，同场景：day1 多云 14/8°
 // UV5 日出 06:32 日落 16:51；day2 雷阵雨 13/-9°——含白天/夜间分段全形态，
 // 解析只取全全天极值 + daytime.condition，票 58 决策）
 static const char* const kWxV1DailySample = R"JSON({
@@ -200,7 +235,7 @@ static const char* const kWxV1DailyEmptySample = R"JSON({
   "days": []
 })JSON";
 
-// /weather/v1/hourly 样例（hours=6，与 kWx24hSample 同场景：10-15 时
+// /weather/v1/hourly 样例（hours=6，同场景：10-15 时
 // 12/13/14/-9/40/15°，pop 0/10/20/80/缺/越界 1.5——含 temperature 缺失、
 // condition 缺失条目，v7 版语义逐项对齐）
 static const char* const kWxV1HourlySample = R"JSON({
@@ -333,134 +368,6 @@ static const char* const kWxGeoSample = R"JSON({
 
 // /geo/v2/city/lookup 无匹配
 static const char* const kWxGeoNoMatchSample = R"JSON({ "code": "404", "location": [] })JSON";
-
-// ==== v7 历史样例（工单 12/44/53 时代；ParseWeather*V7 test-only 参照解析器
-// 专用——新旧并行验证的旧侧输入，Phase D 验证绿后随 V7 解析器一同退役）====
-// v7 特点：数值字段全部是字符串（"12"）、湿度为百分比、风速 km/h、
-// windDir 带"风"字、sunrise/sunset 为 "HH:MM"、顶层 code 信封。
-
-// /v7/weather/now 完整样例（2026-12-05 09:30 苏州）
-static const char* const kWxNowSample = R"JSON({
-  "code": "200",
-  "updateTime": "2026-12-05T09:35+08:00",
-  "fxLink": "https://www.qweather.com/weather/suzhou-101190401.html",
-  "now": {
-    "obsTime": "2026-12-05T09:30+08:00",
-    "temp": "12",
-    "feelsLike": "4",
-    "icon": "101",
-    "text": "多云",
-    "wind360": "45",
-    "windDir": "东北风",
-    "windScale": "3",
-    "windSpeed": "33",
-    "humidity": "100",
-    "precip": "0.0",
-    "pressure": "1018",
-    "vis": "25",
-    "cloud": "40",
-    "dew": "-1"
-  },
-  "refer": {
-    "sources": ["QWeather"],
-    "license": ["QWeather Developers License"]
-  }
-})JSON";
-
-// /v7/weather/now 缺字段样例（无 humidity/windSpeed/feelsLike/icon）
-static const char* const kWxNowMinimalSample = R"JSON({
-  "code": "200",
-  "updateTime": "2026-12-05T09:35+08:00",
-  "now": { "obsTime": "2026-12-05T09:30+08:00", "temp": "-9", "text": "晴",
-           "windDir": "西北风", "windScale": "2" }
-})JSON";
-
-// /v7/weather/now 鉴权失败
-static const char* const kWxNowAuthFailSample = R"JSON({
-  "code": "401", "updateTime": "2026-12-05T09:35+08:00"
-})JSON";
-
-// /v7/weather/7d 样例（取 2 天，含雷阵雨归并 + 极寒 -9°）
-static const char* const kWx7dSample = R"JSON({
-  "code": "200",
-  "updateTime": "2026-12-05T11:00+08:00",
-  "daily": [
-    {
-      "fxDate": "2026-12-05",
-      "sunrise": "06:32",
-      "sunset": "16:51",
-      "moonrise": "17:20",
-      "moonSet": "07:42",
-      "moonPhase": "满月",
-      "tempMax": "14",
-      "tempMin": "8",
-      "iconDay": "101",
-      "textDay": "多云",
-      "iconNight": "104",
-      "textNight": "阴",
-      "wind360Day": "45",
-      "windDirDay": "东北风",
-      "windScaleDay": "3",
-      "windSpeedDay": "33",
-      "humidity": "62",
-      "precip": "0.0",
-      "uvIndex": "5",
-      "pressure": "1020"
-    },
-    {
-      "fxDate": "2026-12-06",
-      "sunrise": "06:33",
-      "sunset": "16:50",
-      "tempMax": "13",
-      "tempMin": "-9",
-      "iconDay": "302",
-      "textDay": "雷阵雨",
-      "uvIndex": "2",
-      "humidity": "80"
-    }
-  ]
-})JSON";
-
-// /v7/weather/7d 零结果（城市无预报数据）
-static const char* const kWx7dEmptySample =
-    R"JSON({ "code": "204", "updateTime": "", "daily": [] })JSON";
-
-// /v7/weather/24h 样例（工单 44：6 条，含温度极值 -9/40、pop 缺失、icon/text 缺失）。
-// fxTime 形态与 now/7d 一致（ISO8601 本地时间 + 时区偏移）。
-static const char* const kWx24hSample = R"JSON({
-  "code": "200",
-  "updateTime": "2026-12-05T09:35+08:00",
-  "fxLink": "https://www.qweather.com/weather/suzhou-101190401.html",
-  "hourly": [
-    { "fxTime": "2026-12-05T10:00+08:00", "temp": "12", "icon": "101", "text": "多云",
-      "pop": "0", "humidity": "62", "windDir": "东北风", "windScale": "3", "windSpeed": "33" },
-    { "fxTime": "2026-12-05T11:00+08:00", "temp": "13", "icon": "101", "text": "多云", "pop": "10" },
-    { "fxTime": "2026-12-05T12:00+08:00", "temp": "14", "icon": "100", "text": "晴", "pop": "20" },
-    { "fxTime": "2026-12-05T13:00+08:00", "temp": "-9", "icon": "402", "text": "小雪", "pop": "80" },
-    { "fxTime": "2026-12-05T14:00+08:00", "temp": "40" },
-    { "fxTime": "2026-12-05T15:00+08:00", "temp": "15", "pop": "150" }
-  ],
-  "refer": { "sources": ["QWeather"], "license": ["QWeather Developers License"] }
-})JSON";
-
-// /v7/weather/24h 空数组（城市无逐小时数据）
-static const char* const kWx24hEmptySample =
-    R"JSON({ "code": "204", "updateTime": "", "hourly": [] })JSON";
-
-// /v7/weather/24h 订阅档不含（免费订阅不带 24h 时的形态之一；402 超额/403 无权限同走
-// ParseOkRoot code!="200" 拒绝分支）
-static const char* const kWx24hDeniedSample = R"JSON({
-  "code": "402", "updateTime": "2026-12-05T09:35+08:00"
-})JSON";
-
-// /v7/weather/24h 全部条目缺 temp（关键字段缺失 → 无有效条目 → 失败）
-static const char* const kWx24hNoTempSample = R"JSON({
-  "code": "200",
-  "hourly": [
-    { "fxTime": "2026-12-05T10:00+08:00", "pop": "30" },
-    { "fxTime": "2026-12-05T11:00+08:00", "text": "多云" }
-  ]
-})JSON";
 
 // 非法 JSON
 static const char* const kWxBrokenSample = "{ oops not json";

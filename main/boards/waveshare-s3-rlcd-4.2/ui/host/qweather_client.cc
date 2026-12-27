@@ -495,6 +495,10 @@ bool QWeatherClient::RunFetchCycle(const Config& cfg) {
              now.uv_index, now.update_time.c_str(), now.icon_code, d0.icon_code,
              h0.icon_code, d0.year, d0.month, d0.day, lt.tm_year + 1900, lt.tm_mon + 1,
              lt.tm_mday, h0.hour, lt.tm_hour);
+    // 工单 59 R3 增补：归因透传现网实证（R2 差异声明决策点的活数据采集——
+    // 现网 metadata.attributions 实态是 URL 还是名称形态，本行一锤定音；
+    // 空 [] = 上游未带归因 → 归属行隐藏）
+    ESP_LOGI(TAG, "天气归因: [%s]", now.attribution.c_str());
     return true;
 }
 

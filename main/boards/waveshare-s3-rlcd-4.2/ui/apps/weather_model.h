@@ -154,10 +154,19 @@ std::string WindDirCnFromCompass(const char* compass);
 // wind_speed_kmh(m/s→km/h)/icon_code(condition.code)/uv_index(**current 直填**，
 // 工单 58 撤销 v7"借 7d 回填"路径)/pressure_hpa(pressure.value 海平面)/
 // visibility_km(visibility 米→km)/cloud_percent(cloudCover [0,1]→%)/
+// attribution(metadata.attributions 数组按空格拼接——工单 59 归因透传)/
 // update_time(validTime 的 HH:MM)/valid=true。city 由调用方填（配置城市）；
 // sunrise/sunset 不在 current 响应，由 ParseWeatherDaily 从今天条目补。
 // 关键字段 = temperature.value + condition.text，缺失整体判失败。
 bool ParseWeatherCurrent(const std::string& json, WeatherNow* out);
+
+// 归因透传字段消费口径（工单 59 R4，用户二次批注裁决）：屏上文案 = PageChrome
+// 静态 "By QWeather"（kAttributionText），attribution 字段仅作**显示门控**
+// （非空 && 数据态 → 显示；空 → 隐藏，AI 覆盖写入等非和风数据不 false
+// attribution）——字段内容仍全量透传（现网 URL 形态入日志留证，qweather_client
+// "天气归因" 打点）。合规偏差落档（票 59 Comments，用户 2026-12-27 裁决接受）：
+// 屏上品牌名 ≠ 数组内容；"与和风协商特殊设备例外"列可选待办不阻塞关单。
+// （R1/R2 的 ComposeWeatherAttribution 渲染函数已随 R4 静态文案裁决退役。）
 
 // 每日预报：/weather/v1/daily → days[] 取前 max_days 天填 out_days
 // （forecastStartTime 首 10 字符→y/m/d【localTime=true 本地日期】、
@@ -178,18 +187,6 @@ bool ParseWeatherDaily(const std::string& json, int max_days,
 // HttpGet 拒绝不到达本函数——折线图区降级隐藏语义与 v7 时代一致，票 44/53 契约）。
 bool ParseWeatherHourly(const std::string& json, int max_hours,
                         std::vector<WeatherHour>* out_hours);
-
-// ---------- v7 遗留解析（test-only 参照，工单 58 迁移期保留） ----------
-// 新旧并行验证（公告迁移建议第 3 条）需要 v7 旧样例 × 旧解析器与 v1 新样例 ×
-// 新解析器同二进制共存对照；设备代码零调用（qweather_client.cc 已切 v1）。
-// 退役时点：Phase D 真机 v1 实调验证绿后由后续清理票删除（票 58 Comments 落档）。
-// 契约与 v7 时代一致：顶层 code 非 "200" 或结构缺失/JSON 非法 → false，out 不修改。
-bool ParseWeatherNowV7(const std::string& json, WeatherNow* out);
-bool ParseWeather7dV7(const std::string& json, int max_days,
-                      std::vector<WeatherForecastDay>* out_days,
-                      WeatherNow* today_supplement);
-bool ParseWeather24hV7(const std::string& json, int max_hours,
-                       std::vector<WeatherHour>* out_hours);
 
 // 城市搜索：location 数组首个匹配 → lat/lon（度）、name（规范名）、id（LocationID）。
 // 任一 out 可为 nullptr（跳过该字段）。（GeoAPI v2 不在 v7 停服清单——票 58 不动；
