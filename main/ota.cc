@@ -3,6 +3,7 @@
 #include "system_info.h"
 #include "settings.h"
 #include "assets/lang_config.h"
+#include "activation_retry_policy.h"  // 工单 55：kOtaHttpTimeoutMs（SetTimeout 收紧）
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -57,6 +58,11 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     auto& board = Board::GetInstance();
     auto network = board.GetNetwork();
     auto http = network->CreateHttp(0);
+    // 工单 55：header/content 等待守护 30s（组件默认）→ 15s（健康路径激活
+    // P99 2-11s，余量 36%；总预算守护见 application.cc RunGuardedOtaCall）。
+    // 注意：SetTimeout 守护不到 connect/handshake 段（组件 EspSsl 不设
+    // esp_tls cfg.timeout_ms，根因与缓解见 activation_retry_policy.h 头注）。
+    http->SetTimeout(static_cast<int>(kOtaHttpTimeoutMs));
     auto user_agent = SystemInfo::GetUserAgent();
     http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
@@ -286,6 +292,10 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    // 工单 55：同 SetupHttp 收紧（15s）——流式下载不入 45s 预算守护（正常
+    // 下载本为分钟级长任务），但 Open/每段读取的挂起形态由组件守护有限化
+    // （超时 → Download/Upgrade 失败返回 → 上层 Alert/重试可见，不再 ∞ 挂起）。
+    http->SetTimeout(static_cast<int>(kOtaHttpTimeoutMs));
     if (!http->Open("GET", firmware_url)) {
         ESP_LOGE(TAG, "Failed to open HTTP connection");
         return false;

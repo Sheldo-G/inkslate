@@ -31,6 +31,8 @@ set(SOURCES "audio/audio_codec.cc"
             "mcp_server.cc"
             "system_info.cc"
             "application.cc"
+            # 媒体共享资源桥（工单 62 微轮 #2）：推流路径 × 板级 seam 的板级无关函数指针表
+            "media_resource_bridge.cc"
             "ota.cc"
             "settings.cc"
             "device_state_machine.cc"

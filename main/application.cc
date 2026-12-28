@@ -13,7 +13,11 @@
 #include <cstring>
 #include <algorithm>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <cJSON.h>
+#include "activation_retry_policy.h"  // 工单 55：激活退避/预算纯策略（宿主断言同源）
+#include "ota_guard_policy.h"         // 工单 55：OTA 守护状态机纯判定段
+#include "media_resource_bridge.h"    // 工单 62 微轮 #2：推流=解码器/输出第三源接线桥
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 #include <font_awesome.h>
@@ -74,6 +78,41 @@ Application::~Application() {
 bool Application::SetDeviceState(DeviceState state) {
     return state_machine_.TransitionTo(state);
 }
+
+// ===== 工单 55：OTA 调用总预算守护（静态状态 + 常驻 worker）=====
+// 弱信号（RSSI ≤-85）下 78/esp-ml307 3.6.3 EspSsl::Connect → esp_tls_conn_new_sync
+// 不设 cfg.timeout_ms → IDF while(1) 无总时长检查（SO_RCVTIMEO 10s → mbedtls
+// WANT_READ → 无限重试），实测挂起 >290s（Phase D session1_BEF.log：Ota 日志后
+// 全静默）。组件层不可注入（managed_components gitignored），3.8.x 修复为
+// breaking API（另立后续票）→ 应用层守护：常驻唯一 worker 执行阻塞调用，
+// 主调方限时 kActivationCallBudgetMs 等待；超时僵尸化（唯一、零堆积泄漏），
+// 按 ESP_ERR_TIMEOUT 进退避记账。状态机纯判定段 ota_guard_policy.h 宿主断言同源。
+namespace {
+constexpr EventBits_t kOtaJobPosted = 1 << 0;
+constexpr EventBits_t kOtaJobDone = 1 << 1;
+TaskHandle_t s_ota_guard_task = nullptr;
+EventGroupHandle_t s_ota_guard_eg = nullptr;
+std::atomic<int> s_ota_guard_state{kOtaGuardIdle};
+std::function<esp_err_t()> s_ota_guard_fn;
+esp_err_t s_ota_guard_result = ESP_OK;
+
+void OtaGuardWorkerMain(void*) {
+    for (;;) {
+        xEventGroupWaitBits(s_ota_guard_eg, kOtaJobPosted, pdTRUE, pdFALSE, portMAX_DELAY);
+        const esp_err_t result = s_ota_guard_fn();
+        s_ota_guard_result = result;
+        // 完成迁移：正常 Busy→Idle；迟到（主调方已超时）Abandoned→Idle 结果丢弃。
+        // 置 done 位前先迁状态：主调方醒来即见 Idle，下一轮投递无竞态；迟到场景
+        // done 位残留由下一轮 Clear-before-post 覆盖（policy 头文件竞态注记）。
+        int expected = kOtaGuardBusy;
+        if (!s_ota_guard_state.compare_exchange_strong(expected, kOtaGuardIdle)) {
+            expected = kOtaGuardAbandoned;
+            s_ota_guard_state.compare_exchange_strong(expected, kOtaGuardIdle);
+        }
+        xEventGroupSetBits(s_ota_guard_eg, kOtaJobDone);
+    }
+}
+}  // namespace
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -338,7 +377,14 @@ void Application::HandleActivationDoneEvent() {
     audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
 
     // Release OTA object after activation is complete
-    ota_.reset();
+    // 工单 55：僵尸 worker 未归时跳过释放——迟到返回的 OTA 调用仍会访问
+    // ota_（防悬垂）；代价 = 泄漏一个 Ota 对象（仅弱信号挂起极端形态），
+    // 远小于 use-after-free。守护状态机见 ota_guard_policy.h。
+    if (!OtaGuardHasZombie(s_ota_guard_state.load())) {
+        ota_.reset();
+    } else {
+        ESP_LOGW(TAG, "OTA 守护：僵尸 worker 未归，跳过 ota_ 释放（防悬垂，工单 55）");
+    }
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 }
@@ -418,42 +464,88 @@ void Application::CheckAssetsVersion() {
     display->SetEmotion("microchip_ai");
 }
 
+esp_err_t Application::RunGuardedOtaCall(std::function<esp_err_t()> fn) {
+    if (s_ota_guard_eg == nullptr) {
+        s_ota_guard_eg = xEventGroupCreate();
+    }
+    int expected = kOtaGuardIdle;
+    if (!s_ota_guard_state.compare_exchange_strong(expected, kOtaGuardBusy)) {
+        // Busy/Abandoned：上一轮调用仍挂起（僵尸 worker 未归）→ 本轮直接计
+        // 失败，零新调用零泄漏增长（CanPost 拒绝迁移，宿主断言穷举）。
+        ESP_LOGW(TAG, "OTA 守护：上一轮调用仍挂起（弱信号僵尸 worker，state=%d），本轮计超时",
+                 expected);
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_ota_guard_task == nullptr) {
+        // 栈 8192：TLS 握手（mbedtls）+ cJSON 解析 + std::string 保守值
+        // （activation 任务实测水位 5044，worker 同调用链再加守护余量）。
+        xTaskCreate(OtaGuardWorkerMain, "ota_guard", 8192, nullptr, 5, &s_ota_guard_task);
+    }
+    s_ota_guard_fn = std::move(fn);
+    xEventGroupClearBits(s_ota_guard_eg, kOtaJobDone);   // Clear-before-post：清迟到残留位
+    xEventGroupSetBits(s_ota_guard_eg, kOtaJobPosted);
+    const EventBits_t bits = xEventGroupWaitBits(
+        s_ota_guard_eg, kOtaJobDone, pdTRUE, pdFALSE,
+        pdMS_TO_TICKS(kActivationCallBudgetMs));
+    if ((bits & kOtaJobDone) != 0) {
+        return s_ota_guard_result;
+    }
+    // 预算耗尽：Busy→Abandoned（CAS——若 worker 恰在此刻完成则迁移失败，
+    // 状态已 Idle、结果迟到一步，仍按超时记账，语义一致）。
+    expected = kOtaGuardBusy;
+    s_ota_guard_state.compare_exchange_strong(expected, kOtaGuardAbandoned);
+    ESP_LOGE(TAG, "OTA 调用超预算 %lu ms（弱信号挂起守护，工单 55）：僵尸 worker 等组件自然返回",
+             static_cast<unsigned long>(kActivationCallBudgetMs));
+    return ESP_ERR_TIMEOUT;
+}
+
 void Application::CheckNewVersion() {
-    const int MAX_RETRY = 10;
+    // 工单 55：退避阶梯/jitter/cap/预算见 activation_retry_policy.h（纯判定段，
+    // 宿主断言同源）。旧"10s 起翻倍至 2560s、无 jitter、单次调用无预算"循环
+    // 合并为同一套记账（不双轨）：cap 仍 10、前 4 档逐值同、阶梯封顶 120s；
+    // exhausted 交回点 = InitializeProtocol/下次 boot（激活无 30min 大周期语义，
+    // 不新增后台哨兵——收敛改动面）。健康路径首档等待与成功时序零变化。
     int retry_count = 0;
-    int retry_delay = 10; // Initial retry delay in seconds
 
     auto& board = Board::GetInstance();
     while (true) {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
-        esp_err_t err = ota_->CheckVersion();
+        esp_err_t err = RunGuardedOtaCall([this]() { return ota_->CheckVersion(); });
         if (err != ESP_OK) {
             retry_count++;
-            if (retry_count >= MAX_RETRY) {
+            if (retry_count >= kActivationRetryMax) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
                 return;
             }
 
+            // 退避 = 阶梯 + jitter（esp_random 注入；政策函数夹取，宿主可测）
+            const uint32_t jitter = esp_random() % (kActivationJitterMaxMs + 1);
+            const uint32_t delay_ms = ActivationRetryDelayMs(retry_count, jitter);
             char error_message[128];
-            snprintf(error_message, sizeof(error_message), "code=%d, url=%s", err, ota_->GetCheckVersionUrl().c_str());
+            snprintf(error_message, sizeof(error_message), "code=%d (%d/%d), url=%s", err,
+                     retry_count, kActivationRetryMax, ota_->GetCheckVersionUrl().c_str());
             char buffer[256];
-            snprintf(buffer, sizeof(buffer), Lang::Strings::CHECK_NEW_VERSION_FAILED, retry_delay, error_message);
+            snprintf(buffer, sizeof(buffer), Lang::Strings::CHECK_NEW_VERSION_FAILED,
+                     static_cast<int>(delay_ms / 1000), error_message);
+            // UI 可见（票面方向 3）：Alert → SetChatMessage → ChatFeed → home
+            // 对话态自动呈现（工单 14 contract：activating 视同对话活跃，
+            // boot 期文案位 = home 对话态）——"激活重试中 N/上限"计数入
+            // error_message 槽位，Lang 模板零改动。
             Alert(Lang::Strings::ERROR, buffer, "cloud_slash", Lang::Sounds::OGG_EXCLAMATION);
 
-            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay, retry_count, MAX_RETRY);
-            for (int i = 0; i < retry_delay; i++) {
+            ESP_LOGW(TAG, "Check new version failed (code=%d), retry in %u ms (%d/%d)", err,
+                     static_cast<unsigned>(delay_ms), retry_count, kActivationRetryMax);
+            for (uint32_t i = 0; i < delay_ms / 1000; i++) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 if (GetDeviceState() == kDeviceStateIdle) {
-                    break;
+                    break;  // idle 逃生语义保留（现状：仅跳过等待，不跳重试）
                 }
             }
-            retry_delay *= 2; // Double the retry delay
             continue;
         }
         retry_count = 0;
-        retry_delay = 10; // Reset retry delay
 
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
@@ -478,7 +570,10 @@ void Application::CheckNewVersion() {
         // This will block the loop until the activation is done or timeout
         for (int i = 0; i < 10; ++i) {
             ESP_LOGI(TAG, "Activating... %d/%d", i + 1, 10);
-            esp_err_t err = ota_->Activate();
+            // 工单 55：Activate 同走守护（挂起形态同源于 EspSsl::Connect）；
+            // 守护超时返回 ESP_ERR_TIMEOUT → 沿用现有 3s 短等待分支，
+            // 组件真实超时与守护预算超时语义合流（均=本轮失败快试）。
+            esp_err_t err = RunGuardedOtaCall([this]() { return ota_->Activate(); });
             if (err == ESP_OK) {
                 break;
             } else if (err == ESP_ERR_TIMEOUT) {
@@ -1170,7 +1265,12 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
     }
     SetDeviceState(kDeviceStateIdle);
     audio_service_.ResetDecoder();
-    audio_service_.SetExternalPlaybackActive(true);
+    // 工单 62 微轮 #2（审计 D-02 第三源）：external 播放持有改经共享输出租约
+    //（refcount，最后释放者停 codec + 清 external——不再踩 music/白噪音/回放
+    // 活跃源）；桥未安装（其他板型）回落原直通语义。
+    if (!rlcd_media_shared::BridgeAcquireOutputLease()) {
+        audio_service_.SetExternalPlaybackActive(true);
+    }
 
     // 音乐播放走 HTTP 流，不经过 AudioChannel，WiFi 不会自动切高性能
     // 这里手动关闭省电，避免 MAX_MODEM 休眠导致下载卡顿
@@ -1228,6 +1328,13 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
         ESP_LOGE(TAG, "音乐推流任务创建失败（internal free=%u largest=%u）",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        // 工单 62 微轮 #2（错误分支归还防泄漏）：上方已预取的输出租约/external
+        // 与高性能省电档必须即还——旧实现此路径直接 return false，
+        // SetActive(true)+PERFORMANCE 泄漏（省电定时器永不再关输出）。
+        if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+            audio_service_.SetExternalPlaybackActive(false);
+        }
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
         music_playing_.store(false);
         music_playback_task_handle_ = nullptr;
@@ -1253,6 +1360,23 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     // 队列本空，仅走满 2s 起播延迟的一次性代价由下方"已空即走"短路避免）。
     for (int i = 0; i < 20; ++i) {
         if (stop_music_playback_.load()) {
+            // 工单 62 微轮 #2（中断路径归还防泄漏）：旧实现裸 return——
+            // PlayMusicFromUrl 预取的输出租约/external(true) 泄漏、
+            // music_playing_ 卡死、music_playback_task_handle_ 残留使
+            // StopMusicPlayback 的等待循环永不穿透（既有缺陷，顺带闭环）。
+            // 此刻解码器未登记、缓冲未分配、http 未建——归还租约 + 终态契约
+            // 与尾部清理段（本函数末）同款。
+            if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+                audio_service_.SetExternalPlaybackActive(false);
+            }
+            {
+                std::lock_guard<std::mutex> lock(music_playback_mutex_);
+                music_playing_.store(false);
+                stop_music_playback_.store(false);
+                music_playback_task_handle_ = nullptr;
+                current_music_title_.clear();
+            }
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             return;
         }
         const AudioQueuePressureStats qs = audio_service_.GetQueuePressureStats();
@@ -1354,6 +1478,7 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     constexpr int kReadBufSize = 2048;
     int out_buf_size = 8192;
     bool decoder_registered = false;
+    bool decoder_registration_bridged = false;  // 工单 62 微轮 #2：登记经共享桥（归还侧对位分流）
     bool playback_finished = false;
     bool playback_failed = false;
     bool notify_failed = false;
@@ -1399,19 +1524,34 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
             break;
         }
 
-        ret = esp_audio_dec_register_default();
-        if (ret != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "注册默认解码器失败: %d", ret);
+        // 工单 62 微轮 #2（审计 D-01 第三源）：解码器登记改经共享注册（引用
+        // 计数+锁——与 music 本地/白噪音两源互协调，结束/失败/中断全路径归还，
+        // 不再抢先反注册拆掉另一源）；桥未安装回落原直通两步（错误路径逐调用
+        // 保留）。返回 0 = 共享登记失败 → 原"注册失败"错误路径。
+        const int bridge_reg = rlcd_media_shared::BridgeAcquireDecoderRegistration();
+        if (bridge_reg > 0) {
+            decoder_registered = true;
+            decoder_registration_bridged = true;
+        } else if (bridge_reg < 0) {
+            ret = esp_audio_dec_register_default();
+            if (ret != ESP_AUDIO_ERR_OK) {
+                ESP_LOGE(TAG, "注册默认解码器失败: %d", ret);
+                playback_failed = true;
+                break;
+            }
+            ret = esp_audio_simple_dec_register_default();
+            if (ret != ESP_AUDIO_ERR_OK) {
+                ESP_LOGE(TAG, "注册简单解码器失败: %d", ret);
+                esp_audio_dec_unregister_default();
+                playback_failed = true;
+                break;
+            }
+            decoder_registered = true;
+        } else {
+            ESP_LOGE(TAG, "取得共享解码器登记失败");
             playback_failed = true;
             break;
         }
-        ret = esp_audio_simple_dec_register_default();
-        if (ret != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "注册简单解码器失败: %d", ret);
-            playback_failed = true;
-            break;
-        }
-        decoder_registered = true;
 
         esp_audio_simple_dec_cfg_t dec_cfg = {
             .dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3,
@@ -1426,8 +1566,12 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
             break;
         }
 
-        if (!codec->output_enabled()) {
-            codec->EnableOutput(true);
+        // 工单 62 微轮 #2：起播前防御性开输出改经租约刷新（持租约期间外部
+        // 行为者关了输出则补开；桥未安装回落原直通）
+        if (!rlcd_media_shared::BridgeRefreshOutputIfHeld()) {
+            if (!codec->output_enabled()) {
+                codec->EnableOutput(true);
+            }
         }
 
         // 工单 15 内存红线：推流解码缓冲全 PSRAM（MALLOC_CAP_8BIT 单帽会优先落
@@ -1562,8 +1706,12 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
                     if (!pcm.empty()) {
                         total_output_samples += pcm.size();
                         // 音乐播放绕过了 AudioService，需要手动保持功放开启。
-                        if (!codec->output_enabled()) {
-                            codec->EnableOutput(true);
+                        //（工单 62 微轮 #2：防御性刷新经租约——持租约才被允许
+                        // 补开共享输出；桥未安装回落原直通）
+                        if (!rlcd_media_shared::BridgeRefreshOutputIfHeld()) {
+                            if (!codec->output_enabled()) {
+                                codec->EnableOutput(true);
+                            }
                         }
                         codec->OutputData(pcm);
 
@@ -1625,13 +1773,24 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
         esp_audio_simple_dec_close(decoder);
     }
     if (decoder_registered) {
-        esp_audio_simple_dec_unregister_default();
-        esp_audio_dec_unregister_default();
+        // 工单 62 微轮 #2：归还与取得对位分流（经桥 = 共享注册计数归还，最后
+        // 持有者才落底层反注册；直通 = 原两步 unregister 语义）
+        if (decoder_registration_bridged) {
+            rlcd_media_shared::BridgeReleaseDecoderRegistration();
+        } else {
+            esp_audio_simple_dec_unregister_default();
+            esp_audio_dec_unregister_default();
+        }
     }
     if (http) {
         http->Close();
     }
-    audio_service_.SetExternalPlaybackActive(false);
+    // 工单 62 微轮 #2（审计 D-02 第三源）：external 归还经共享输出租约——最后
+    // 释放者才停 codec + 清 external，推流结束不再踩 music/白噪音/回放活跃源；
+    // 桥未安装回落原直通。
+    if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+        audio_service_.SetExternalPlaybackActive(false);
+    }
 
     bool stopped_by_user = stop_music_playback_.load();
     {

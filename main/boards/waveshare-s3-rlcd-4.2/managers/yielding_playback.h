@@ -10,14 +10,19 @@
 // - PCM 向量类型与分配模式（pomodoro 每帧新建 PsramVector / music 三缓冲复用 /
 //   recorder std::vector 内部 RAM）由调用点持有，模板/裸指针接口不改变分配行为；
 // - 让路策略差异（music 额外判 IsMusicPlaying + SetYielded 标志）留在调用点；
-// - SetExternalPlaybackActive/EnableOutput 的调用位置与条件逐处映射到本组件的
-//   具名方法（Acquire/AcquireIfOff/PokeExternalActive/EnsureOutputOn/Release/
-//   ReleaseForced），每个方法 = 原三处某一形态的逐调用等价体，注释标注来源。
+// - SetExternalPlaybackActive/EnableOutput 的调用位置与条件逐处映射到
+//   PlaybackOutputGate 的具名方法（Acquire/AcquireIfOff/PokeExternalActive/
+//   EnsureOutputOn/Release/ReleaseForced），每个方法 = 原三处某一形态的
+//   逐调用等价体，注释标注来源。
+// - 工单 62（审计 D-02）：PlaybackOutputGate 的持有位从对象私有重构为共享
+//   输出租约引用计数（managers/output_lease.h，最后释放者停 codec + 清
+//   external）——形态 A–F 的方法名与调用点位置不变，语义映射见 output_lease.h
+//   头注释；三站点经 SharedOutputLease 共用同一注册表。
 //
 // 同形段范围（本头收敛的全部内容）：
 // 1. InVoiceSession —— 语音链路占用判定（三处逐字相同）；
-// 2. PlaybackOutputGate —— 让路输出门（ExternalPlaybackActive + EnableOutput
-//    状态迁移，防省电定时器关输出）；
+// 2. PlaybackOutputGate —— 让路输出门（共享租约版，定义在 output_lease.h；
+//    本头提供设备侧 CodecOutputControl 绑定 + SharedOutputLease 单实例）；
 // 3. PcmRateConverter —— esp_ae_rate_cvt 重采样器 RAII 封装（建毁/参数变重开）；
 // 4. StereoToMono/MonoToStereo —— 声道转换（模板保留各站点向量类型；混音算式
 //    (int32+int32)/2 三处同值，recorder 原隐式提升写法结果逐样本位等）。
@@ -25,12 +30,48 @@
 #include <cstdint>
 
 #include <esp_ae_rate_cvt.h>
+#include <esp_audio_dec_default.h>           // 工单 62：设备侧解码器登记 hooks
+#include <esp_audio_simple_dec_default.h>    // 工单 62：设备侧解码器登记 hooks
 
 #include "application.h"    // DeviceState / kDeviceState*
 #include "audio_codec.h"    // AudioCodec::output_enabled/EnableOutput
 #include "audio_service.h"  // AudioService::SetExternalPlaybackActive
+#include "decoder_registry.h"  // 工单 62 / 审计 D-01：共享解码器登记（引用计数+锁）
+#include "output_lease.h"      // 工单 62 / 审计 D-02：共享输出租约（refcount）
 
 namespace rlcd_media {
+
+// 设备侧底层登记 hooks（工单 62 / 审计 D-01）：绑定 esp_audio_* 全局默认解码器
+// 四函数。RegisterDefault 内两步任一失败即回滚已成步（与 pomodoro_manager 原
+// 错误路径的清理语义一致），返回 false 走调用方原有"注册失败"分支。
+class EspDecoderRegistryHooks : public DecoderRegistryHooks {
+public:
+    bool RegisterDefault() override {
+        if (esp_audio_dec_register_default() != ESP_AUDIO_ERR_OK) {
+            return false;
+        }
+        if (esp_audio_simple_dec_register_default() != ESP_AUDIO_ERR_OK) {
+            esp_audio_dec_unregister_default();
+            return false;
+        }
+        return true;
+    }
+    void UnregisterDefault() override {
+        esp_audio_simple_dec_unregister_default();
+        esp_audio_dec_unregister_default();
+    }
+};
+
+// 进程级共享解码器注册（music 本地播放任务 × pomodoro 白噪音任务两源共用；
+// 首个 Acquire 落底层登记、最后一个 Release 落底层反注册）。函数级 static =
+// C++11 魔静态，并发首调线程安全。注意 main/application.cc 推流播放路径
+// （板级无关的上游代码）仍直接 register/unregister 同一全局库——第三源
+// 协调留后续票（工单 62 票面范围 = 两管理器，见票 Comments）。
+inline SharedDecoderRegistration& SharedDecoderRegistrationInstance() {
+    static EspDecoderRegistryHooks hooks;
+    static SharedDecoderRegistration registration(hooks);
+    return registration;
+}
 
 // 语音链路占用期间（连接/聆听/播报）判定——三处让路轮询的同款谓词。
 // music_player 的 `|| app.IsMusicPlaying()` 扩展条件留在其调用点（让路策略差异）。
@@ -39,79 +80,35 @@ inline bool InVoiceSession(DeviceState state) {
            state == kDeviceStateSpeaking;
 }
 
-// 让路输出门：ExternalPlaybackActive（防省电定时器关输出）+ EnableOutput 的
-// 成对迁移。on_ = 原三处的 noise_output_enabled / output_on / output_enabled_here
-// 标志。方法与原形态一一对应（注释标源），不新增/合并任何调用。
-class PlaybackOutputGate {
+// 设备侧共享输出控制（工单 62 / 审计 D-02）：绑定 AudioService::
+// SetExternalPlaybackActive 与 AudioCodec::output_enabled/EnableOutput
+//（audio_codec.cc:75-81 的共享位翻转语义；宿主 fake 见 test_framework §29）。
+class CodecOutputControl : public IOutputControl {
 public:
-    PlaybackOutputGate(AudioService& audio, AudioCodec& codec)
+    CodecOutputControl(AudioService& audio, AudioCodec& codec)
         : audio_(audio), codec_(codec) {}
 
-    PlaybackOutputGate(const PlaybackOutputGate&) = delete;
-    PlaybackOutputGate& operator=(const PlaybackOutputGate&) = delete;
-
-    // 形态 A（recorder 任务开头）：SetActive(true) 无条件 + 未开则开 + 置位。
-    void Acquire() {
-        audio_.SetExternalPlaybackActive(true);
-        if (!codec_.output_enabled()) {
-            codec_.EnableOutput(true);
-        }
-        on_ = true;
+    void SetExternalPlaybackActive(bool active) override {
+        audio_.SetExternalPlaybackActive(active);
     }
-
-    // 形态 B（三处让路恢复分支 / music 停止态外的统一取得）：仅未持有时代开。
-    void AcquireIfOff() {
-        if (!on_) {
-            audio_.SetExternalPlaybackActive(true);
-            if (!codec_.output_enabled()) {
-                codec_.EnableOutput(true);
-            }
-            on_ = true;
-        }
-    }
-
-    // 形态 C（pomodoro 每轮文件循环开头）：仅 SetActive(true)，不动输出/标志。
-    void PokeExternalActive() {
-        audio_.SetExternalPlaybackActive(true);
-    }
-
-    // 形态 D（pomodoro 解码环内输出前补开）：未开则开并置位；不开则不动标志
-    //（与原实现一致——输出已开时标志保持原值，该历史行为逐字保留）。
-    void EnsureOutputOn() {
-        if (!codec_.output_enabled()) {
-            codec_.EnableOutput(true);
-            on_ = true;
-        }
-    }
-
-    // 形态 E（三处让路分支 / music 停止态与退出清理）：持有时成对让出。
-    void Release() {
-        if (on_) {
-            audio_.SetExternalPlaybackActive(false);
-            if (codec_.output_enabled()) {
-                codec_.EnableOutput(false);
-            }
-            on_ = false;
-        }
-    }
-
-    // 形态 F（pomodoro/recorder 退出清理）：SetActive(false) 无条件 +
-    // 持有且输出开着才关输出（与两处原实现的清理段逐调用一致）。
-    void ReleaseForced() {
-        audio_.SetExternalPlaybackActive(false);
-        if (on_ && codec_.output_enabled()) {
-            codec_.EnableOutput(false);
-        }
-        on_ = false;
-    }
-
-    bool on() const { return on_; }
+    bool output_enabled() const override { return codec_.output_enabled(); }
+    void EnableOutput(bool enable) override { codec_.EnableOutput(enable); }
 
 private:
     AudioService& audio_;
     AudioCodec& codec_;
-    bool on_ = false;  // 语义 = 原三处各自的 output 标志位
 };
+
+// 进程级共享输出租约注册表：三让路站点（music 本地播放 / pomodoro 白噪音 /
+// recorder 回放）共用同一 codec 输出路径 = 同一租约注册表，最后释放者停
+// codec + 清 external（审计 D-02 裁决，原对象私有 on_ 位废除）。函数级
+// static = C++11 魔静态，并发首调线程安全；首调即绑定板级单例（Board::
+// GetInstance 的 audio/codec 唯一实例，三站点传参恒同）。
+inline OutputLeaseRegistry& SharedOutputLease(AudioService& audio, AudioCodec& codec) {
+    static CodecOutputControl ctl(audio, codec);
+    static OutputLeaseRegistry lease(ctl);
+    return lease;
+}
 
 // esp_ae_rate_cvt 重采样器 RAII 封装。cfg 参数（complexity=2 / PERF_SPEED /
 // BIT16）= 三处原配置逐字段一致；Ensure 的"参数变才重开"= music 策略（超集：

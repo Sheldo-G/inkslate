@@ -263,7 +263,9 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
     auto& audio_svc = app.GetAudioService();
     // 工单 34②：让路输出门（原 noise_output_enabled 标志 + SetActive/EnableOutput
     // 成对迁移的共享实现；各调用点方法形态与原逐调用一致，见 yielding_playback.h）
-    rlcd_media::PlaybackOutputGate gate(audio_svc, *codec);
+    // 工单 62 / 审计 D-02：持有位改共享输出租约（三站点同一注册表，最后释放
+    // 者才停 codec + 清 external）
+    rlcd_media::PlaybackOutputGate gate(rlcd_media::SharedOutputLease(audio_svc, *codec));
     // 工单 51（审计 D-04）：SD I/O 租约——文件持有期与 SD 重挂载互斥。
     // 声明在 goto cleanup 之前（跨越非平凡初始化跳转非法）；释放点在各
     // fclose 旁成对显式 reset（vTaskDeleteWithCaps 不回栈，不依赖析构）。
@@ -300,18 +302,12 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
             }
         }
 
-        // 注册并打开 MP3 解码器
-        esp_audio_err_t ret = esp_audio_dec_register_default();
-        if (ret != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "注册默认解码器失败: %d", ret);
-            fclose(fp);
-            sd_lease.reset();
-            break;
-        }
-        ret = esp_audio_simple_dec_register_default();
-        if (ret != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "注册简单解码器失败: %d", ret);
-            esp_audio_dec_unregister_default();
+        // 取得共享解码器登记并打开 MP3 解码器（工单 62 / 审计 D-01：引用计数
+        // +锁——与 music 本地播放源互协调，每轮文件的取得/归还只动计数，双源
+        // 重叠期不落底层 register/unregister；失败分支 = 原"注册默认解码器
+        // 失败"错误路径逐调用保留）
+        if (!rlcd_media::SharedDecoderRegistrationInstance().Acquire()) {
+            ESP_LOGE(TAG, "取得共享解码器登记失败");
             fclose(fp);
             sd_lease.reset();
             break;
@@ -324,7 +320,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
             .cfg_size = 0,
             .use_frame_dec = false,
         };
-        ret = esp_audio_simple_dec_open(&dec_cfg, &decoder);
+        esp_audio_err_t ret = esp_audio_simple_dec_open(&dec_cfg, &decoder);
         if (ret != ESP_AUDIO_ERR_OK || !decoder) {
             ESP_LOGE(TAG, "打开 MP3 解码器失败: %d", ret);
             fclose(fp);
@@ -333,7 +329,8 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
         }
 
         gate.PokeExternalActive();  // 形态 C：SetActive(true) 无条件（原每轮起始段）
-        gate.EnsureOutputOn();      // 形态 D：未开则开+置位（已开时标志保持原值=原行为）
+        gate.EnsureOutputOn();      // 形态 D：输出前取得租约（工单 62：未持有即入册，
+                                    // 最后释放者才停共享输出——他源在播时不误关）
 
         bool info_ready = false;
         int stream_sample_rate = codec->output_sample_rate();
@@ -441,7 +438,7 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
                     }
 
                     if (!pcm.empty()) {
-                        gate.EnsureOutputOn();  // 形态 D：输出前补开（原解码环内分支）
+                        gate.EnsureOutputOn();  // 形态 D：输出前取得租约（原解码环内分支）
                         codec->OutputData(pcm);
                     }
                 }
@@ -461,8 +458,8 @@ file_done:
             decoder = nullptr;
         }
         if (decoder_registered) {
-            esp_audio_simple_dec_unregister_default();
-            esp_audio_dec_unregister_default();
+            // 工单 62 / 审计 D-01：归还共享登记计数（另一源持有时不落底层反注册）
+            rlcd_media::SharedDecoderRegistrationInstance().Release();
             decoder_registered = false;
         }
         rate_cvt.Close();  // 每轮文件末显式关闭（重开由下轮 Ensure；析构不会执行，
@@ -477,13 +474,14 @@ cleanup:
         esp_audio_simple_dec_close(decoder);
     }
     if (decoder_registered) {
-        esp_audio_simple_dec_unregister_default();
-        esp_audio_dec_unregister_default();
+        // 工单 62 / 审计 D-01：任务 cleanup 归还共享登记计数
+        rlcd_media::SharedDecoderRegistrationInstance().Release();
     }
     rate_cvt.Close();  // 显式关闭（同上：vTaskDeleteWithCaps 前必须手动回收）
     if (in_buf) heap_caps_free(in_buf);
     if (out_buf) heap_caps_free(out_buf);
-    gate.ReleaseForced();  // 形态 F：SetActive(false) 无条件 + 持有且开着才关输出（原清理段）
+    gate.ReleaseForced();  // 形态 F：归还租约（工单 62：最后释放者停 codec + 清
+                           // external；未持有但 poke 过 → 仅无人持有时收 external）
 
     self->noise_task_handle_ = nullptr;
     ESP_LOGI(TAG, "白噪音播放任务退出");

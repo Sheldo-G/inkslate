@@ -43,7 +43,7 @@ RecorderManager::~RecorderManager() {
 // ===== 状态快照 =====
 
 RecorderManager::State RecorderManager::getState() const {
-    const int s = state_.load();
+    const int s = lifecycle_.state();
     // PAUSED 是派生态：录音中 + 语音会话（writer 任务维护 voice_paused_）
     if (s == RECORDING && voice_paused_.load()) {
         return PAUSED;
@@ -56,7 +56,7 @@ uint32_t RecorderManager::getElapsedMs() const {
 }
 
 int RecorderManager::getLevel() const {
-    return (state_.load() == RECORDING && !voice_paused_.load()) ? level_.load() : 0;
+    return (lifecycle_.state() == RECORDING && !voice_paused_.load()) ? level_.load() : 0;
 }
 
 int RecorderManager::getPlayingIndex() const { return play_index_.load(); }
@@ -101,7 +101,7 @@ void RecorderManager::OnAudioInput(const int16_t* data, size_t samples, int chan
     }
 
     uint8_t* ring = ring_;
-    if (ring == nullptr || state_.load() != RECORDING || data == nullptr || samples == 0) {
+    if (ring == nullptr || lifecycle_.state() != RECORDING || data == nullptr || samples == 0) {
         return;
     }
 
@@ -180,9 +180,20 @@ bool RecorderManager::startRecording(std::string* message) {
         ESP_LOGW(TAG, "拒绝录音：%s", m);
         return false;
     };
-    const int s = state_.load();
+    // 便宜前置读（锁外，只为尽早给出拒绝文案；权威 busy 判定在启动窗口锁内）
+    const int s = lifecycle_.state();
     if (s == RECORDING) return fail("正在录音中");
     if (s == PLAYING) return fail("播放中，请先停止播放");
+    if (diag_active_.load()) return fail("旁路自诊断运行中（rec tap），稍后再试");
+
+    // ---- 启动窗口（工单 62 / 审计 D-03）：busy 权威复查 + 守卫链 + 资源构建
+    // + 状态提交 + 句柄写入全部在 lifecycle_ 同一临界区——启动先取得旧任务
+    // 所有权（TryStart 要求句柄已归还，即旧 writer/playback 收尾完成），并发
+    // 入口重入被互斥拒绝，窗口内替换成员/句柄干扰从结构上不可能。----
+    std::unique_lock<std::mutex> lk = lifecycle_.TryStart();
+    if (!lk.owns_lock()) {
+        return fail(lifecycle_.state() == PLAYING ? "播放中，请先停止播放" : "正在录音中");
+    }
     if (diag_active_.load()) return fail("旁路自诊断运行中（rec tap），稍后再试");
     // 守卫链（与 MockRecorder 同序）：无卡 → 空间 → 序号 → 内存
     if (!SdcardManager::getInstance().isMounted()) {
@@ -197,7 +208,8 @@ bool RecorderManager::startRecording(std::string* message) {
     }
     mkdir(kRecordDir, 0777);  // 已存在时失败无妨
 
-    // 序号：扫目录取最大 +1（RecorderModel 契约实现，宿主可测）
+    // 序号：扫目录取最大 +1（RecorderModel 契约实现，宿主可测；锁内计算——
+    // 并发会话不得拿到同名序号）
     std::vector<std::string> names;
     for (const auto& path : SdcardManager::getInstance().listFiles(kRecordDir, ".wav")) {
         const size_t slash = path.find_last_of('/');
@@ -253,20 +265,19 @@ bool RecorderManager::startRecording(std::string* message) {
         return fail("写 SD 卡失败（WAV 头）");
     }
 
-    state_.store(RECORDING);
-
     // 注册旁路 tap（audio_input 任务只读复制，唤醒词/处理器供给不变）
     Application::GetInstance().GetAudioService().SetInputTap(
         [this](const std::vector<int16_t>& data, int channels) {
             OnAudioInput(data.data(), data.size(), channels);
         });
 
+    TaskHandle_t writer = nullptr;
     if (xTaskCreatePinnedToCoreWithCaps(WriterTask, "rec_writer", kWriterStackBytes, this, 3,
-                                        &writer_task_, 0,
+                                        &writer, 0,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        writer_task_ = nullptr;
+        // 回滚（状态尚未提交——资源即建即还，无窗口残留；tap 先注销再清 ring，
+        // 顺序契约 = FinalizeInTask 同款）
         Application::GetInstance().GetAudioService().SetInputTap(nullptr);
-        state_.store(IDLE);
         std::fclose(rec_file_);
         rec_file_ = nullptr;
         rec_lease_.reset();  // 工单 51：任务未起，租约即还
@@ -280,6 +291,10 @@ bool RecorderManager::startRecording(std::string* message) {
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         return fail("录音任务创建失败");
     }
+    // 状态+句柄同锁落定（新任务若在提交前抢跑收尾，其 FinalizeInTask 会阻塞
+    // 在本锁上，直到句柄写入后才执行所有权比对——早退路径同样窗口安全）
+    lifecycle_.CommitStart(lk, RECORDING, writer);
+    lk.unlock();
 
     const std::string ok = "开始录音 " + rec_name_;
     setMessage(ok);
@@ -294,16 +309,18 @@ bool RecorderManager::startRecording(std::string* message) {
 // ===== 录音：停止（同步等待 writer 收尾，对位 PomodoroManager::stopWhiteNoise 模式） =====
 
 void RecorderManager::stopRecording() {
-    if (state_.load() != RECORDING) {
+    if (lifecycle_.state() != RECORDING) {
         return;  // 幂等：未录音无操作
     }
     stop_requested_.store(true);
+    // 等待 writer 收尾（句柄归还 = FinalizeInTask 同锁完成，工单 62 / D-03：
+    // 句柄非空即旧任务未完全退出，绝不与状态提交脱节）
     int waited = 0;
-    while (writer_task_ != nullptr && waited < 150) {  // 上界 3s
+    while (lifecycle_.handle() != nullptr && waited < 150) {  // 上界 3s
         vTaskDelay(pdMS_TO_TICKS(20));
         ++waited;
     }
-    if (writer_task_ != nullptr) {
+    if (lifecycle_.handle() != nullptr) {
         ESP_LOGE(TAG, "writer 任务退出超时（3s），放弃等待");
     }
 }
@@ -316,8 +333,8 @@ void RecorderManager::WriterTask(void* arg) {
     uint8_t* chunk =
         static_cast<uint8_t*>(heap_caps_malloc(kDrainChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (chunk == nullptr) {
+        // 收尾（含句柄归还）全部在 FinalizeInTask 临界区内（工单 62 / D-03）
         self->FinalizeInTask("内存不足，录音已保存", true);
-        self->writer_task_ = nullptr;
         vTaskDeleteWithCaps(nullptr);  // 工单 37/38：WithCaps 创建须配对删除
         return;
     }
@@ -408,41 +425,52 @@ void RecorderManager::WriterTask(void* arg) {
     }
 
     heap_caps_free(chunk);
-    ESP_LOGI(TAG, "writer 任务退出（data=%uB drop=%uB）",
-             static_cast<unsigned>(self->data_bytes_.load()),
-             static_cast<unsigned>(self->drop_bytes_.load()));
-    self->writer_task_ = nullptr;
+    // 工单 62 / 审计 D-03：句柄归还后不再读本对象成员（data/drop 取证日志已移入
+    // FinalizeInTask 临界区——旧实现在此处读 self-> 计数器并与清句柄分离，
+    // 构成"先 IDLE 后清句柄"的窗口尾段）
     vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
 }
 
 // writer 任务侧收尾：回填 WAV 头 → fclose → 注销 tap → 释放 ring → IDLE。
 // 顺序契约：先注销 tap（返回后保证无新回调）再释放 ring（tap 捕获 this 读 ring_）。
+// 工单 62 / 审计 D-03：资源取走与状态提交（IDLE）+ 句柄归还全部在 lifecycle_
+// 同一临界区——启动窗口（TryStart）绝不会再观察到"已 IDLE 但句柄/成员仍被
+// 旧任务占用"的中间态；所有权比对（own = 当前任务句柄）保证陈旧收尾不清新句柄。
 void RecorderManager::FinalizeInTask(const char* result_message, bool error) {
     const bool empty_recording = (data_bytes_.load() == 0);
-    if (rec_file_ != nullptr) {
-        const std::string head = RecorderModel::BuildWavHeader(data_bytes_.load());
-        if (std::fseek(rec_file_, 0, SEEK_SET) == 0) {
-            std::fwrite(head.data(), 1, head.size(), rec_file_);
+    std::string final_message;
+    {
+        std::unique_lock<std::mutex> lk = lifecycle_.Lock();
+        if (rec_file_ != nullptr) {
+            const std::string head = RecorderModel::BuildWavHeader(data_bytes_.load());
+            if (std::fseek(rec_file_, 0, SEEK_SET) == 0) {
+                std::fwrite(head.data(), 1, head.size(), rec_file_);
+            }
+            std::fclose(rec_file_);
+            rec_file_ = nullptr;
+            rec_lease_.reset();  // 工单 51：文件关闭即还租约（remount 解除阻塞）
+            if (empty_recording) {
+                std::remove(rec_path_.c_str());  // 零数据文件不保留（如启动即停/全程暂停）
+            }
         }
-        std::fclose(rec_file_);
-        rec_file_ = nullptr;
-        rec_lease_.reset();  // 工单 51：文件关闭即还租约（remount 解除阻塞）
-        if (empty_recording) {
-            std::remove(rec_path_.c_str());  // 零数据文件不保留（如启动即停/全程暂停）
+        Application::GetInstance().GetAudioService().SetInputTap(nullptr);
+        if (ring_ != nullptr) {
+            heap_caps_free(ring_);
+            ring_ = nullptr;
         }
+        lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+        voice_paused_.store(false);
+        level_.store(0);
+        // data/drop 取证日志（自旧 WriterTask 尾段移入——句柄归还后不再读成员）
+        ESP_LOGI(TAG, "writer 收尾（data=%uB drop=%uB）",
+                 static_cast<unsigned>(data_bytes_.load()),
+                 static_cast<unsigned>(drop_bytes_.load()));
+        final_message = empty_recording ? "录音过短，未保存" : result_message;
     }
-    Application::GetInstance().GetAudioService().SetInputTap(nullptr);
-    if (ring_ != nullptr) {
-        heap_caps_free(ring_);
-        ring_ = nullptr;
-    }
-    state_.store(IDLE);
-    voice_paused_.store(false);
-    level_.store(0);
     if (error) {
         ESP_LOGW(TAG, "%s", result_message);
     }
-    setMessage(empty_recording ? "录音过短，未保存" : result_message);
+    setMessage(final_message);
 }
 
 // ===== 列表 / 删除 =====
@@ -472,7 +500,7 @@ std::vector<rlcd_ui::RecordingEntry> RecorderManager::listRecordings() {
 }
 
 bool RecorderManager::deleteRecording(size_t index) {
-    if (state_.load() == PLAYING && play_index_.load() == static_cast<int>(index)) {
+    if (lifecycle_.state() == PLAYING && play_index_.load() == static_cast<int>(index)) {
         setMessage("播放中，不可删除");
         return false;
     }
@@ -498,26 +526,35 @@ bool RecorderManager::playRecording(size_t index, std::string* message) {
         if (message != nullptr) *message = m;
         return false;
     };
-    const int s = state_.load();
+    // 便宜前置读（锁外文案分流；权威 busy 判定在启动窗口锁内）
+    const int s = lifecycle_.state();
     if (s == RECORDING) return fail("录音中，无法播放");
     if (s == PLAYING) return fail("已在播放中");
     if (!SdcardManager::getInstance().isMounted()) return fail("无 SD 卡，无法播放");
     const auto entries = listRecordings();
     if (index >= entries.size()) return fail("播放失败：无效序号");
 
+    // ---- 启动窗口（工单 62 / 审计 D-03）：与 startRecording 同款同锁纪律；
+    // 进度成员写入 + 状态提交 + 句柄写入一个临界区（旧实现先 store(PLAYING)
+    // 后建任务、失败再 store(IDLE)，play_task_ 与状态脱节）----
+    std::unique_lock<std::mutex> lk = lifecycle_.TryStart();
+    if (!lk.owns_lock()) {
+        return fail(lifecycle_.state() == RECORDING ? "录音中，无法播放" : "已在播放中");
+    }
+
     play_index_.store(static_cast<int>(index));
     play_pos_ms_.store(0);
     play_total_ms_.store(entries[index].duration_seconds * 1000);
     play_stop_.store(false);
-    state_.store(PLAYING);
 
     // 路径经堆传递给播放任务（PlaybackTask 自行 listRecordings 对齐下标）
     auto* path = new std::string(std::string(kRecordDir) + "/" + entries[index].name);
     // 工单 37 缺陷 2 修复：任务栈落 PSRAM（WithCaps，工单 38 music_player 同款
     // 模式）——内部堆稳态碎片化（largest 实测低至 3456B）令任何内部栈方案在
     // 内存洼地窗不可靠；PSRAM 栈（6.9MB 空闲）彻底移出该失败类。
+    TaskHandle_t player = nullptr;
     if (xTaskCreatePinnedToCoreWithCaps(PlaybackTask, "rec_play", kPlaybackStackBytes, path, 2,
-                                        &play_task_, 0,
+                                        &player, 0,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         // 失败不静默（工单 38 模式）：PSRAM 栈失败 = PSRAM 耗尽级，记录双侧水位
         ESP_LOGW(TAG, "播放任务创建失败: stack=%uB(PSRAM) internal free=%uB largest=%uB psram=%uB",
@@ -526,13 +563,15 @@ bool RecorderManager::playRecording(size_t index, std::string* message) {
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         delete path;
-        play_task_ = nullptr;
-        state_.store(IDLE);
+        // 回滚：状态未提交（仍 idle），只清进度残留（工单 37：否则空闲态
+        // status 仍显示"播放#0 00:00/MM:SS"）
         play_index_.store(-1);
-        play_pos_ms_.store(0);      // 工单 37：清回放进度残留（否则空闲态
-        play_total_ms_.store(0);    // status 仍显示"播放#0 00:00/MM:SS"）
+        play_pos_ms_.store(0);
+        play_total_ms_.store(0);
         return fail("播放任务创建失败");
     }
+    lifecycle_.CommitStart(lk, PLAYING, player);  // 状态+句柄同锁落定
+    lk.unlock();
     const std::string ok = "播放 " + entries[index].name;
     ESP_LOGI(TAG, "播放启动: %s (internal free=%uB largest=%uB)", entries[index].name.c_str(),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
@@ -543,12 +582,13 @@ bool RecorderManager::playRecording(size_t index, std::string* message) {
 }
 
 void RecorderManager::stopPlayback() {
-    if (state_.load() != PLAYING) {
+    if (lifecycle_.state() != PLAYING) {
         return;
     }
     play_stop_.store(true);
+    // 等待 playback 任务收尾（句柄归还 = 临界区内完成，工单 62 / D-03）
     int waited = 0;
-    while (play_task_ != nullptr && waited < 100) {  // 上界 2s
+    while (lifecycle_.handle() != nullptr && waited < 100) {  // 上界 2s
         vTaskDelay(pdMS_TO_TICKS(20));
         ++waited;
     }
@@ -562,22 +602,29 @@ bool RecorderManager::startDiagCapture(int seconds, std::string* message) {
         if (message != nullptr) *message = m;
         return false;
     };
-    if (state_.load() != IDLE) return fail("录音/播放中，旁路自诊断不可用");
-    if (diag_active_.load()) return fail("自诊断已在运行");
     if (seconds < 1) seconds = 1;
     if (seconds > 60) seconds = 60;
 
-    diag_frames_.store(0);
-    diag_samples_.store(0);
-    diag_peak_.store(0);
-    diag_seconds_.store(seconds);
-    diag_active_.store(true);
-    // 与录音完全相同的注册路径（同一 tap 槽位；诊断期间禁止 startRecording，
-    // 由 state 守卫 + diag_active 双重拦截）
-    Application::GetInstance().GetAudioService().SetInputTap(
-        [this](const std::vector<int16_t>& data, int channels) {
-            OnAudioInput(data.data(), data.size(), channels);
-        });
+    // 工单 62 / 审计 D-03：状态判定 + diag 置位 + tap 注册放进 lifecycle_
+    // 临界区——与 startRecording 的锁内 diag 复查互斥（旧实现两处判定皆无锁，
+    // 并发启动可互相顶掉 tap 槽位）。诊断不占句柄槽（无跟踪任务句柄）。
+    {
+        std::unique_lock<std::mutex> lk = lifecycle_.Lock();
+        if (lifecycle_.state() != IDLE) return fail("录音/播放中，旁路自诊断不可用");
+        if (diag_active_.load()) return fail("自诊断已在运行");
+
+        diag_frames_.store(0);
+        diag_samples_.store(0);
+        diag_peak_.store(0);
+        diag_seconds_.store(seconds);
+        diag_active_.store(true);
+        // 与录音完全相同的注册路径（同一 tap 槽位；诊断期间禁止 startRecording，
+        // 由 state 守卫 + diag_active 双重拦截）
+        Application::GetInstance().GetAudioService().SetInputTap(
+            [this](const std::vector<int16_t>& data, int channels) {
+                OnAudioInput(data.data(), data.size(), channels);
+            });
+    }
     if (xTaskCreate(DiagTask, "rec_diag", 3072, this, 2, nullptr) != pdPASS) {
         Application::GetInstance().GetAudioService().SetInputTap(nullptr);
         diag_active_.store(false);
@@ -630,10 +677,13 @@ void RecorderManager::PlaybackTask(void* arg) {
         std::make_unique<SdcardManager::IoLease>();
     if (!sd_lease->ok()) {
         sd_lease.reset();
+        {
+            // 工单 62 / 审计 D-03：状态提交 + 句柄归还同锁（进度成员同临界区清理）
+            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+            self->play_index_.store(-1);
+        }
         self->setMessage("SD 卡重挂载进行中，请稍后再播");
-        self->state_.store(IDLE);
-        self->play_index_.store(-1);
-        self->play_task_ = nullptr;
         vTaskDeleteWithCaps(nullptr);
         return;
     }
@@ -641,10 +691,12 @@ void RecorderManager::PlaybackTask(void* arg) {
     FILE* fp = std::fopen(path->c_str(), "rb");
     if (fp == nullptr) {
         sd_lease.reset();
+        {
+            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+            self->play_index_.store(-1);
+        }
         self->setMessage(std::string("打开文件失败：") + *path);
-        self->state_.store(IDLE);
-        self->play_index_.store(-1);
-        self->play_task_ = nullptr;
         vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
         return;
     }
@@ -655,10 +707,12 @@ void RecorderManager::PlaybackTask(void* arg) {
     if (!info.valid || info.bits_per_sample != 16 || info.channels < 1 || info.channels > 2) {
         std::fclose(fp);
         sd_lease.reset();  // 工单 51：文件关闭即还租约
+        {
+            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+            self->play_index_.store(-1);
+        }
         self->setMessage("文件格式不支持（需 16bit PCM WAV）");
-        self->state_.store(IDLE);
-        self->play_index_.store(-1);
-        self->play_task_ = nullptr;
         vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
         return;
     }
@@ -676,7 +730,9 @@ void RecorderManager::PlaybackTask(void* arg) {
 
     // 工单 34②：让路输出门（原 output_enabled_here 标志；Acquire = 原任务开头
     // SetActive(true) + 未开则开 + 置位 true 的逐调用等价体）
-    rlcd_media::PlaybackOutputGate gate(audio_svc, *codec);
+    // 工单 62 / 审计 D-02：持有位改共享输出租约（三站点同一注册表，最后释放
+    // 者才停 codec + 清 external——回放结束不踩白噪音/音乐活跃源）
+    rlcd_media::PlaybackOutputGate gate(rlcd_media::SharedOutputLease(audio_svc, *codec));
     gate.Acquire();
 
     constexpr size_t kSamplesPerRead = 1600;  // 100ms @16kHz
@@ -740,17 +796,22 @@ void RecorderManager::PlaybackTask(void* arg) {
     std::fclose(fp);
     sd_lease.reset();  // 工单 51：文件关闭即还租约
     rate_cvt.Close();  // 显式关闭（vTaskDeleteWithCaps 不返回，析构不会执行）
-    gate.ReleaseForced();  // 形态 F：SetActive(false) 无条件 + 持有且开着才关输出（原清理段）
+    gate.ReleaseForced();  // 形态 F：租约归还（最后释放者停 codec + 清 external）
     const bool stopped = self->play_stop_.load();
-    self->state_.store(IDLE);
-    self->play_index_.store(-1);
-    self->play_total_ms_.store(0);
-    self->play_pos_ms_.store(0);
+    {
+        // 工单 62 / 审计 D-03：IDLE 提交 + 进度清零 + 句柄归还同锁（旧实现
+        // 先暴露 IDLE、尾段才清 play_task_——窗口内重入 playRecording 会被
+        // 迟到清句柄干扰，stopPlayback 等待即刻穿透）
+        std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+        self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+        self->play_index_.store(-1);
+        self->play_total_ms_.store(0);
+        self->play_pos_ms_.store(0);
+    }
     self->setMessage(stopped ? "已停止播放" : "播放结束");
     // 工单 37 取证（常设）：栈余量 = uxTaskGetStackHighWaterMark（历史最小剩余
     // 字节），回放路径栈需求的实测观测点。
     ESP_LOGI(TAG, "播放任务退出（stopped=%d 栈余量=%uB）", static_cast<int>(stopped),
              static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
-    self->play_task_ = nullptr;
     vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
 }

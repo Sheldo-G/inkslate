@@ -30,6 +30,8 @@ $sources = @(
     (Join-Path $boardDir 'ui\apps\dayview_model.cc'),
     (Join-Path $mainDir 'lunar\lunar_calendar.cc'),
     (Join-Path $mainDir 'lunar\solar_position.cc'),
+    # 工单 62 微轮 #2：推流第三源接线桥（板级无关纯函数指针表，宿主可测）
+    (Join-Path $mainDir 'media_resource_bridge.cc'),
     (Join-Path $boardDir 'ui\apps\worldclock_model.cc'),
     (Join-Path $boardDir 'ui\apps\weather_model.cc'),
     (Join-Path $boardDir 'ui\apps\hour_chart_model.cc'),

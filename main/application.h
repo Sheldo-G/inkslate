@@ -184,6 +184,11 @@ private:
     // Helper methods
     void CheckAssetsVersion();
     void CheckNewVersion();
+    // 工单 55：OTA 调用总预算守护——常驻唯一 worker 任务执行阻塞调用，
+    // 限时 kActivationCallBudgetMs（45s）等待；超时按 ESP_ERR_TIMEOUT 返回
+    // 进退避记账，worker 僵尸化等组件自然返回（唯一、零堆积泄漏）。策略纯
+    // 判定段 activation_retry_policy.h / ota_guard_policy.h（宿主断言同源）。
+    esp_err_t RunGuardedOtaCall(std::function<esp_err_t()> fn);
     void InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);

@@ -287,7 +287,9 @@ void MusicPlayer::PlayTask(void* arg) {
     uint32_t wav_remaining = 0;   // data chunk 剩余字节（wav EOF 判据）
     // 工单 34②：让路输出门（原 output_on 标志 + SetActive/EnableOutput 成对迁移；
     // 退出时对称让出，各调用点方法形态与原逐调用一致，见 yielding_playback.h）
-    rlcd_media::PlaybackOutputGate gate(audio_svc, *codec);
+    // 工单 62 / 审计 D-02：持有位改共享输出租约（三站点同一注册表，最后释放
+    // 者才停 codec + 清 external——一源让路/退出不踩另一活跃源）
+    rlcd_media::PlaybackOutputGate gate(rlcd_media::SharedOutputLease(audio_svc, *codec));
     int idle_ticks = 0;
     constexpr int kIdleExitDelayTicks = 50;  // 停止态待命 ~10s（200ms×50）后退出
 
@@ -427,11 +429,17 @@ void MusicPlayer::PlayTask(void* arg) {
                 if (skipped > 0) {
                     ESP_LOGI(TAG, "跳过 ID3v2 标签 %ld 字节", skipped);
                 }
-                // MP3 解码器按曲重开（状态干净）；注册全局一次
+                // MP3 解码器按曲重开（状态干净）；登记走共享注册（工单 62 /
+                // 审计 D-01：引用计数+锁——与白噪音源互协调，任务退出归还计数，
+                // 不再抢先反注册拆掉另一源正在使用的登记）
                 if (!decoder_registered) {
-                    esp_audio_dec_register_default();
-                    esp_audio_simple_dec_register_default();
-                    decoder_registered = true;
+                    decoder_registered =
+                        rlcd_media::SharedDecoderRegistrationInstance().Acquire();
+                    if (!decoder_registered) {
+                        // 原实现忽略 register 返回值，靠 dec_open 失败兜底跳曲；
+                        // 共享注册失败同语义：不计数、走下方 dec_open 失败路径
+                        ESP_LOGW(TAG, "共享解码器登记失败（按解码打开失败路径跳曲）");
+                    }
                 }
                 esp_audio_simple_dec_cfg_t dec_cfg = {
                     .dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3,
@@ -595,8 +603,8 @@ void MusicPlayer::PlayTask(void* arg) {
     // ---- 清理（对称回收：文件/解码器/重采样器/PSRAM 缓冲/输出使能） ----
     close_track();
     if (decoder_registered) {
-        esp_audio_simple_dec_unregister_default();
-        esp_audio_dec_unregister_default();
+        // 工单 62 / 审计 D-01：归还共享登记计数（最后持有者才落底层反注册）
+        rlcd_media::SharedDecoderRegistrationInstance().Release();
     }
     rate_cvt.Close();  // 显式关闭（vTaskDeleteWithCaps 不返回，析构不会执行）
     heap_caps_free(in_buf);

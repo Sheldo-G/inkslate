@@ -69,10 +69,16 @@ SKIP_DIRS = {"build", "dist", "third_party", "managed_components", "node_modules
 # managers/ 中本项目新文件的文件名前缀（上游 pomodoro/sdcard/sensor 不扫，见模块 docstring）
 PROJECT_MANAGER_PREFIXES = (
     "music_player.", "recorder_manager.", "time_sync.h", "timezone_config.h",
+    # 工单 62 并发/生命周期所有权 seam（审计 D-01/D-02/D-03，宿主可测纯头）
+    "decoder_registry.", "output_lease.", "lifecycle_handoff.",
+    # 工单 62 微轮 #2：推流第三源接线的板级安装实现
+    "media_resource_bridge_board.",
 )
 
 # 独立入域的单文件（相对仓库根）
-EXTRA_FILES = ("main/psram_allocator.h", "main/ota_server_time.h")
+EXTRA_FILES = ("main/psram_allocator.h", "main/ota_server_time.h",
+               # 工单 62 微轮 #2：推流第三源接线桥（板级无关纯件，宿主可测）
+               "main/media_resource_bridge.h", "main/media_resource_bridge.cc")
 
 # BASELINE-BEGIN（--prune 重写此段；条目 = 文件: [sha1(行内容)前16位, ...]）
 BASELINE = {

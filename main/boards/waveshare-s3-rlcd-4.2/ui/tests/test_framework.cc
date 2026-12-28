@@ -26,7 +26,11 @@
 #include "ui/apps/calendar_model.h"
 #include "ui/apps/battery_cache.h"  // 工单 51 延后项 1：电量 10s 缓存共享件
 #include "main/ota_server_time.h"  // 工单 22（repo 根经 run_tests.ps1 -I 注入）
+#include "main/media_resource_bridge.h"  // 工单 62 微轮 #2：推流第三源接线桥（宿主可测）
 #include "managers/time_sync.h"  // 工单 20（时间同步职责点纯判定段；板级根经 -I 注入）
+#include "managers/decoder_registry.h"  // 工单 62 D-01：共享解码器登记（引用计数+锁）
+#include "managers/output_lease.h"  // 工单 62 D-02：共享输出租约（refcount，最后释放者停）
+#include "managers/lifecycle_handoff.h"  // 工单 62 D-03：状态提交+句柄归还同锁交接
 #include "ui/apps/chat_model.h"
 #include "ui/apps/dayview_model.h"  // 工单 41：日视图纯逻辑（映射/滚动/布局/车道）
 #include "ui/apps/hour_chart_model.h"  // 工单 44：24h 折线图纯逻辑（映射/刻度/抽稀）
@@ -51,6 +55,8 @@
 #include "ui/framework/ui_router.h"
 #include "ui/host/micmap_policy.h"  // 工单 29：micmap 内存守卫/堆核算纯判定段
 #include "ui/host/weather_retry_policy.h"  // 工单 57：天气退避重试纯策略（设备同源）
+#include "activation_retry_policy.h"  // 工单 55：激活退避/预算纯策略（main/ 层，设备同源）
+#include "ota_guard_policy.h"         // 工单 55：OTA 守护状态机纯判定段
 
 #include "qweather_fixtures.h"  // 工单 12/58：QWeather v1+v7 固定响应样例（同目录）
 
@@ -4726,6 +4732,82 @@ void TestWeatherRetryPolicy() {
     CHECK_EQ_int(kWeatherRetryMax, 3);
 }
 
+// ---- 17c. 激活/OTA 退避政策 + 守护状态机（工单 55：activation_retry_policy.h
+// / ota_guard_policy.h 纯判定段，设备 application.cc RunGuardedOtaCall /
+// CheckNewVersion 同源消费。期望值 = 票面阶梯/jitter/cap/预算签名 + 旧循环
+// 合并口径（前 4 档与旧 10s 翻倍序列逐值相同，健康路径零变化），独立于实现
+// 不复算）----
+void TestActivationRetryPolicy() {
+    // 阶梯：min(10×2^(n-1), 120)s——前 4 档与旧翻倍序列逐值相同（合并口径）
+    CHECK_EQ_int(ActivationRetryBaseMs(1), 10000);
+    CHECK_EQ_int(ActivationRetryBaseMs(2), 20000);
+    CHECK_EQ_int(ActivationRetryBaseMs(3), 40000);
+    CHECK_EQ_int(ActivationRetryBaseMs(4), 80000);
+    CHECK_EQ_int(ActivationRetryBaseMs(5), 120000);   // 封顶档（旧序列此处 160s）
+    CHECK_EQ_int(ActivationRetryBaseMs(9), 120000);
+    CHECK_EQ_int(ActivationRetryBaseMs(10), 120000);
+    // n<=0 无失败 / n>cap exhausted → 0（交回 InitializeProtocol/下次 boot）
+    CHECK_EQ_int(ActivationRetryBaseMs(0), 0);
+    CHECK_EQ_int(ActivationRetryBaseMs(-1), 0);
+    CHECK_EQ_int(ActivationRetryBaseMs(kActivationRetryMax + 1), 0);
+    // jitter：加性且夹取 [0, 5s]；exhausted 不因 jitter 复活
+    CHECK_EQ_int(ActivationRetryDelayMs(1, 0), 10000);
+    CHECK_EQ_int(ActivationRetryDelayMs(1, 1234), 11234);
+    CHECK_EQ_int(ActivationRetryDelayMs(1, kActivationJitterMaxMs), 15000);
+    CHECK_EQ_int(ActivationRetryDelayMs(1, kActivationJitterMaxMs + 9999), 15000);
+    CHECK_EQ_int(ActivationRetryDelayMs(11, 1000), 0);
+    CHECK_EQ_int(ActivationRetryDelayMs(0, 1000), 0);
+    // 健康路径零变化：首档基础退避 = 旧循环初始 delay 10s
+    CHECK_EQ_int(ActivationRetryBaseMs(1), 10000);
+    // 常量签名（改动即破断言 → 强制重核算落档）
+    CHECK_EQ_int(kActivationRetryMax, 10);            // 旧 MAX_RETRY 量级保持
+    CHECK_EQ_int(kActivationJitterMaxMs, 5000);
+    CHECK_EQ_int(kActivationCallBudgetMs, 45000);     // 健康 P99 11s ×4 安全系数
+    CHECK_EQ_int(kOtaHttpTimeoutMs, 15000);           // 组件 30s → 15s 收紧
+    CHECK(kOtaHttpTimeoutMs < kActivationCallBudgetMs);  // 组件守护先于总预算触发
+    // 最坏总时长核算（票面"不再无限挂起"的定量签名）：
+    // 10×45s 预算 + Σ delay(n,5s) n=1..9 (15+25+45+85+125×5=795s) = 1245s
+    CHECK_EQ_int(ActivationWorstTotalMs(), 1245000);
+    CHECK(ActivationWorstTotalMs() < 30 * 60 * 1000);  // <30min 放行（现状=∞）
+    // 对照旧形态：Σ 10×2^n n=0..8 = 5110s ≈85min 且单次调用无预算（挂起=∞）
+    CHECK(ActivationWorstTotalMs() < 5110000 / 2);     // 新最坏 < 旧等待和之半
+}
+
+void TestOtaGuardPolicy() {
+    // CanPost：仅 Idle 可投递（Busy/Abandoned = 僵尸在途 → 拒绝，零泄漏增长）
+    CHECK(OtaGuardCanPost(kOtaGuardIdle));
+    CHECK(!OtaGuardCanPost(kOtaGuardBusy));
+    CHECK(!OtaGuardCanPost(kOtaGuardAbandoned));
+    // OnPost：Idle→Busy；非法态原样（拒绝迁移不破坏状态）
+    CHECK_EQ_int(OtaGuardOnPost(kOtaGuardIdle), kOtaGuardBusy);
+    CHECK_EQ_int(OtaGuardOnPost(kOtaGuardBusy), kOtaGuardBusy);
+    CHECK_EQ_int(OtaGuardOnPost(kOtaGuardAbandoned), kOtaGuardAbandoned);
+    // OnTimeout：Busy→Abandoned（僵尸化）；Idle/Abandoned 非法原样
+    CHECK_EQ_int(OtaGuardOnTimeout(kOtaGuardBusy), kOtaGuardAbandoned);
+    CHECK_EQ_int(OtaGuardOnTimeout(kOtaGuardIdle), kOtaGuardIdle);
+    CHECK_EQ_int(OtaGuardOnTimeout(kOtaGuardAbandoned), kOtaGuardAbandoned);
+    // OnWorkerDone：Busy→Idle（正常）；Abandoned→Idle（迟到自清理，结果丢弃）；
+    // Idle 幂等
+    CHECK_EQ_int(OtaGuardOnWorkerDone(kOtaGuardBusy), kOtaGuardIdle);
+    CHECK_EQ_int(OtaGuardOnWorkerDone(kOtaGuardAbandoned), kOtaGuardIdle);
+    CHECK_EQ_int(OtaGuardOnWorkerDone(kOtaGuardIdle), kOtaGuardIdle);
+    // HasZombie：仅 Abandoned（ota_.reset() 悬垂守卫条件）
+    CHECK(!OtaGuardHasZombie(kOtaGuardIdle));
+    CHECK(!OtaGuardHasZombie(kOtaGuardBusy));
+    CHECK(OtaGuardHasZombie(kOtaGuardAbandoned));
+    // 全链模拟：post→timeout→worker 迟到→再 post（僵尸零堆积语义的状态路径）
+    int s = kOtaGuardIdle;
+    CHECK(OtaGuardCanPost(s));
+    s = OtaGuardOnPost(s);                    // 投递
+    CHECK_EQ_int(s, kOtaGuardBusy);
+    s = OtaGuardOnTimeout(s);                 // 预算耗尽
+    CHECK_EQ_int(s, kOtaGuardAbandoned);
+    CHECK(!OtaGuardCanPost(s));               // 僵尸在途拒绝新投递
+    s = OtaGuardOnWorkerDone(s);              // worker 迟到自清理
+    CHECK_EQ_int(s, kOtaGuardIdle);
+    CHECK(OtaGuardCanPost(s));                // 恢复可投递
+}
+
 // ==================== 18. 时间同步判定策略（工单 20） ====================
 //
 // 断言接缝：rlcd_board::time_sync 纯判定段（managers/time_sync.h，设备与宿主
@@ -7397,6 +7479,590 @@ void TestKeyFeedbackModelWraparound() {
     CHECK_EQ_int(m.State(Key::kBoot, t_long + 250).depth, 0);  // 回弹跨回绕归零
 }
 
+// ==================== 28. 全局解码器共享登记（工单 62 D-01） ====================
+// 审计 D-01：music_player 与 pomodoro_manager 对全局默认解码器库各自
+// register/unregister 无协调——重复登记、抢先反注册使另一源悬空。
+// 修复 = 引用计数+锁的共享注册（managers/decoder_registry.h，设备侧 hooks
+// 绑定 esp_audio_* 四函数）。红断言取证：evidence/t62/round1/red_d01_host_run.log
+//（双源交错序列在现状语义下 double_reg/unreg_while_used/double_unreg 全复现）。
+namespace t62 {
+
+// fake 底层库：模拟 esp_audio_* 全局登记表 + "正在解码的使用方" 记账；
+// 违规计数 = 审计 D-01 两类故障形态（重复登记 / 悬空反注册）的取证点。
+struct FakeDecoderLibrary : rlcd_media::DecoderRegistryHooks {
+    int register_calls = 0;
+    int unregister_calls = 0;
+    bool registered = false;
+    bool fail_next_register = false;      // 底层登记失败注入
+    int active_users = 0;                 // 模拟 esp_audio_simple_dec_open 持有者
+    int double_register_violations = 0;   // 已登记时再次底层登记
+    int unregister_while_used = 0;        // 仍有使用方时底层反注册
+    int double_unregister_violations = 0; // 未登记时底层反注册
+    int open_while_unregistered = 0;      // 登记不在位时 open（悬空使用）
+
+    bool RegisterDefault() override {
+        ++register_calls;
+        if (fail_next_register) {
+            fail_next_register = false;
+            return false;
+        }
+        if (registered) ++double_register_violations;
+        registered = true;
+        return true;
+    }
+    void UnregisterDefault() override {
+        ++unregister_calls;
+        if (!registered) ++double_unregister_violations;
+        if (active_users > 0) ++unregister_while_used;
+        registered = false;
+    }
+    bool OpenDecoder() {  // = esp_audio_simple_dec_open（依赖全局登记在位）
+        if (!registered) {
+            ++open_while_unregistered;
+            return false;
+        }
+        ++active_users;
+        return true;
+    }
+    void CloseDecoder() { --active_users; }
+};
+
+}  // namespace t62
+
+void TestSharedDecoderRegistrationDualSource() {
+    using t62::FakeDecoderLibrary;
+    FakeDecoderLibrary lib;
+    rlcd_media::SharedDecoderRegistration reg(lib);
+
+    // M(music 任务) 启动：任务级登记一次（music_player PlayTask 形态）
+    CHECK(reg.Acquire());
+    CHECK(lib.OpenDecoder());            // M：打开 MP3 解码器，开始解码
+    CHECK_EQ_int(reg.ref_count(), 1);
+
+    // P(pomodoro 白噪音) 第 1 轮：每轮文件登记+开（WhiteNoiseTask 形态）
+    CHECK(reg.Acquire());
+    CHECK(lib.OpenDecoder());
+    CHECK_EQ_int(lib.active_users, 2);
+    CHECK_EQ_int(reg.ref_count(), 2);
+    // 第 1 轮播完：close → 归还计数（file_done 清理；M 在用不得落底层反注册）
+    lib.CloseDecoder();
+    reg.Release();
+    CHECK_EQ_int(lib.unregister_calls, 0);
+
+    // P 第 2 轮：重新取得 + open（M 持续解码中——登记必须仍在位）
+    CHECK(reg.Acquire());
+    CHECK(lib.OpenDecoder());
+
+    // 交错停止：M 先退出（music 停止 → 任务清理归还；P 仍在用不得反注册）
+    lib.CloseDecoder();
+    reg.Release();
+    CHECK_EQ_int(lib.unregister_calls, 0);
+
+    // P 第 2 轮播完 → 任务 cleanup：最后持有者落底层反注册恰好一次
+    lib.CloseDecoder();
+    reg.Release();
+
+    CHECK_EQ_int(lib.double_register_violations, 0);   // 无重复登记
+    CHECK_EQ_int(lib.unregister_while_used, 0);        // 无抢先反注册（悬空）
+    CHECK_EQ_int(lib.open_while_unregistered, 0);      // 无登记不在位时 open
+    CHECK_EQ_int(lib.double_unregister_violations, 0); // 无重复反注册
+    CHECK_EQ_int(lib.register_calls, 1);               // 双源重叠全程登记恰好一次
+    CHECK_EQ_int(lib.unregister_calls, 1);             // 反注册恰好一次（最后持有者）
+    CHECK_EQ_int(lib.active_users, 0);                 // 使用方收支平衡
+    CHECK_EQ_int(reg.ref_count(), 0);
+}
+
+void TestSharedDecoderRegistrationFailureAndIdempotence() {
+    using t62::FakeDecoderLibrary;
+    FakeDecoderLibrary lib;
+    rlcd_media::SharedDecoderRegistration reg(lib);
+
+    // 底层登记失败：Acquire 返回 false 且不计入（调用方走原"注册失败"错误路径）
+    lib.fail_next_register = true;
+    CHECK(!reg.Acquire());
+    CHECK_EQ_int(reg.ref_count(), 0);
+    CHECK(!lib.registered);
+    // 失败后的 Release 不得打到全局库（防御：重复反注册形态根除）
+    reg.Release();
+    CHECK_EQ_int(lib.unregister_calls, 0);
+    CHECK_EQ_int(lib.double_unregister_violations, 0);
+
+    // 失败可重试：下一轮取得成功
+    CHECK(reg.Acquire());
+    CHECK(lib.registered);
+    CHECK_EQ_int(reg.ref_count(), 1);
+
+    // 无持有时的多余 Release 全部忽略（幂等防御）
+    reg.Release();
+    reg.Release();
+    CHECK_EQ_int(lib.unregister_calls, 1);
+    CHECK_EQ_int(reg.ref_count(), 0);
+    CHECK_EQ_int(lib.double_unregister_violations, 0);
+}
+
+// ==================== 29. 共享输出租约（工单 62 D-02） ====================
+// 审计 D-02：让路输出门的持有位是对象私有而非共享输出引用计数——一源
+// 结束/让路时关闭另一源仍在输出（或录音链路仍在用）的共享 codec。
+// 修复 = 输出租约 refcount（managers/output_lease.h，最后释放者停 codec +
+// 清 external）。红断言取证：evidence/t62/round1/red_d02_host_run.log。
+namespace t62b {
+
+// fake 共享输出控制（= AudioService::SetExternalPlaybackActive +
+// AudioCodec::output_enabled/EnableOutput 的宿主等价体，audio_codec.cc:75-81
+// 翻共享位语义）。consumers = 测试侧记账的"仍在输出的源数"。
+struct FakeOutputControl : rlcd_media::IOutputControl {
+    bool external_active = false;
+    bool enabled = false;
+    int consumers = 0;
+    int disable_output_while_consumer = 0;  // 关输出时仍有源在用（掉声根源）
+    int clear_external_while_consumer = 0;  // 清 external 时仍有源在用
+    int enable_calls = 0;
+    int disable_calls = 0;
+
+    void SetExternalPlaybackActive(bool active) override {
+        if (!active && consumers > 0) ++clear_external_while_consumer;
+        external_active = active;
+    }
+    bool output_enabled() const override { return enabled; }
+    void EnableOutput(bool enable) override {
+        if (enable) {
+            ++enable_calls;
+        } else {
+            ++disable_calls;
+            if (consumers > 0) ++disable_output_while_consumer;
+        }
+        enabled = enable;
+    }
+};
+
+}  // namespace t62b
+
+void TestOutputLeaseDualSourceInterleave() {
+    using t62b::FakeOutputControl;
+    FakeOutputControl ctl;
+    rlcd_media::OutputLeaseRegistry reg(ctl);
+    // 源 1 = 白噪音/录音回放形态（A 取得 … F 收尾）；源 2 = music 形态（B/E）
+    rlcd_media::PlaybackOutputGate gate_noise(reg);
+    rlcd_media::PlaybackOutputGate gate_music(reg);
+
+    // 双源并发输出
+    ctl.consumers = 1;
+    gate_noise.Acquire();               // 形态 A（recorder 回放任务开头）
+    CHECK(ctl.enabled);
+    CHECK(ctl.external_active);
+    CHECK_EQ_int(reg.holders(), 1);
+    ctl.consumers = 2;
+    gate_music.AcquireIfOff();          // 形态 B（music 取得分支）
+    CHECK(ctl.enabled);
+    CHECK_EQ_int(reg.holders(), 2);
+
+    // 交错停止 1：music 让路/停止（形态 E）——白噪音仍在输出，共享 codec 不得关
+    ctl.consumers = 1;
+    gate_music.Release();
+    CHECK(ctl.enabled);
+    CHECK(ctl.external_active);
+    CHECK_EQ_int(reg.holders(), 1);
+    CHECK_EQ_int(ctl.disable_calls, 0);
+
+    // 交错停止 2：白噪音收尾（形态 F）= 最后释放者 → 停 codec + 清 external
+    ctl.consumers = 0;
+    gate_noise.ReleaseForced();
+    CHECK(!ctl.enabled);
+    CHECK(!ctl.external_active);
+    CHECK_EQ_int(reg.holders(), 0);
+
+    CHECK_EQ_int(ctl.disable_output_while_consumer, 0);
+    CHECK_EQ_int(ctl.clear_external_while_consumer, 0);
+    CHECK_EQ_int(ctl.disable_calls, 1);  // 全程仅"最后释放者"关一次
+}
+
+void TestOutputLeasePokeAndForceSemantics() {
+    using t62b::FakeOutputControl;
+    FakeOutputControl ctl;
+    rlcd_media::OutputLeaseRegistry reg(ctl);
+    rlcd_media::PlaybackOutputGate gate_noise(reg);
+    rlcd_media::PlaybackOutputGate gate_pomo(reg);
+
+    // C 形态 poke：置 external、不开输出、不入租约；F 收尾不泄漏
+    gate_pomo.PokeExternalActive();
+    CHECK(ctl.external_active);
+    CHECK(!ctl.enabled);
+    CHECK_EQ_int(reg.holders(), 0);
+    gate_pomo.ReleaseForced();
+    CHECK(!ctl.external_active);
+
+    // D 形态：输出前补开 = 取得租约（他源已开输出时也入册——D-02 修复点）
+    ctl.consumers = 1;
+    gate_noise.Acquire();
+    gate_pomo.EnsureOutputOn();
+    CHECK_EQ_int(reg.holders(), 2);
+    CHECK(gate_noise.on());  // 两门都持有租约
+    CHECK(gate_pomo.on());
+    // 源 1 活跃时源 2 的 F 不得误踩 external/输出（原 F 无条件 SetActive(false)）
+    gate_pomo.PokeExternalActive();
+    gate_pomo.ReleaseForced();
+    CHECK(ctl.external_active);
+    CHECK(ctl.enabled);
+    CHECK_EQ_int(ctl.clear_external_while_consumer, 0);
+    // 最后释放者收尾
+    ctl.consumers = 0;
+    gate_noise.ReleaseForced();
+    CHECK(!ctl.enabled);
+    CHECK(!ctl.external_active);
+    CHECK_EQ_int(reg.holders(), 0);
+    CHECK_EQ_int(ctl.disable_output_while_consumer, 0);
+    // 多余 Release 防御：无持有时不动共享输出
+    gate_noise.Release();
+    gate_noise.ReleaseForced();
+    CHECK(!ctl.enabled);
+    CHECK_EQ_int(ctl.disable_calls, 1);
+}
+
+void TestOutputLeaseRefreshWhileHeld() {
+    // 工单 62 微轮 #2：持租约防御性输出刷新（推流解码环"手动保持功放开启"
+    // 原语义的租约化对位，application.cc 两处 BridgeRefreshOutputIfHeld 调用点）
+    using t62b::FakeOutputControl;
+    FakeOutputControl ctl;
+    rlcd_media::OutputLeaseRegistry reg(ctl);
+    rlcd_media::PlaybackOutputGate gate(reg);
+
+    // 未持有时刷新 = no-op（非持有者不得越过租约踩共享输出）
+    reg.RefreshOutputIfHeld();
+    CHECK(!ctl.enabled);
+    CHECK_EQ_int(ctl.enable_calls, 0);
+
+    // 持有中：外部行为者（省电定时器/语音路径竞态）关了输出 → 刷新补开
+    gate.Acquire();
+    CHECK(ctl.enabled);
+    ctl.enabled = false;  // 模拟外部行为者绕过租约直关（fake 状态位直写）
+    reg.RefreshOutputIfHeld();
+    CHECK(ctl.enabled);
+    CHECK_EQ_int(ctl.enable_calls, 2);  // 首取 1 次 + 刷新补开 1 次
+
+    // 归还后（无人持有）刷新恢复 no-op
+    gate.ReleaseForced();
+    CHECK(!ctl.enabled);
+    ctl.enabled = false;
+    reg.RefreshOutputIfHeld();
+    CHECK(!ctl.enabled);
+    CHECK_EQ_int(reg.holders(), 0);
+}
+
+// ==================== 30. 生命周期交接（工单 62 D-03） ====================
+// 审计 D-03：录音/回放收尾先暴露 IDLE 再清句柄（FinalizeInTask →
+// writer_task_=nullptr 分离），startRecording 只据状态重建成员——窗口内
+// 重入替换成员 + 旧任务迟到清句柄干扰新会话。修复 = 状态提交与资源取走
+// 同锁 + 句柄所有权比对（managers/lifecycle_handoff.h）。红断言取证：
+// evidence/t62/round1/red_d03_host_run.log（窗口重入/句柄丢失 6 断言全复现）。
+namespace t62c {
+
+constexpr int kIdle = 0;
+constexpr int kRecording = 1;
+int fake_handle_1 = 0;
+int fake_handle_2 = 0;
+int fake_handle_stale = 0;
+
+}  // namespace t62c
+
+void TestLifecycleHandoffStartFinalize() {
+    using namespace t62c;
+    rlcd_media::LifecycleHandoff h(kIdle);
+    // 空闲：启动窗口可用（持锁段内不调用加锁读接口——非递归锁）
+    {
+        auto lk = h.TryStart();
+        CHECK(lk.owns_lock());
+        h.CommitStart(lk, kRecording, &fake_handle_1);
+    }
+    CHECK(h.state() == kRecording);
+    CHECK(h.handle() == &fake_handle_1);
+    const auto snap = h.snapshot();
+    CHECK(snap.state == kRecording && snap.handle == &fake_handle_1);
+    // busy：窗口拒绝（并发入口不得重入）
+    auto lk2 = h.TryStart();
+    CHECK(!lk2.owns_lock());
+    // 收尾：状态提交 + 句柄归还同锁（快照绝无 (idle, 旧句柄) 中间态）
+    CHECK(h.Finalize(&fake_handle_1));
+    CHECK(h.state() == kIdle);
+    CHECK(h.handle() == nullptr);
+    // 重复收尾（句柄已归还）：所有权比对拒绝，不再动共享状态
+    CHECK(!h.Finalize(&fake_handle_1));
+    CHECK(h.state() == kIdle);
+    CHECK(h.handle() == nullptr);
+}
+
+void TestLifecycleHandoffStaleFinalize() {
+    using namespace t62c;
+    rlcd_media::LifecycleHandoff h(kIdle);
+    {
+        auto lk = h.TryStart();
+        h.CommitStart(lk, kRecording, &fake_handle_2);
+    }
+    // 陈旧 own 的 Finalize 不得改动共享状态（审计 D-03 overwrite handle 根除：
+    // 旧任务迟到收尾不误清新会话句柄、不回退状态）
+    CHECK(!h.Finalize(&fake_handle_stale));
+    CHECK(h.handle() == &fake_handle_2);
+    CHECK(h.state() == kRecording);
+    // FinalizeLocked 扩展形态：资源取走（文件/ring/租约）与状态提交同临界区
+    {
+        auto lk2 = h.Lock();
+        bool resource_reclaimed = false;  // 模拟 FinalizeInTask 的资源取走段
+        resource_reclaimed = true;
+        CHECK(h.FinalizeLocked(lk2, &fake_handle_2));
+        CHECK(resource_reclaimed);
+    }
+    CHECK(h.state() == kIdle);
+    CHECK(h.handle() == nullptr);
+}
+
+void TestLifecycleHandoffWindowClosed() {
+    // 审计 D-03 场景复现（收尾窗口重入 + 句柄干扰）——修复后窗口结构性关闭：
+    // 旧会话收尾为原子交接，新会话只能在句柄归还后建立；旧任务迟到的
+    // Finalize 被所有权比对拒绝，新句柄/状态不受干扰。
+    using namespace t62c;
+    rlcd_media::LifecycleHandoff h(kIdle);
+    {
+        auto lk = h.TryStart();
+        h.CommitStart(lk, kRecording, &fake_handle_1);
+    }
+    CHECK(h.Finalize(&fake_handle_1));                    // 旧任务收尾（原子）
+    const auto snap = h.snapshot();
+    CHECK(!(snap.state == kIdle && snap.handle != nullptr));  // INV-1 窗口关闭
+    auto lk2 = h.TryStart();                              // 新入口（UI/串口重入）
+    CHECK(lk2.owns_lock());                               // 旧句柄已归还 → 合法开窗
+    h.CommitStart(lk2, kRecording, &fake_handle_2);
+    lk2.unlock();
+    CHECK(!h.Finalize(&fake_handle_1));                   // 旧任务迟到：拒绝
+    CHECK(h.handle() == &fake_handle_2);                  // INV-3 新句柄在位
+    CHECK(h.state() == kRecording);                       // 状态未被回退
+    CHECK(h.Finalize(&fake_handle_2));                    // 新会话正常收尾
+    CHECK(h.state() == kIdle);
+    CHECK(h.handle() == nullptr);
+}
+
+// ==================== 31. 推流路径第三源接线（工单 62 微轮 #2） ====================
+// application.cc（PlayMusicFromUrl/MusicPlaybackTask）为板级无关上游代码不可
+// 宿主编译——本节以 fake hooks + **真实调用点 1:1 对位表**逐分支驱动桥协议：
+//   租约取得   PlayMusicFromUrl SetDeviceState(idle) 后 BridgeAcquireOutputLease
+//              （未安装 → 回落直通 SetActive(true)）
+//   登记取得   MusicPlaybackTask http 200 后 BridgeAcquireDecoderRegistration
+//              三态（1=经桥 / 0=失败走原错误路径 / -1=回落直通两步）
+//   防御刷新   起播前 + 解码环内 BridgeRefreshOutputIfHeld（未安装 → 回落直通）
+//   归还       尾清理 decoder_registration_bridged 对位分流 + BridgeReleaseOutputLease；
+//   错误分支   任务创建失败 / 安定窗中断 / HTTP 失败 / 登记失败 / 解码失败
+// 断言 = 逐分支取得-归还恰好配对（fake 计数）、无取得不归还、无归还未取得、
+// 未安装时回落全走直通计数（原语义零回归）。确定性注入风格沿微轮 #1。
+namespace t62d {
+
+struct FakeBridgeCounters {
+    int dec_acquire_ok = 0;
+    int dec_acquire_fail = 0;     // 注入：登记失败（Bridge 返回 0 分支）
+    int dec_release = 0;
+    int lease_acquire = 0;
+    int lease_release = 0;
+    int lease_refresh = 0;
+    // 直通计数（"未安装"回落时由驱动器执行 = 原语义保留的取证点）
+    int direct_register = 0;
+    int direct_unregister = 0;
+    int direct_set_active_true = 0;
+    int direct_set_active_false = 0;
+    int direct_enable_output = 0;
+    bool fail_next_dec_acquire = false;  // 登记失败注入开关
+};
+
+FakeBridgeCounters g_fb;
+
+bool DecAcquire() {
+    if (g_fb.fail_next_dec_acquire) {
+        g_fb.fail_next_dec_acquire = false;
+        ++g_fb.dec_acquire_fail;
+        return false;
+    }
+    ++g_fb.dec_acquire_ok;
+    return true;
+}
+void DecRelease() { ++g_fb.dec_release; }
+void LeaseAcquire() { ++g_fb.lease_acquire; }
+void LeaseRelease() { ++g_fb.lease_release; }
+void LeaseRefresh() { ++g_fb.lease_refresh; }
+
+void InstallFakes() {
+    rlcd_media_shared::InstallDecoderRegistrationHooks({DecAcquire, DecRelease});
+    rlcd_media_shared::InstallOutputLeaseHooks({LeaseAcquire, LeaseRelease, LeaseRefresh});
+}
+void UninstallFakes() {
+    rlcd_media_shared::InstallDecoderRegistrationHooks({nullptr, nullptr});
+    rlcd_media_shared::InstallOutputLeaseHooks({nullptr, nullptr, nullptr});
+}
+
+// 推流会话分支（= application.cc 控制流出口枚举）
+enum class StreamBranch {
+    kNormal,       // 正常完成（播放结束）
+    kCreateFail,   // PlayMusicFromUrl：任务创建失败（错误分支归还）
+    kSettleStop,   // MusicPlaybackTask：安定窗中断（中断路径归还）
+    kHttpFail,     // http Open 失败/非 200 → 尾清理（未登记）
+    kRegFail,      // 共享登记失败（注入）→ 尾清理（无登记归还）
+    kDecodeAbort,  // 解码失败/用户中断 → 尾清理（登记+租约归还）
+};
+
+// 分支级忠实转写 application.cc 调用序列（对位表见节头注释）
+void RunStreamSession(StreamBranch b) {
+    // ---- PlayMusicFromUrl：租约取得（未安装 → 直通 SetActive(true)）----
+    if (!rlcd_media_shared::BridgeAcquireOutputLease()) {
+        ++g_fb.direct_set_active_true;
+    }
+    if (b == StreamBranch::kCreateFail) {
+        // 错误分支归还（创建失败：租约即还 + 直通侧 SetActive(false)）
+        if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+            ++g_fb.direct_set_active_false;
+        }
+        return;
+    }
+    // ---- MusicPlaybackTask：安定窗中断分支（同款归还）----
+    if (b == StreamBranch::kSettleStop) {
+        if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+            ++g_fb.direct_set_active_false;
+        }
+        return;
+    }
+    // ---- HTTP 失败：未登记直达尾清理 ----
+    if (b == StreamBranch::kHttpFail) {
+        if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+            ++g_fb.direct_set_active_false;
+        }
+        return;
+    }
+    // ---- 登记取得（三态：经桥 / 失败 / 回落直通两步）----
+    bool decoder_registered = false;
+    bool decoder_registration_bridged = false;
+    const int r = rlcd_media_shared::BridgeAcquireDecoderRegistration();
+    if (r > 0) {
+        decoder_registered = true;
+        decoder_registration_bridged = true;
+    } else if (r < 0) {
+        ++g_fb.direct_register;  // 直通两步注册（成功路径，计数合并记 1）
+        decoder_registered = true;
+    }
+    // r == 0：共享登记失败 → playback_failed → 尾清理（decoder_registered 保持 false）
+    if (decoder_registered) {
+        // 起播前防御刷新（未安装 → 回落直通 EnableOutput）
+        if (!rlcd_media_shared::BridgeRefreshOutputIfHeld()) {
+            ++g_fb.direct_enable_output;
+        }
+        // 解码环内首块输出前防御刷新（同款对位）
+        if (!rlcd_media_shared::BridgeRefreshOutputIfHeld()) {
+            ++g_fb.direct_enable_output;
+        }
+        // kDecodeAbort 与 kNormal 从此处同路进入尾清理（区别仅日志/通知）
+    }
+    // ---- 尾清理：登记归还按取得侧对位分流 + 租约归还 ----
+    if (decoder_registered) {
+        if (decoder_registration_bridged) {
+            rlcd_media_shared::BridgeReleaseDecoderRegistration();
+        } else {
+            ++g_fb.direct_unregister;
+        }
+    }
+    if (!rlcd_media_shared::BridgeReleaseOutputLease()) {
+        ++g_fb.direct_set_active_false;
+    }
+}
+
+}  // namespace t62d
+
+void TestMediaBridgeUninstalledFallback() {
+    using namespace t62d;
+    g_fb = FakeBridgeCounters{};
+    UninstallFakes();
+    // 未安装：全部 Bridge 调用返回未安装值（dec=-1 / out=false）
+    CHECK_EQ_int(rlcd_media_shared::BridgeAcquireDecoderRegistration(), -1);
+    CHECK(!rlcd_media_shared::BridgeReleaseDecoderRegistration());
+    CHECK(!rlcd_media_shared::BridgeAcquireOutputLease());
+    CHECK(!rlcd_media_shared::BridgeReleaseOutputLease());
+    CHECK(!rlcd_media_shared::BridgeRefreshOutputIfHeld());
+    // 半安装（成员含 null）视为卸载——取得/归还必须成对生效
+    rlcd_media_shared::InstallDecoderRegistrationHooks({DecAcquire, nullptr});
+    CHECK_EQ_int(rlcd_media_shared::BridgeAcquireDecoderRegistration(), -1);
+    rlcd_media_shared::InstallOutputLeaseHooks({LeaseAcquire, LeaseRelease, nullptr});
+    CHECK(!rlcd_media_shared::BridgeAcquireOutputLease());
+    UninstallFakes();
+    // 回落直通语义：正常分支全程走直通计数（原 application.cc 行为零回归）
+    RunStreamSession(StreamBranch::kNormal);
+    CHECK_EQ_int(g_fb.lease_acquire, 0);
+    CHECK_EQ_int(g_fb.dec_acquire_ok, 0);
+    CHECK_EQ_int(g_fb.direct_set_active_true, 1);
+    CHECK_EQ_int(g_fb.direct_set_active_false, 1);
+    CHECK_EQ_int(g_fb.direct_register, 1);
+    CHECK_EQ_int(g_fb.direct_unregister, 1);
+    CHECK_EQ_int(g_fb.direct_enable_output, 2);
+    CHECK_EQ_int(g_fb.dec_release, 0);
+    CHECK_EQ_int(g_fb.lease_release, 0);
+}
+
+void TestMediaBridgeStreamBranchMatrix() {
+    using namespace t62d;
+    InstallFakes();
+
+    // 分支 1：正常完成——租约 1/1、登记 1/1、刷新 2、直通零
+    g_fb = FakeBridgeCounters{};
+    RunStreamSession(StreamBranch::kNormal);
+    CHECK_EQ_int(g_fb.lease_acquire, 1);
+    CHECK_EQ_int(g_fb.lease_release, 1);
+    CHECK_EQ_int(g_fb.dec_acquire_ok, 1);
+    CHECK_EQ_int(g_fb.dec_release, 1);
+    CHECK_EQ_int(g_fb.lease_refresh, 2);
+    CHECK_EQ_int(g_fb.direct_set_active_true + g_fb.direct_set_active_false +
+                 g_fb.direct_register + g_fb.direct_unregister + g_fb.direct_enable_output, 0);
+
+    // 分支 2/3：任务创建失败 / 安定窗中断——仅租约 1/1，登记/刷新零（早期归还）
+    for (const auto b : {StreamBranch::kCreateFail, StreamBranch::kSettleStop}) {
+        g_fb = FakeBridgeCounters{};
+        RunStreamSession(b);
+        CHECK_EQ_int(g_fb.lease_acquire, 1);
+        CHECK_EQ_int(g_fb.lease_release, 1);   // 错误分支归还防泄漏（旧实现此两路裸漏）
+        CHECK_EQ_int(g_fb.dec_acquire_ok + g_fb.dec_release + g_fb.lease_refresh, 0);
+    }
+
+    // 分支 4：HTTP 失败——租约 1/1，登记零（未走到注册点）
+    g_fb = FakeBridgeCounters{};
+    RunStreamSession(StreamBranch::kHttpFail);
+    CHECK_EQ_int(g_fb.lease_acquire, 1);
+    CHECK_EQ_int(g_fb.lease_release, 1);
+    CHECK_EQ_int(g_fb.dec_acquire_ok + g_fb.dec_release, 0);
+
+    // 分支 5：共享登记失败（注入）——登记取得失败不得归还（无取得不归还），租约 1/1
+    g_fb = FakeBridgeCounters{};
+    g_fb.fail_next_dec_acquire = true;
+    RunStreamSession(StreamBranch::kRegFail);
+    CHECK_EQ_int(g_fb.dec_acquire_fail, 1);
+    CHECK_EQ_int(g_fb.dec_release, 0);         // 失败取得零归还（防负计数）
+    CHECK_EQ_int(g_fb.lease_acquire, 1);
+    CHECK_EQ_int(g_fb.lease_release, 1);
+    CHECK_EQ_int(g_fb.lease_refresh, 0);       // 未起播：无防御刷新
+
+    // 分支 6：解码失败/用户中断——登记+租约全归还（尾清理对位分流）
+    g_fb = FakeBridgeCounters{};
+    RunStreamSession(StreamBranch::kDecodeAbort);
+    CHECK_EQ_int(g_fb.dec_acquire_ok, 1);
+    CHECK_EQ_int(g_fb.dec_release, 1);
+    CHECK_EQ_int(g_fb.lease_acquire, 1);
+    CHECK_EQ_int(g_fb.lease_release, 1);
+
+    // 多会话序列：三分支循环 ×4 轮（12 会话）后计数严格收支平衡（无泄漏累积）
+    g_fb = FakeBridgeCounters{};
+    for (int i = 0; i < 4; ++i) {
+        RunStreamSession(StreamBranch::kNormal);
+        RunStreamSession(StreamBranch::kCreateFail);
+        g_fb.fail_next_dec_acquire = true;
+        RunStreamSession(StreamBranch::kRegFail);
+    }
+    CHECK_EQ_int(g_fb.lease_acquire, g_fb.lease_release);
+    CHECK_EQ_int(g_fb.lease_acquire, 12);   // 每会话恰一次租约取得（12 = 4 轮 × 3 分支）
+    CHECK_EQ_int(g_fb.dec_acquire_ok, g_fb.dec_release);
+    CHECK_EQ_int(g_fb.dec_acquire_ok, 4);   // 仅 kNormal 走到登记成功
+    CHECK_EQ_int(g_fb.dec_acquire_fail, 4); // 仅 kRegFail 注入失败
+    UninstallFakes();
+}
+
 int main() {
     TestRegistry();
     TestRouterLifecycle();
@@ -7490,6 +8156,8 @@ int main() {
     TestWeatherStreamScannerElements();
     TestQWeatherV1DisplayContract();
     TestWeatherRetryPolicy();
+    TestActivationRetryPolicy();
+    TestOtaGuardPolicy();
     TestTimeSyncPolicy();
     TestBatteryCache();
     TestMusicModelModes();
@@ -7550,6 +8218,16 @@ int main() {
     TestKeyFeedbackModelDoubleClick();
     TestKeyFeedbackModelWithStateMachine();
     TestKeyFeedbackModelWraparound();
+    TestSharedDecoderRegistrationDualSource();
+    TestSharedDecoderRegistrationFailureAndIdempotence();
+    TestOutputLeaseDualSourceInterleave();
+    TestOutputLeasePokeAndForceSemantics();
+    TestLifecycleHandoffStartFinalize();
+    TestLifecycleHandoffStaleFinalize();
+    TestLifecycleHandoffWindowClosed();
+    TestOutputLeaseRefreshWhileHeld();
+    TestMediaBridgeUninstalledFallback();
+    TestMediaBridgeStreamBranchMatrix();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) {

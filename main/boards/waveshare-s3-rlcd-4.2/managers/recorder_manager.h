@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "sdcard_manager.h"             // SD I/O 租约（工单 51：录音期与重挂载互斥）
+#include "lifecycle_handoff.h"          // 工单 62 / 审计 D-03：状态提交+句柄归还同锁 seam
 #include "ui/apps/recorder_model.h"  // WAV 头/序号/守卫/格式化（宿主可测纯逻辑，契约唯一实现）
 
 // 录音机业务内核（工单 16，单例；对位 PomodoroManager 的角色）。
@@ -127,7 +128,12 @@ private:
     static constexpr uint32_t kWriterStackBytes = 4096;
     static constexpr uint32_t kPlaybackStackBytes = 8192;
 
-    std::atomic<int> state_{IDLE};
+    // 生命周期交接（工单 62 / 审计 D-03）：状态提交与任务句柄槽同锁——
+    // writer/playback 任务经同一 state 互斥 = 共享一个句柄槽。收尾
+    // FinalizeInTask 的"先暴露 IDLE 后清句柄"窗口与启动的"只据状态重建
+    // 成员"重入窗口一并关闭（seam 与不变量见 managers/lifecycle_handoff.h；
+    // 热路径 state() 仍为无锁原子读，tap 回调/UI 轮询零开销变化）。
+    rlcd_media::LifecycleHandoff lifecycle_{IDLE};
 
     // SPSC 环形缓冲：生产者 = audio_input 任务（tap），消费者 = writer 任务。
     // head/tail 为单调递增字节计数（实际下标 = pos % kRingBytes），差值运算回绕安全。
@@ -140,7 +146,7 @@ private:
     std::atomic<int> level_{0};             // 平滑电平 0..100
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> voice_paused_{false}; // 语音会话暂停中（writer 任务维护）
-    TaskHandle_t writer_task_ = nullptr;
+    // writer/playback 任务句柄槽已并入 lifecycle_（工单 62 / 审计 D-03）
 
     // 录音文件（writer 任务独占访问；startRecording 打开写占位头后移交）
     FILE* rec_file_ = nullptr;
@@ -156,7 +162,7 @@ private:
     std::atomic<int> play_index_{-1};
     std::atomic<uint32_t> play_pos_ms_{0};
     std::atomic<uint32_t> play_total_ms_{0};
-    TaskHandle_t play_task_ = nullptr;
+    // playback 任务句柄槽已并入 lifecycle_（工单 62 / 审计 D-03）
 
     // 旁路自诊断（rec tap；不落盘，仅计数，见 startDiagCapture 注释）
     std::atomic<bool> diag_active_{false};

@@ -17,6 +17,7 @@
 #include "lvgl.h"
 #include "managers/sensor_manager.h"
 #include "managers/sdcard_manager.h"
+#include "managers/media_resource_bridge_board.h"  // 工单 62 微轮 #2：推流第三源桥安装
 #include "managers/pomodoro_manager.h"
 #include "ui/apps/pomodoro_page.h"      // 番茄钟页 id（工单 13：工具显示路由到框架页）
 #include "ui/apps/music_page.h"         // 音乐页 id（工单 15：真音乐 App，self.disp.switch 走框架路由）
@@ -447,6 +448,9 @@ public:
     CustomBoard() : boot_button_(BOOT_BUTTON_GPIO), user_button_(USER_BUTTON_GPIO) {    
         // 工单 25：boot 基线归因打点（HeapProbe 系列日志，做差=各阶段稳态增量）
         rlcd_ui::host::LogHeapProbe("board_ctor_begin");
+        // 工单 62 微轮 #2：推流第三源桥安装（纯函数指针写入，惰性解析单例，
+        // 早于任何播放路径；未安装时 application.cc 回落原直通 = 其他板零回归）
+        rlcd_media_shared::InstallBoardMediaBridges();
         InitializeI2c();
         InitializeSensors();  // 在 I2C 初始化后立即初始化传感器
         InitializeSdcard();   // SD 卡初始化（白噪音播放需要）

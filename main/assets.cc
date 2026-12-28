@@ -2,6 +2,7 @@
 #include "board.h"
 #include "display.h"
 #include "application.h"
+#include "activation_retry_policy.h"  // 工单 55：kOtaHttpTimeoutMs（下载链 SetTimeout 收紧）
 #include "lvgl_theme.h"
 #include "emote_display.h"
 #include "expression_emote.h"
@@ -432,6 +433,10 @@ bool Assets::Download(std::string url, std::function<void(int progress, size_t s
     // 下载新的资源文件
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    // 工单 55：同 ota.cc Upgrade 收紧（15s）——assets 流式下载不入预算守护
+    // （升级下发场景、独立 Alert/进度 UI 通道），Open/读取挂起由组件守护
+    // 有限化（超时 → Download 失败 → DOWNLOAD_ASSETS_FAILED Alert 可见）。
+    http->SetTimeout(static_cast<int>(kOtaHttpTimeoutMs));
     
     if (!http->Open("GET", url)) {
         ESP_LOGE(TAG, "Failed to open HTTP connection");

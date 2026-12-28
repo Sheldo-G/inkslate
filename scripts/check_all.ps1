@@ -7,7 +7,7 @@
 #   pwsh -File scripts/check_all.ps1 -WithDeviceBuild  # 追加设备构建段（需 IDF 环境）
 #
 # -Strict 口径（工单 51 票面裁决落档）：**所有被执行段均为必需段**——
-#   Fast 子集 = format/secrets/host/lunar；全量再加 sim/qr（干净开发机应全具备
+#   Fast 子集 = format/secrets/host/lunar；全量再加 sim/qr/conc（干净开发机应全具备
 #   工具链，仅环境自愈失败才允许出现 SKIP）；-WithDeviceBuild 显式请求即必需
 #   device 段。必需段 SKIP → 退出 1（覆盖缺失不得冒充绿）。
 #   默认（非 Strict）模式保留 SKIP 容忍，但摘要标 "PASS with skips(n)" 显式
@@ -21,6 +21,8 @@
 #   3. lunar    test/host/lunar/build_and_run.ps1 农历/节气引擎宿主测试
 #   4. sim      sim/tests/run_sim_tests.ps1       模拟器 core + render（CMake/Ninja）
 #   5. qr       sim/tests/verify_qr.py            QR 矩阵离线验证（依赖段 4 快照 + qrcode/numpy/cv2）
+#   5b.conc     test/host/concurrency/build_and_run.ps1 并发/生命周期定向压力
+#               （工单 62：双源解码器登记/输出租约交错、生命周期窗口重入 + SD 租约组合）
 #   6. device   idf.py build                      仅 -WithDeviceBuild；默认段全为宿主级、不依赖 IDF，
 #                                                 未探测到 IDF 环境的段自动跳过 + 警告（不计失败）
 #
@@ -191,6 +193,12 @@ if (-not $Fast) {
 # ---- 5. 农历/节气引擎宿主测试 ----
 Invoke-Segment -Name 'lunar' -Kind 'ps' `
     -Target (Join-Path $repoRoot 'test\host\lunar\build_and_run.ps1') -SkipIfMissing 'g++'
+
+# ---- 5b. 并发/生命周期定向压力（工单 62；全量模式独有——线程压力段不进钩子快子集）----
+if (-not $Fast) {
+    Invoke-Segment -Name 'conc' -Kind 'ps' `
+        -Target (Join-Path $repoRoot 'test\host\concurrency\build_and_run.ps1') -SkipIfMissing 'g++'
+}
 
 # ---- 6. 设备构建（可选；需要 IDF 环境，未探测到自动跳过+警告）----
 if ($WithDeviceBuild) {
