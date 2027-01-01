@@ -91,6 +91,30 @@ int main(int argc, char* argv[]) {
                     }
                     break;
                 }
+                // ---- 工单 63：鼠标 → 触摸注入（点击=tap / 水平拖拽=滑 /
+                // 按住=长按 / 连点=双击；手势判定在同源 TouchGestureModel，
+                // 本层只做 2× 缩放坐标折算，与 win32 版映射一致）----
+                case SDL_MOUSEBUTTONDOWN: {
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        g_app.TouchSample(ev.button.x / kScale, ev.button.y / kScale,
+                                          true, SDL_GetTicks());
+                    }
+                    break;
+                }
+                case SDL_MOUSEMOTION: {
+                    if (ev.motion.state & SDL_BUTTON_LMASK) {
+                        g_app.TouchSample(ev.motion.x / kScale, ev.motion.y / kScale,
+                                          true, SDL_GetTicks());
+                    }
+                    break;
+                }
+                case SDL_MOUSEBUTTONUP: {
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        g_app.TouchSample(ev.button.x / kScale, ev.button.y / kScale,
+                                          false, SDL_GetTicks());
+                    }
+                    break;
+                }
                 default:
                     break;
             }

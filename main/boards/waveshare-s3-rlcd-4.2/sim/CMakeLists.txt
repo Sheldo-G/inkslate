@@ -60,6 +60,7 @@ add_library(sim_core STATIC
     "${RLCD_BOARD_DIR}/ui/framework/page_registry.cc"
     "${RLCD_BOARD_DIR}/ui/framework/ui_router.cc"
     "${RLCD_BOARD_DIR}/ui/framework/key_state_machine.cc"
+    "${RLCD_BOARD_DIR}/ui/framework/touch_gesture_model.cc"
     "${RLCD_BOARD_DIR}/ui/framework/key_semantics.cc"
     "${RLCD_BOARD_DIR}/ui/framework/key_feedback_model.cc"
     "${RLCD_BOARD_DIR}/ui/framework/delete_rhythm.cc"
@@ -273,6 +274,10 @@ else()
     # ---- 工单 54 按键视觉反馈验收截图工具：凸起三形态×两底色页 + 文字牌/双击/呼吸 ----
     add_executable(rlcd_t54_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t54_keyfb_shots.cc")
     target_link_libraries(rlcd_t54_shots PRIVATE sim_core)
+
+    # ---- 工单 63 触摸走查截图工具：tap 凸起/短按移动/左滑直发/长按词牌 ----
+    add_executable(rlcd_t63_shots "${CMAKE_CURRENT_SOURCE_DIR}/tools/t63_touch_shots.cc")
+    target_link_libraries(rlcd_t63_shots PRIVATE sim_core)
 
     # ---- 原生窗口版（开发迭代副产物）：SDL2（third_party 存在时）或 Win32 GDI 兜底 ----
     if(WIN32)

@@ -3,6 +3,8 @@
 #include <driver/spi_common.h>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <cJSON.h>
+#include <cmath>
 #include <string>
 #include <mutex>
 #include <soc/rtc.h>
@@ -19,14 +21,21 @@
 #include "managers/sdcard_manager.h"
 #include "managers/media_resource_bridge_board.h"  // 工单 62 微轮 #2：推流第三源桥安装
 #include "managers/pomodoro_manager.h"
+#include "board_caps.h"  // 工单 63：板能力 caps（Kconfig 派生单一事实源，family 共享头）
+#include "ui/host/touch_input.h"  // 工单 63：触摸输入层（caps.touch 板型）
 #include "ui/apps/pomodoro_page.h"      // 番茄钟页 id（工单 13：工具显示路由到框架页）
 #include "ui/apps/music_page.h"         // 音乐页 id（工单 15：真音乐 App，self.disp.switch 走框架路由）
+#include "ui/apps/weather_model.h"      // WeatherCityOr（设备状态 JSON 汇报配置城市，v1.5 缺陷 #2）
 #include "ui/apps/weather_page.h"       // 天气页 id（工单 14：self.disp.switch 走框架路由）
 #include "ui/framework/ui_router.h"     // UiRouter 完整类型（host::Router() 返回指针）
 #include "ui/host/device_services.h"    // LogHeapProbe（工单 25 基线归因打点）
 #include "ui/host/ui_host.h"  // App 化 UI 框架：按键分发入口（工单 02）
 
 #define TAG "waveshare_rlcd_4_2"
+
+// 工单 63：caps = Kconfig 派生单一事实源（board_caps.h 头注释记录了首轮
+// per-variant 手写 caps 被 quoted-include 同目录优先规则遮蔽的教训——
+// B 板矩阵编译 static_assert 当场抓住后重构为单一来源，漂移结构性不可能）。
 
 class CustomBoard : public WifiBoard {
 private:
@@ -104,6 +113,18 @@ private:
         });
     }
 
+    void InitializeTouch() {
+        // 工单 63：触摸输入层（caps 查询单点——A 板 kCaps.touch=false 时本
+        // 分支编译期整体剔除 = 零开销零行为变化）。共享板级 I2C0 总线句柄；
+        // 失败仅日志降级（按键主链路不受影响）。
+        if constexpr (rlcd_board::kCaps.touch) {
+            if (!rlcd_ui::host::InitializeTouchInput(i2c_bus_, [this]() {
+                    if (display_) display_->NotifyUserActivity();
+                })) {
+                ESP_LOGW(TAG, "触摸输入层初始化失败（按键链路不受影响）");
+            }
+        }
+    }
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
         
@@ -455,6 +476,7 @@ public:
         InitializeSensors();  // 在 I2C 初始化后立即初始化传感器
         InitializeSdcard();   // SD 卡初始化（白噪音播放需要）
         InitializeButtons();     
+        InitializeTouch();  // 工单 63：触摸输入层（caps.touch 板型；A 板编译期剔除）
         rlcd_ui::host::LogHeapProbe("board_hw_done");
         InitializeTools();
         rlcd_ui::host::LogHeapProbe("board_mcp_tools_done");
@@ -488,6 +510,38 @@ public:
         discharging = !charging;
         level = (int)BatterygetPercent();
         return true;
+    }
+
+    // v1.5 缺陷 #2：在设备状态 JSON 中透出用户配置的天气城市与当前实况摘要，
+    // 让云端 LLM 在调用 self.get_device_status 时即可知晓配置城市（配合
+    // self.weather.get MCP 工具形成双保险，避免城市漂移回默认/历史城市）。
+    virtual std::string GetDeviceStatusJson() override {
+        std::string base = WifiBoard::GetDeviceStatusJson();
+        cJSON* root = cJSON_Parse(base.c_str());
+        if (root == nullptr) {
+            return base;
+        }
+        const std::string city = rlcd_ui::WeatherCityOr(rlcd_ui::host::DeviceSettings());
+        cJSON* weather = cJSON_CreateObject();
+        cJSON_AddStringToObject(weather, "city", city.c_str());
+        const rlcd_ui::WeatherNow now = rlcd_ui::host::DeviceWeather()->GetNow();
+        if (now.valid && (now.city.empty() || now.city == city)) {
+            if (!now.text.empty()) {
+                cJSON_AddStringToObject(weather, "text", now.text.c_str());
+            }
+            if (!std::isnan(now.temp_c)) {
+                cJSON_AddNumberToObject(weather, "temperature",
+                                        static_cast<int>(std::lroundf(now.temp_c)));
+            }
+        }
+        cJSON_AddItemToObject(root, "weather", weather);
+        char* str = cJSON_PrintUnformatted(root);
+        std::string result = (str != nullptr) ? std::string(str) : base;
+        if (str != nullptr) {
+            cJSON_free(str);
+        }
+        cJSON_Delete(root);
+        return result;
     }
 };
 

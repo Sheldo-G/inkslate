@@ -367,6 +367,7 @@ void AudioService::AudioOutputTask() {
 
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
+        output_busy_.store(true, std::memory_order_release);
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -376,6 +377,7 @@ void AudioService::AudioOutputTask() {
             codec_->EnableOutput(true);
         }
         codec_->OutputData(task->pcm);
+        output_busy_.store(false, std::memory_order_release);
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -409,6 +411,7 @@ void AudioService::OpusCodecTask() {
         if (!audio_decode_queue_.empty() && audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
             auto packet = std::move(audio_decode_queue_.front());
             audio_decode_queue_.pop_front();
+            decode_busy_.store(true, std::memory_order_release);
             audio_queue_cv_.notify_all();
             lock.unlock();
 
@@ -448,15 +451,18 @@ void AudioService::OpusCodecTask() {
                     }
                     lock.lock();
                     audio_playback_queue_.push_back(std::move(task));
+                    decode_busy_.store(false, std::memory_order_release);
                     audio_queue_cv_.notify_all();
                     debug_statistics_.decode_count++;
                 } else {
                     ESP_LOGE(TAG, "Failed to decode audio after resize, error code: %d", ret);
                     lock.lock();
+                    decode_busy_.store(false, std::memory_order_release);
                 }
             } else {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
                 lock.lock();
+                decode_busy_.store(false, std::memory_order_release);
             }
             debug_statistics_.decode_count++;
         }
@@ -827,6 +833,13 @@ void AudioService::PlaySound(const std::string_view& ogg) {
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+}
+
+bool AudioService::IsPlaybackActive() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return !audio_decode_queue_.empty() || !audio_playback_queue_.empty() ||
+           decode_busy_.load(std::memory_order_acquire) ||
+           output_busy_.load(std::memory_order_acquire);
 }
 
 void AudioService::WaitForPlaybackQueueEmpty() {

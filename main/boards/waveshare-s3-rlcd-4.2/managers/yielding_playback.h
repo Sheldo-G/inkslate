@@ -38,6 +38,7 @@
 #include "audio_service.h"  // AudioService::SetExternalPlaybackActive
 #include "decoder_registry.h"  // 工单 62 / 审计 D-01：共享解码器登记（引用计数+锁）
 #include "output_lease.h"      // 工单 62 / 审计 D-02：共享输出租约（refcount）
+#include "pcm_resample_guard.h"  // v1.5 缺陷 #5：缩块防溢出守卫 + EOF 裁切
 
 namespace rlcd_media {
 
@@ -128,13 +129,18 @@ public:
             esp_ae_rate_cvt_close(handle_);
             handle_ = nullptr;
         }
+        src_rate_ = 0;
+        dest_rate_ = 0;
+        channels_ = 0;
+        chunk_guard_.OnReset();
     }
 
     // 确保以 src_rate→dest_rate/channels 打开；参数变化时先关后开（music 原策略）。
     // 失败返回 false 且 handle 置空（调用点各自降级：music/pomodoro 跳过重采样，
     // recorder 打 WARN 按原率直出——降级行为留调用点，与原实现一致）。
     bool Ensure(int src_rate, int dest_rate, int channels) {
-        if (handle_ != nullptr && (src_rate_ != src_rate || channels_ != channels)) {
+        if (handle_ != nullptr &&
+            (src_rate_ != src_rate || dest_rate_ != dest_rate || channels_ != channels)) {
             Close();
         }
         if (handle_ == nullptr) {
@@ -151,7 +157,9 @@ public:
                 return false;
             }
             src_rate_ = src_rate;
+            dest_rate_ = dest_rate;
             channels_ = channels;
+            chunk_guard_.OnReset();
         }
         return true;
     }
@@ -160,6 +168,9 @@ public:
 
     // 输出容量上界（样本帧数×声道 的乘法留调用点，与原实现同式）。
     uint32_t MaxOutSamples(uint32_t in_samples) const {
+        if (handle_ == nullptr || in_samples == 0) {
+            return 0;
+        }
         uint32_t max_out = 0;
         esp_ae_rate_cvt_get_max_out_sample_num(handle_, in_samples, &max_out);
         return max_out;
@@ -167,18 +178,41 @@ public:
 
     // 处理并返回实际输出样本帧数（out_capacity_samples = 调用点按 MaxOutSamples
     // 预分配的容量；语义 = 原 actual_out 出入参）。
+    // v1.5 缺陷 #5：esp_audio_effects v1.2.1 `fa_resample_process` 在输入块长度小于
+    // 历史最大块长度时会堆越界写爆下游缓冲并踩坏内部 `coef_table`，遇缩块时自动
+    // 重开同参句柄并检查返回码 + 夹紧输出长度。
     uint32_t Process(int16_t* in, uint32_t in_samples, int16_t* out,
                      uint32_t out_capacity_samples) {
+        if (handle_ == nullptr || in == nullptr || out == nullptr ||
+            in_samples == 0 || out_capacity_samples == 0) {
+            return 0;
+        }
+        if (chunk_guard_.ShouldReopenForChunk(in_samples)) {
+            const int saved_src = src_rate_;
+            const int saved_dest = dest_rate_;
+            const int saved_ch = channels_;
+            Close();
+            if (!Ensure(saved_src, saved_dest, saved_ch)) {
+                return 0;
+            }
+        }
         uint32_t actual = out_capacity_samples;
-        esp_ae_rate_cvt_process(handle_, reinterpret_cast<esp_ae_sample_t>(in), in_samples,
-                                reinterpret_cast<esp_ae_sample_t>(out), &actual);
-        return actual;
+        const esp_ae_err_t ret =
+            esp_ae_rate_cvt_process(handle_, reinterpret_cast<esp_ae_sample_t>(in), in_samples,
+                                    reinterpret_cast<esp_ae_sample_t>(out), &actual);
+        if (ret == ESP_AE_ERR_OK) {
+            chunk_guard_.OnProcessed(in_samples);
+        }
+        return PcmResampleChunkGuard::ClampActualOut(ret == ESP_AE_ERR_OK, actual,
+                                                     out_capacity_samples);
     }
 
 private:
     esp_ae_rate_cvt_handle_t handle_ = nullptr;
     int src_rate_ = 0;
+    int dest_rate_ = 0;
     int channels_ = 0;
+    PcmResampleChunkGuard chunk_guard_;
 };
 
 // 声道转换（模板参数 = 各站点向量类型：PsramVector/std::vector 分配模式不变）。

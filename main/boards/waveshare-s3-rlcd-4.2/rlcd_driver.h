@@ -27,6 +27,13 @@ typedef struct {
 // 
 // 负责底层 SPI 通信、像素映射、屏幕初始化等硬件操作。
 // 这个类不涉及任何 UI 逻辑，只提供像素级别的绘制能力。
+//
+// 工单 64（C 板 ESP32-S3-Touch-RLCD-4.2C）：CONFIG_RLCD_BOARD_PANEL_ST7306
+// （Kconfig 派生，= board_caps.h kCaps.panel_st7306 的单一事实源）守门出
+// ST7306 分支——init 序列/窗口常量/1bpp→2bpp 格式适配的纯语义层在
+// ui/framework/st7306_panel.h（设备/宿主断言同源）；本类只做接线：
+// 行主序 1bpp 中间层 LUT + 原生 2bpp 转换缓冲 + 整帧窗口发送。
+// A/B 板（ST7305）预处理后逐字节零变化（工单 63 #if 门控纪律同款）。
 class RlcdDriver {
 public:
     RlcdDriver(spi_display_config_t spiconfig, int width, int height, 
@@ -68,6 +75,15 @@ private:
     uint8_t *DispBuffer = nullptr;
     int DisplayLen = 0;
 
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板 ST7306）：原生 2bpp 转换缓冲（w*h/4 = 30000B，PSRAM）。
+    // DispBuffer 仍为 1bpp 中间层（15000B，行主序布局），帧末整帧转换后
+    // 经工单 26 的 3750B bounce 分块发送（30000 = 8×3750 整除）——
+    // 内部 RAM 零增量（对照 sample BSP 的 30KB 内部 DMA 常驻缓冲）。
+    uint8_t *NativeBuffer = nullptr;
+    int NativeLen = 0;
+#endif
+
     // 像素映射查找表（加速 RGB565 → 1-bit 转换）
     uint16_t (*PixelIndexLUT)[300] = nullptr;
     uint8_t  (*PixelBitLUT)[300] = nullptr;
@@ -75,6 +91,15 @@ private:
     // 初始化像素映射 LUT（竖屏/横屏两种模式）
     void InitPortraitLUT();
     void InitLandscapeLUT();
+
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板）：行主序 1bpp 中间层 LUT——布局唯一权威 =
+    // ui/framework/st7306_panel.h RowMajor1bppSlot（宿主断言同源）
+    void InitRowMajorLUT();
+    // 单事务 cmd+params 发送（sample esp_lcd_st7306 的 tx_param 同形态；
+    // C 板 init/窗口命令走此路径，未实测硬件从参照实现降险）
+    void SendCmdParams(uint8_t cmd, const uint8_t *data, size_t len);
+#endif
 
     // 硬件控制
     void Set_ResetIOLevel(uint8_t level);

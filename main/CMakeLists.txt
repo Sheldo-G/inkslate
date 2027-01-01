@@ -64,6 +64,8 @@ list(APPEND SOURCES
 )
 list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/common)
 # 添加板子特定目录到 include 路径（支持 managers/ 等子目录头文件）
+# 注：本段在 BOARD_TYPE 赋值前执行（历史哑弹，工单 63 保持原样不动）——
+# 变体/family include 路径在下方 if(RLCD_BOARD_FAMILY) 段统一补上。
 if(BOARD_TYPE)
     list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE})
 endif()
@@ -88,22 +90,43 @@ set(BUILTIN_ICON_FONT font_awesome_14_1)
 
 # Add board files according to BOARD_TYPE
 # Set default assets if the board uses partition table V2
+# 工单 63 多板脚手架：三 choice 同族——B/C 变体与 A 板共享 family 实现源树
+#（板级 .cc + managers/ + assets/ + ui/ 全部零 fork），变体差异仅两处：
+#   1. boards/<variant>/variant_config.h（caps + 触摸引脚，include 路径变体目录
+#      优先解析）；
+#   2. boards/<variant>/config.json（构建/发布脚本读取，不进 CMake）。
+# RLCD_BOARD_FAMILY = 实现源树所在目录（恒为 waveshare-s3-rlcd-4.2）。
+set(RLCD_BOARD_FAMILY "")
 if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
     set(BOARD_TYPE "waveshare-s3-rlcd-4.2")
+    set(RLCD_BOARD_FAMILY "waveshare-s3-rlcd-4.2")
+    set(BUILTIN_TEXT_FONT font_puhui_basic_30_4)
+    set(BUILTIN_ICON_FONT font_awesome_30_4)
+    set(DEFAULT_EMOJI_COLLECTION twemoji_32)
+elseif(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2B)
+    set(BOARD_TYPE "waveshare-s3-rlcd-4.2b")
+    set(RLCD_BOARD_FAMILY "waveshare-s3-rlcd-4.2")
+    set(BUILTIN_TEXT_FONT font_puhui_basic_30_4)
+    set(BUILTIN_ICON_FONT font_awesome_30_4)
+    set(DEFAULT_EMOJI_COLLECTION twemoji_32)
+elseif(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2C)
+    set(BOARD_TYPE "waveshare-s3-rlcd-4.2c")
+    set(RLCD_BOARD_FAMILY "waveshare-s3-rlcd-4.2")
     set(BUILTIN_TEXT_FONT font_puhui_basic_30_4)
     set(BUILTIN_ICON_FONT font_awesome_30_4)
     set(DEFAULT_EMOJI_COLLECTION twemoji_32)
 endif()
 
 file(GLOB BOARD_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${RLCD_BOARD_FAMILY}/*.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${RLCD_BOARD_FAMILY}/*.c
 )
-# 递归搜索板子子目录（managers/、assets/ 等）
+# 递归搜索板子子目录（managers/、assets/ 等）——family 源树（工单 63：B/C 变体
+# 目录只含 variant_config.h/config.json，实现源全部共享 family，零 fork）
 file(GLOB_RECURSE BOARD_SUB_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/managers/*.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/managers/*.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/assets/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${RLCD_BOARD_FAMILY}/managers/*.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${RLCD_BOARD_FAMILY}/managers/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${RLCD_BOARD_FAMILY}/assets/*.c
 )
 list(APPEND SOURCES ${BOARD_SOURCES} ${BOARD_SUB_SOURCES})
 
@@ -113,9 +136,13 @@ list(APPEND SOURCES ${BOARD_SOURCES} ${BOARD_SUB_SOURCES})
 #   模拟器目标（工单 03）复用同一份源码，宿主断言测试见 ui/tests/README.md；
 # - ui/host：真机绑定层（依赖 ESP-IDF/xiaozhi 核心），模拟器不编译；
 # - ui/tests：宿主端测试，任何固件目标都不编译。
-if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
+if(RLCD_BOARD_FAMILY)
     # ui/ 跨子目录 include 写成 "ui/framework/xxx.h"（相对板级根目录），需板级根在包含路径。
     # 注：main/CMakeLists.txt:65 的 if(BOARD_TYPE) 在 BOARD_TYPE 赋值前执行，是哑弹；此处补上。
+    # 工单 63：条件从单板 choice 扩为 family 判定（三 choice 同族共享 ui/ 源树）；
+    # include 顺序 = 变体目录优先（variant_config.h 按选择板型解析）→ family 目录
+    #（共享 config.h 及实现头；A 板两者同目录，重复条目无害）。
+    list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE})
     list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/waveshare-s3-rlcd-4.2)
     list(APPEND SOURCES
         # 农历/节气引擎（工单 09 交付，工单 10 接线进设备构建）：硬件无关纯函数，
@@ -127,6 +154,13 @@ if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
         "boards/waveshare-s3-rlcd-4.2/ui/framework/page_registry.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/ui_router.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/key_state_machine.cc"
+        # 工单 63：手势→键语义映射模型（ui_host::PostTouchSample 消费；
+        # 设备/sim/宿主测试三端同源单一实现）
+        "boards/waveshare-s3-rlcd-4.2/ui/framework/touch_gesture_model.cc"
+        # 工单 64：ST7306 面板纯语义层（init 表/窗口常量/1bpp→2bpp 格式适配；
+        # 设备 RlcdDriver C 板分支 + 宿主断言同源，sim 不引用；A/B 板无引用段
+        # --gc-sections 回收 = 尺寸零增量，板矩阵对照实证）
+        "boards/waveshare-s3-rlcd-4.2/ui/framework/st7306_panel.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/key_semantics.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/key_feedback_model.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/delete_rhythm.cc"
@@ -193,6 +227,9 @@ if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
         "boards/waveshare-s3-rlcd-4.2/ui/host/control/diag_commands.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/host/web_config_server.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/host/ui_host.cc"
+        # 工单 63：触摸输入层设备胶水（CONFIG_RLCD_BOARD_HAS_TOUCH 守门，
+        # A 板编译为空壳 = 零开销；组件依赖同守门，见下方 PRIV_REQUIRES_EXTRA）
+        "boards/waveshare-s3-rlcd-4.2/ui/host/touch_input.cc"
     )
     # 串口命令监听（工单 04 控制面）用 USB-Serial-JTAG 驱动 RX；
     # 该组件在不支持的 target 上自动编译为空，安全常挂。
@@ -202,6 +239,15 @@ if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2)
     list(APPEND PRIV_REQUIRES_EXTRA esp_http_server)
     set(RLCD_EMBED_FILES "boards/waveshare-s3-rlcd-4.2/ui/host/webcfg_index.html")
 endif()
+
+# 工单 63：触摸组件依赖。**顶层无条件** append（不得放进任何 CONFIG 派生的
+# if 块——IDF 早期展开阶段收集依赖图时 Kconfig 不可见，CONFIG 门控的
+# REQUIRES 不进图；B 板矩阵两连败实证：①if(CONFIG_HAS_TOUCH) 门控 → 组件
+# 不入图；②门控挪进 if(RLCD_BOARD_FAMILY)（本身 CONFIG 派生）→ 早期展开同样
+# 跳过。A 板零开销由 vendor 组件空注册（其 CMakeLists 最终展开阶段按
+# CONFIG_RLCD_BOARD_HAS_TOUCH 分支，源文件零编译）+ esp_lcd_touch 无引用段
+# --gc-sections 回收保证，A 矩阵尺寸对照 integration 基线实证）。
+list(APPEND PRIV_REQUIRES_EXTRA esp_lcd_touch_cst836u esp_lcd_touch)
 
 # Select audio processor according to Kconfig
 if(CONFIG_USE_AUDIO_PROCESSOR)
@@ -400,7 +446,9 @@ target_compile_definitions(${COMPONENT_LIB}
 # emote 副本经 emote_display.cc（全板型编译）→ esp_emote_expression 被拉入链接，
 # 且该组件无 Kconfig 开关可裁剪；故对 lvgl 组件统一 -D 重命名 qrcodegen 函数符号
 # （qrcodegen.c 定义与 lv_qrcode.c 引用做同一宏替换，行为不变，emote 副本不受影响）。
-if(CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2 AND CONFIG_LV_USE_QRCODE)
+# 工单 63：条件从单板 choice 扩为 family 判定（三变体同款 QR 开关，B/C 漏守卫
+# 必炸链接——板矩阵首跑前核定修复）。
+if(RLCD_BOARD_FAMILY AND CONFIG_LV_USE_QRCODE)
     idf_component_get_property(RLCD_LVGL_LIB lvgl__lvgl COMPONENT_LIB)
     if(RLCD_LVGL_LIB)
         foreach(qr_sym IN ITEMS

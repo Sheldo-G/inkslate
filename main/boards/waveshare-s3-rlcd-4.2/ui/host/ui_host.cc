@@ -84,6 +84,12 @@ void OnSemanticKey(const KeyEvent& event) {
 // 阈值（2026-12-19 用户调优两轮终值：双键统一 550ms）/ 双击窗口 400ms
 KeyStateMachine g_key_boot{Key::kBoot, KeyStateMachine::Config{550, 400}, OnSemanticKey};
 KeyStateMachine g_key_user{Key::kUser, KeyStateMachine::Config{550, 400}, OnSemanticKey};
+// 工单 63：触摸手势模型（进程级单实例——单触点串行样本流，轮询任务单线程喂入；
+// 与模拟器 SimApp::touch_model_ / 宿主断言 harness 同一份 framework 实现。
+// 仅触摸板型存在：A 板零引用 → 模型/分发代码整体被 --gc-sections 回收）
+#if defined(CONFIG_RLCD_BOARD_HAS_TOUCH)
+TouchGestureModel g_touch_model;
+#endif
 
 uint32_t NowMillis() {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -336,6 +342,30 @@ void PostRawKey(Key key, bool pressed) {
     }
     // 有进行中的序列（按住/待判定短按）才启动 Tick 定时器；空闲时回调里自停
     EnsureTickTimerRunning();
+}
+
+void PostTouchSample(const TouchSample& sample) {
+#if defined(CONFIG_RLCD_BOARD_HAS_TOUCH)
+    // 工单 63：触摸样本单一入口——模型 + 分发契约均为 framework 单一实现
+    //（与模拟器 SimApp::TouchSample / 宿主断言 harness 同源零 fork）。
+    // 分发契约（DispatchTouchEvent）：tap/按住/连点 → g_key_user 同源状态机
+    //（短按/长按 550/双击 400 全既有参数）；滑动 → 收回按住序列后语义直发
+    // kShortPress（绕过状态机：导航滑动永不并入双击、不产生长按）。
+    std::lock_guard<std::mutex> lock(g_key_mutex);
+    const TouchGestureModel::Event ev = g_touch_model.Feed(sample);
+    DispatchTouchEvent(ev, g_key_user, NowMillis(), [](Key key) {
+        KeyEvent event;
+        event.key = key;
+        event.action = KeyAction::kShortPress;
+        event.timestamp_ms = NowMillis();
+        OnSemanticKey(event);  // 与状态机产出同形态投递（host 内单点）
+    });
+    EnsureTickTimerRunning();
+#else
+    // A 板（无触摸）：空实现——符号保留（链接面零变化），模型/分发代码零引用
+    // 被链接器整体回收（"caps 关闭 = 零开销"断言的字面成立，A 矩阵尺寸对照）
+    (void)sample;
+#endif
 }
 
 void RequestRedraw() {

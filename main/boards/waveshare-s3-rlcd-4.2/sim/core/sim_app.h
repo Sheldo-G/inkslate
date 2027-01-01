@@ -28,6 +28,7 @@
 #include "ui/apps/weather_page.h"
 #include "ui/apps/worldclock_page.h"
 #include "ui/framework/key_state_machine.h"
+#include "ui/framework/touch_gesture_model.h"  // 工单 63：触摸注入（与真机同源模型）
 #include "ui/framework/log_sink.h"
 #include "ui/framework/page_registry.h"
 #include "ui/framework/ui_router.h"
@@ -70,6 +71,15 @@ public:
     void PressDown(rlcd_ui::Key key, uint32_t wall_ms);
     void PressUp(rlcd_ui::Key key, uint32_t wall_ms);
 
+    // 工单 63：触摸注入（native 鼠标 / wasm 鼠标+触摸事件映射入口；与真机
+    // touch_input 同源——TouchGestureModel + DispatchTouchEvent 均为
+    // ui/framework 单一实现，事件经与 PressDown/PressUp 相同的 kUser 状态机
+    // 与语义直发路径，UI 零 fork）。down=false 时 x/y 忽略。
+    void TouchSample(int32_t x, int32_t y, bool down, uint32_t wall_ms);
+    // 观测（§24 走查诊断用）：模型跟踪/滑动闩锁态
+    bool touch_tracking_dbg() const { return touch_model_.tracking(); }
+    bool touch_latched_dbg() const { return touch_model_.swipe_latched(); }
+
     // 模拟时间加速倍率（工单 13）：Step 的墙钟增量 ×scale 后进入仿真时钟。
     // 番茄钟 25 分钟倒计时在 ×60 下 25 秒走完，浏览器可全流程走查；
     // 按键长按/双击窗口同倍率缩放（时序语义不变，只是整体变快）。
@@ -80,6 +90,9 @@ public:
     const uint8_t* framebuffer() const { return framebuffer_.data(); }
     uint32_t sim_millis() const { return sim_ms_; }
     bool initialized() const { return initialized_; }
+    // 工单 69：LVGL flush 回调计数（任何脏区重绘均会递增；稳态零脏区审计用）
+    uint64_t flush_count() const { return flush_count_; }
+    void ResetFlushCount() { flush_count_ = 0; }
 
     MockServices& mocks() { return mocks_; }
     rlcd_ui::PageRegistry& registry() { return registry_; }
@@ -122,6 +135,7 @@ private:
     uint32_t sim_ms_ = 0;
     uint32_t last_redraw_ms_ = 0;
     float time_scale_ = 1.0f;  // 模拟时间加速倍率（工单 13，SetTimeScale）
+    uint64_t flush_count_ = 0; // 工单 69：LvglFlushCb 累计调用次数
 
     std::vector<uint8_t> framebuffer_;   // kWidth*kHeight，0/255
     std::vector<uint16_t> draw_buffers_; // RGB565 partial ×2（各 kWidth*60 px）
@@ -154,6 +168,9 @@ private:
 
     std::unique_ptr<rlcd_ui::KeyStateMachine> key_boot_;
     std::unique_ptr<rlcd_ui::KeyStateMachine> key_user_;
+    // 工单 63：触摸手势模型（与真机 ui_host g_touch_model / 宿主断言 harness
+    // 同一份 framework 实现；单触点串行样本流）
+    rlcd_ui::TouchGestureModel touch_model_;
 };
 
 }  // namespace rlcd_sim

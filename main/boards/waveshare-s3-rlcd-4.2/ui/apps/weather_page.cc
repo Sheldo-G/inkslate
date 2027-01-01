@@ -5,6 +5,8 @@
 
 #include <cstdio>
 
+#include "ui/apps/label_util.h"
+
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 LV_FONT_DECLARE(alibaba_puhui_48);
 LV_IMAGE_DECLARE(ui_img_weather_clear);
@@ -422,9 +424,7 @@ void WeatherPage::RefreshAll() {
 
     now_icon_ = (now.icon_code >= 0) ? WeatherIconFromCode(now.icon_code)
                                      : WeatherIconFromText(now.text.c_str());
-    if (now_icon_img_ != nullptr) {
-        lv_image_set_src(now_icon_img_, IconImage(now_icon_, true));  // 白底 → 反色变体
-    }
+    SetImageSrcIfChanged(now_icon_img_, IconImage(now_icon_, true));  // 白底 → 反色变体
     SetLabel(temp_label_, FormatWeatherTemp(now.temp_c), &temp_cache_);
     SetLabel(text_label_, now.text, &text_cache_);
     SetLabel(feels_label_, "体感 " + FormatWeatherTemp(now.feels_like_c), &feels_cache_);
@@ -438,14 +438,8 @@ void WeatherPage::RefreshAll() {
         for (int i = 0; i < 5; ++i) {
             SetLabel(met_labels_[i], cells[i], &met_cache_[i]);
             const bool vis = !cells[i].empty();
-            if (met_icons_[i] != nullptr) {
-                if (vis) lv_obj_remove_flag(met_icons_[i], LV_OBJ_FLAG_HIDDEN);
-                else lv_obj_add_flag(met_icons_[i], LV_OBJ_FLAG_HIDDEN);
-            }
-            if (met_labels_[i] != nullptr) {
-                if (vis) lv_obj_remove_flag(met_labels_[i], LV_OBJ_FLAG_HIDDEN);
-                else lv_obj_add_flag(met_labels_[i], LV_OBJ_FLAG_HIDDEN);
-            }
+            SetObjVisibleIfChanged(met_icons_[i], vis);
+            SetObjVisibleIfChanged(met_labels_[i], vis);
         }
     }
 
@@ -463,9 +457,7 @@ void WeatherPage::RefreshAll() {
         const WeatherForecastDay& d = forecast[static_cast<size_t>(i)];
         col_icons_[i] = (d.icon_code >= 0) ? WeatherIconFromCode(d.icon_code)
                                            : WeatherIconFromText(d.text_day.c_str());
-        if (col_icon_imgs_[i] != nullptr) {
-            lv_image_set_src(col_icon_imgs_[i], IconImage(col_icons_[i], false));
-        }
+        SetImageSrcIfChanged(col_icon_imgs_[i], IconImage(col_icons_[i], false));
         int offset = i;  // 缓存跨零点/数据缺口时按日期实算偏移
         if (have_today && d.year > 0) {
             offset = EpochDaysFromDate(d.year, d.month, d.day) - today_days;

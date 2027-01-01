@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ui/apps/label_util.h"
+
 LV_FONT_DECLARE(alibaba_black_64);
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
@@ -401,21 +403,20 @@ void RecorderPage::RefreshList(const RecorderSnapshot& snap) {
             const int idx = window_start_ + (i - 1);
             if (idx >= static_cast<int>(entries_.size())) {
                 SetLabelIfChanged(label, "");
-                lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
+                SetRowInverted(label, false);
                 continue;
             }
             const RecordingEntry& e = entries_[static_cast<size_t>(idx)];
+            const bool row_selected = (selected_ == idx + 1);
             std::snprintf(buf, sizeof(buf), "%s %s %s %s",
-                          (selected_ == i) ? ">" : " ", e.name.c_str(),
+                          row_selected ? ">" : " ", e.name.c_str(),
                           RecorderModel::FormatDuration(e.duration_seconds).c_str(),
                           RecorderModel::FormatSize(e.size_bytes).c_str());
-            invert = (selected_ == i) && (!rhythm_.pending() || blink_on);
+            invert = row_selected && (!rhythm_.pending() || blink_on);
         }
         SetLabelIfChanged(label, buf);
-        // 选中行反白；待删态随闪烁相位交替（1-bit 屏上即行闪烁，listdemo 同款）
-        lv_obj_set_style_bg_opa(label, invert ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_color(label, lv_color_white(), 0);
-        lv_obj_set_style_text_color(label, invert ? lv_color_black() : lv_color_white(), 0);
+        // 选中行反白；待删态随闪烁相位交替（工单 69：同值短路，空闲态零脏区）
+        SetRowInverted(label, invert);
     }
 
     // 状态行优先级：播放进度 > 最近消息 > 空列表/无卡引导
@@ -447,18 +448,14 @@ void RecorderPage::RefreshRecording(const RecorderSnapshot& snap) {
     }
     SetLabelIfChanged(rec_state_label_, RecorderModel::StateText(snap.state));
 
-    // REC 闪烁标：录音态 250ms 隐现；暂停态常显 "||"（对话中让路的视觉提示）
+    // REC 闪烁标：录音态 250ms 隐现；暂停态常显 "HOLD"（对话中让路的视觉提示）
     if (rec_rec_label_ != nullptr) {
         if (snap.state == RecorderState::kPaused) {
             SetLabelIfChanged(rec_rec_label_, "HOLD");
-            lv_obj_remove_flag(rec_rec_label_, LV_OBJ_FLAG_HIDDEN);
+            SetObjVisibleIfChanged(rec_rec_label_, true);
         } else {
             SetLabelIfChanged(rec_rec_label_, "REC");
-            if (blink_on_) {
-                lv_obj_remove_flag(rec_rec_label_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(rec_rec_label_, LV_OBJ_FLAG_HIDDEN);
-            }
+            SetObjVisibleIfChanged(rec_rec_label_, blink_on_);
         }
     }
 
@@ -504,7 +501,12 @@ void RecorderPage::TickTimerCb(lv_timer_t* timer) {
     if (self == nullptr || self->root_ == nullptr) {
         return;
     }
-    self->blink_on_ = !self->blink_on_;         // REC/待删闪烁相位（250ms 半周期）
+    // 工单 69：仅录音视图或待删闪烁期翻转 blink_on_；列表空闲态保持稳态
+    if (self->rec_view_ || self->rhythm_.pending()) {
+        self->blink_on_ = !self->blink_on_;     // REC/待删闪烁相位（250ms 半周期）
+    } else {
+        self->blink_on_ = true;
+    }
     self->rhythm_.Tick(self->NowMs());          // 待删 4s 超时精确判定
     self->Refresh();                            // 走时/电平/播放进度/视图切换
 }

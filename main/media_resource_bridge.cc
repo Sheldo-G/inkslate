@@ -15,6 +15,7 @@ std::mutex& BridgeMutex() {
 
 DecoderRegistrationHooks g_dec_hooks{};
 OutputLeaseHooks g_lease_hooks{};
+RecorderExclusionHooks g_excl_hooks{};  // 工单 65：录音/推流互斥
 
 }  // namespace
 
@@ -36,6 +37,39 @@ void InstallOutputLeaseHooks(const OutputLeaseHooks& hooks) {
     } else {
         g_lease_hooks = OutputLeaseHooks{};
     }
+}
+
+void InstallRecorderExclusionHooks(const RecorderExclusionHooks& hooks) {
+    std::lock_guard<std::mutex> lk(BridgeMutex());
+    if (hooks.is_active != nullptr && hooks.stop_for_stream != nullptr) {
+        g_excl_hooks = hooks;
+    } else {
+        g_excl_hooks = RecorderExclusionHooks{};
+    }
+}
+
+bool BridgeIsRecorderActive() {
+    bool (*is_active)() = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(BridgeMutex());
+        is_active = g_excl_hooks.is_active;
+    }
+    if (is_active == nullptr) {
+        return false;  // 未安装：无录音能力板型，互斥检查直通
+    }
+    return is_active();
+}
+
+void BridgeStopRecorderForStream() {
+    void (*stop_for_stream)() = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(BridgeMutex());
+        stop_for_stream = g_excl_hooks.stop_for_stream;
+    }
+    if (stop_for_stream == nullptr) {
+        return;
+    }
+    stop_for_stream();
 }
 
 int BridgeAcquireDecoderRegistration() {

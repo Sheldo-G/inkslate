@@ -161,12 +161,34 @@ void RegisterWeatherMcpTools() {
             return result;
         });
 
+    mcp_server.AddTool("self.weather.get",
+        "Get the user's configured weather city and the device's cached live/today weather.\n"
+        "IMPORTANT: Whenever the user asks about today's weather or local weather without "
+        "specifying another city (e.g. '今天天气怎么样', '查一下天气', 'what is the weather'), "
+        "ALWAYS call this tool FIRST to use the device's configured city instead of guessing "
+        "or assuming a default city.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            const std::string city = WeatherCityOr(DeviceSettings());
+            const WeatherNow now = DeviceWeather()->GetNow();
+            const std::vector<WeatherForecastDay> fc = DeviceWeather()->GetForecast();
+            if (!now.valid || (!now.city.empty() && now.city != city)) {
+                DeviceWeather()->RequestRefresh();
+            }
+            const std::string result = FormatWeatherForAi(city, now, fc);
+            // 工单 51（审计 P2 日志隐私）：城市名（位置信息）只记长度
+            ESP_LOGI(TAG, "MCP self.weather.get(city_len=%u valid=%d) -> %u chars",
+                     static_cast<unsigned>(city.size()), static_cast<int>(now.valid),
+                     static_cast<unsigned>(result.size()));
+            return result;
+        });
+
     mcp_server.AddTool("self.weather.set_city",
         "Set the city used by the device weather app; persisted in NVS and re-resolved "
         "via QWeather GeoAPI in the background (spec user story 15).\n"
-        "Use when user says: '天气城市改成杭州', '把天气城市换成北京', 'weather city to Suzhou'.\n"
+        "Use when user says: '天气城市改成杭州', '把天气城市换成北京', 'change weather city'.\n"
         "Args:\n"
-        "  `city`: Chinese city name (e.g. '苏州'/'杭州'/'乌鲁木齐'); GeoAPI fuzzy-matches.",
+        "  `city`: Chinese city name (e.g. '北京'/'上海'/'杭州'); GeoAPI fuzzy-matches.",
         PropertyList({
             Property("city", kPropertyTypeString),
         }),
@@ -189,7 +211,7 @@ void RegisterWeatherMcpTools() {
         "Write weather data to the device screen cache.\n"
         "Use this after AI gets weather from an external MCP/weather source.\n"
         "Args:\n"
-        "  `city`: City name (e.g. '苏州')\n"
+        "  `city`: City name matching the requested/configured city\n"
         "  `text`: Weather text (e.g. '晴', '多云', '小雨')\n"
         "  `temp`: Temperature string without unit (e.g. '5', '-2', '26')\n"
         "  `update_time`: Optional time text (e.g. '2026-02-11 23:45')",

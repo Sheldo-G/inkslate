@@ -18,6 +18,7 @@
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#include "echo_tail_policy.h"
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -115,7 +116,11 @@ public:
     void PlaySound(const std::string_view& sound);
     bool PlayMusicFromUrl(const std::string& url, const std::string& title, const std::string& artist,
                           const std::string& lyric, const std::string& lyric_url = "");
-    void StopMusicPlayback(bool clear_lyric = true);
+    // 工单 65：timeout_ms > 0 = 等待播放任务退出的上界，超时放弃等待并返回
+    // false（任务滞留由其收尾迟到自清理）；timeout_ms < 0 = 原无限等待语义
+    // （既有调用位零回归）。弱网下推流任务收尾可被组件 3.6.3 EspSsl 阻塞
+    // recv 挂起分钟级（TCP 重传超时量级）——无界等待会把调用线程一并挂死。
+    bool StopMusicPlayback(bool clear_lyric = true, int32_t timeout_ms = -1);
     bool IsMusicPlaying() const { return music_playing_.load(); }
     uint32_t GetMusicProgressMs() const { return music_progress_ms_.load(); }
     uint32_t GetMusicTotalMs() const { return music_total_ms_.load(); }
@@ -123,6 +128,10 @@ public:
     std::string GetCurrentMusicUrl() const { std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(music_playback_mutex_)); return current_music_url_; }
     void UpdateMusicLyric(const std::string& lyric);
     AudioService& GetAudioService() { return audio_service_; }
+    // 工单 71：TTS 尾回声掩蔽窗运行期调参/观测（串口 diag `echomask [ms]` 使用）
+    void SetEchoTailMaskMs(uint32_t ms);
+    uint32_t GetEchoTailMaskMs() const { return echo_tail_mask_ms_.load(); }
+    uint32_t GetEchoTailDroppedCount() const;
     
     /**
      * Reset protocol resources (thread-safe)
@@ -149,6 +158,10 @@ private:
 
     bool has_server_time_ = false;
     bool aborted_ = false;
+    // 工单 71：TTS 自然结束（speaking → listening）尾回声掩蔽窗状态（仅 realtime 生效）
+    mutable std::mutex echo_tail_mutex_;
+    EchoTailMask echo_tail_mask_;
+    std::atomic<uint32_t> echo_tail_mask_ms_{kDefaultEchoTailMaskMs};
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     std::atomic<bool> music_playing_{false};

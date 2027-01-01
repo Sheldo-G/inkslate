@@ -1,7 +1,11 @@
 tmp/
 components/
+# 工单 63：main/components/ = vendor 组件入仓处（esp_lcd_touch_cst836u，
+# Apache-2.0 许可与 delta 记录见其 VENDORING.md）——从上行 components/ 忽略中反选放行
+!main/components/
 managed_components/
 build/
+build_matrix/
 # 构建/长输出日志落盘产物（卫生规则：验证证据归仓库外本地笔记目录，仓库不收）
 # 工单 51：/*.log 放宽为全层级 *.log（批8 曾误收 sim/ 下三个构建日志，git add -A
 # 盲区实证；仓库无任何 tracked .log，全局忽略零副作用）
@@ -13,6 +17,7 @@ dist/
 .devcontainer/
 sdkconfig.old
 sdkconfig
+sdkconfig.matrix_*
 # dependencies.lock 自工单 51（Q-02）起入库：idf_component.yml 声明版本范围、
 # lock 锁定解析结果（lock governs），保证同 commit 任何机器/CI 可复现同一组件集。
 # 升级 runbook 见板级 README「构建 / 烧录速查」节。

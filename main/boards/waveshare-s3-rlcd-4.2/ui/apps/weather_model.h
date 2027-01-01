@@ -227,6 +227,13 @@ bool ParseWeatherHourly(const std::string& json, int max_hours,
 bool ParseCityLookup(const std::string& json, double* out_lat, double* out_lon,
                      std::string* out_name, std::string* out_id);
 
+// 面向 AI / MCP self.weather.get 的当前配置城市与缓存天气摘要（v1.5 缺陷 #2）：
+// 始终显式声明设备已配置城市（避免 AI 默认猜测或回退到历史城市），若缓存为空或
+// 仍为切换前的旧城市则明确提示正在刷新、请以配置城市为准。
+std::string FormatWeatherForAi(const std::string& configured_city,
+                               const WeatherNow& now,
+                               const std::vector<WeatherForecastDay>& forecast);
+
 }  // namespace rlcd_ui
 
 #endif  // RLCD_UI_APPS_WEATHER_MODEL_H

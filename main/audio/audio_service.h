@@ -137,6 +137,9 @@ public:
     const std::string& GetLastWakeWord() const;
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
+    // 工单 71：播放链（解码队列/播放队列/在途解码/在途 I2S 输出）是否仍活跃，
+    // 供 TTS 尾回声掩蔽窗判定"播完真正起算点"。
+    bool IsPlaybackActive();
     void WaitForPlaybackQueueEmpty();
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
@@ -221,6 +224,10 @@ private:
     // （UB）。改 std::atomic<bool>：该标志只做功率决策判据，无排序依赖，
     // 默认 seq_cst 即可（开销可忽略，10s 级读写频率）。
     std::atomic<bool> external_playback_active_{false};
+    // 工单 71：解码/输出任务在途帧状态（配 audio_queue_mutex_ 下置位，消除
+    // Pop→Push 之间与 OutputData 阻塞期间 IsPlaybackActive() 的瞬态误判）。
+    std::atomic<bool> decode_busy_{false};
+    std::atomic<bool> output_busy_{false};
     // 工单 33：output/opus 任务栈是否落 PSRAM（xTaskCreateWithCaps 成功与否；
     // 退出路径据此配对 vTaskDeleteWithCaps / vTaskDelete）
     bool output_task_ext_stack_ = false;

@@ -66,6 +66,19 @@ void KeyStateMachine::Tick(uint32_t now_ms) {
     }
 }
 
+bool KeyStateMachine::CancelPendingHold(uint32_t now_ms) {
+    // 工单 63：触摸滑动识别收回。仅"按住中且长按未触发"可取消——补发原始
+    // kRelease 透传（与物理抬指同款原始事件对，覆盖层回弹/节奏组件不缺帧），
+    // 语义事件零产出（不进 PendingShort = 无 400ms 后的假短按）。
+    if (phase_ != Phase::kDown || long_fired_) {
+        return false;
+    }
+    Emit(KeyAction::kRelease, now_ms);
+    phase_ = Phase::kIdle;
+    down_at_ = 0;
+    return true;
+}
+
 void KeyStateMachine::Emit(KeyAction action, uint32_t timestamp_ms) {
     KeyEvent event;
     event.key = key_;

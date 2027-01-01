@@ -143,6 +143,25 @@ void Application::Initialize() {
 
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
+        // 工单 71：realtime 模式下 TTS 自然结束（speaking → listening 且 !aborted_）
+        // 武装尾回声掩蔽窗；主动打断/切离 listening 立即复位。
+        if (old_state == kDeviceStateSpeaking && new_state == kDeviceStateListening &&
+            listening_mode_ == kListeningModeRealtime) {
+            const uint32_t mask_ms = echo_tail_mask_ms_.load();
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            bool armed = false;
+            {
+                std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+                echo_tail_mask_.OnSpeakingToListening(now_ms, mask_ms, aborted_);
+                armed = echo_tail_mask_.active();
+            }
+            if (armed) {
+                ESP_LOGI(TAG, "EchoTailMask armed: mask_ms=%u", static_cast<unsigned>(mask_ms));
+            }
+        } else if (new_state != kDeviceStateListening) {
+            std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+            echo_tail_mask_.Reset();
+        }
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
     });
 
@@ -283,6 +302,40 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                // 工单 71：TTS 尾回声掩蔽窗（先 Pop 排空队列守工单 42 零背压，仅跳过上传）
+                bool drop = false;
+                bool finished = false;
+                uint32_t win_dropped = 0;
+                int64_t win_elapsed = 0;
+                uint32_t cfg_ms = 0;
+                bool mask_active = false;
+                {
+                    std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+                    mask_active = echo_tail_mask_.active();
+                }
+                if (mask_active) {
+                    const bool playback_active = audio_service_.IsPlaybackActive();
+                    const int64_t now_ms = esp_timer_get_time() / 1000;
+                    std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+                    if (echo_tail_mask_.active()) {
+                        drop = echo_tail_mask_.ShouldMask(now_ms, playback_active);
+                        if (!drop) {
+                            finished = true;
+                            win_dropped = echo_tail_mask_.window_dropped();
+                            win_elapsed = echo_tail_mask_.window_elapsed_ms(now_ms);
+                            cfg_ms = echo_tail_mask_ms_.load();
+                        }
+                    }
+                }
+                if (finished) {
+                    ESP_LOGI(TAG, "EchoTailMask done: dropped=%u elapsed=%ums mask=%ums",
+                             static_cast<unsigned>(win_dropped),
+                             static_cast<unsigned>(win_elapsed),
+                             static_cast<unsigned>(cfg_ms));
+                }
+                if (drop) {
+                    continue;
+                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     break;
                 }
@@ -960,9 +1013,14 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
-    // Encode and send the wake word data to the server
+    // Encode and send the wake word data to the server (paced to avoid LwIP ENOMEM burst)
+    uint32_t wake_packets_sent = 0;
     while (auto packet = audio_service_.PopWakeWordPacket()) {
         protocol_->SendAudio(std::move(packet));
+        ++wake_packets_sent;
+        if (ShouldPaceWakeWordBurst(wake_packets_sent)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
     // Set the chat state to wake word detected
     protocol_->SendWakeWordDetected(wake_word);
@@ -1058,9 +1116,27 @@ void Application::Schedule(std::function<void()>&& callback) {
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+    {
+        std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+        echo_tail_mask_.Reset();
+    }
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
+}
+
+void Application::SetEchoTailMaskMs(uint32_t ms) {
+    const uint32_t clamped = ClampEchoTailMaskMs(static_cast<int32_t>(ms));
+    echo_tail_mask_ms_.store(clamped);
+    if (clamped == 0) {
+        std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+        echo_tail_mask_.Reset();
+    }
+}
+
+uint32_t Application::GetEchoTailDroppedCount() const {
+    std::lock_guard<std::mutex> lock(echo_tail_mutex_);
+    return echo_tail_mask_.total_dropped();
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
@@ -1253,8 +1329,26 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
         }
     }
 
+    // 工单 65：录音/推流产品互斥（三源同场内部 SRAM 2416B 包络外发现，用户
+    // 裁决 2026-12-28）——录音活跃则先自动停录音 + 屏示提示（板级 hook 内含
+    // 文案；桥未安装 = 其他板型无录音能力直通回落零回归）。全入口一致：
+    // MCP self.music.play_url / 串口 music stream / 语音均收口本函数。
+    // 判定纯函数 = 板级 managers/media_exclusion_policy.h（宿主断言同源）。
+    if (rlcd_media_shared::BridgeIsRecorderActive()) {
+        ESP_LOGW(TAG, "录音/推流互斥：录音进行中，自动停止录音后启动推流");
+        rlcd_media_shared::BridgeStopRecorderForStream();
+    }
+
     // 先停止旧播放，避免多个任务同时争用音频输出。
-    StopMusicPlayback(false);
+    // 工单 65：有界等待（5s）——弱网下旧推流收尾可被组件 3.6.3 EspSsl 阻塞
+    // recv 挂起（僵尸面，真机复测实证：录音互斥超时拒绝后旧任务仍未归，
+    // 本调用位无界等待再次挂死 ControlPlane）。超时 = 拒绝本次推流启动
+    // （fail-safe：双推流任务共存窗不可接受，包络优先；MCP 返回失败文本
+    // 给 AI、串口应答失败，调用线程存活）。组件根治属 esp-ml307 3.8.x 票。
+    if (!StopMusicPlayback(false, 5000)) {
+        ESP_LOGW(TAG, "上一段推流停止超时（网络慢），拒绝本次推流启动（工单 65 fail-safe）");
+        return false;
+    }
 
     // 音乐播放前先退出当前语音会话，避免服务端音频与本地音乐混播。
     if (GetDeviceState() == kDeviceStateSpeaking) {
@@ -1848,7 +1942,7 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     }
 }
 
-void Application::StopMusicPlayback(bool clear_lyric) {
+bool Application::StopMusicPlayback(bool clear_lyric, int32_t timeout_ms) {
     TaskHandle_t handle = nullptr;
     {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
@@ -1862,8 +1956,24 @@ void Application::StopMusicPlayback(bool clear_lyric) {
     }
 
     // 等待播放任务主动退出，避免直接删任务导致解码器/HTTP 资源泄漏。
+    // 工单 65：等待加上界（timeout_ms>0）——弱网下推流任务收尾（组件 3.6.3
+    // EspSsl 阻塞 recv，TCP 重传超时量级分钟）可令本等待无限挂起，调用线程
+    // 被拖死（互斥路径 = ControlPlane 任务，本票真机复测实证挂起 188s+：
+    // 互斥日志后全部串口命令无应答）。超时分支返回 false，任务句柄/播放态
+    // 由其收尾迟到自清理（僵尸有界 ≤1/触发，同 55 守护纪律；组件根治属
+    // esp-ml307 3.8.x 升级票范围）。timeout_ms<0 = 原语义（既有调用位零回归）。
+    const int64_t deadline_us = (timeout_ms > 0)
+        ? esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000
+        : 0;
+    bool timed_out = false;
     while (handle != nullptr) {
         vTaskDelay(pdMS_TO_TICKS(20));
+        if (deadline_us > 0 && esp_timer_get_time() > deadline_us) {
+            ESP_LOGE(TAG, "StopMusicPlayback: 播放任务 %ld ms 未退出（弱网收尾阻塞），放弃等待（工单 65）",
+                     static_cast<long>(timeout_ms));
+            timed_out = true;
+            break;
+        }
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
         handle = music_playback_task_handle_;
     }
@@ -1878,6 +1988,7 @@ void Application::StopMusicPlayback(bool clear_lyric) {
             }
         });
     }
+    return !timed_out;
 }
 
 void Application::UpdateMusicLyric(const std::string& lyric) {

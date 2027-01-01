@@ -2455,6 +2455,62 @@ int main() {
         rec_src.StopRecording();
         PumpFrames(app, t, 3);
 
+        // 15.16 超出滚动窗口的选中行反白回归（v1.5 C 板实测缺陷 #4）：
+        // 列表超过 kFileRows(6) 条时，从动作行按 KEY 环绕到末条（window_start_ > 0）
+        // 或按 BOOT 滚过第 6 条，末可见行（i=6, y=176..199）必须反白高亮（白多于黑），
+        // 且其余行不反白；双击仍可播放对应末条文件。
+        {
+            std::vector<rlcd_ui::RecordingEntry> many;
+            for (int n = 1; n <= 10; ++n) {
+                char nm[32];
+                std::snprintf(nm, sizeof(nm), "rec_%04d.wav", n);
+                many.push_back(mk_entry(nm, static_cast<uint32_t>(n * 2),
+                                        static_cast<uint32_t>(44 + n * 64000)));
+            }
+            rec_src.SeedEntries(many);
+            app.router().NavigateTo("hello");
+            PumpFrames(app, t, 3);
+            app.router().NavigateTo("recorder");
+            PumpFrames(app, t, 4);
+            CHECK_EQ_int(rec_page.entry_count(), 10);
+            // 归位到动作行 selected=0
+            while (rec_page.selected() != 0) {
+                ShortPress(app, t, rlcd_ui::Key::kUser);
+            }
+            // KEY 短按向上环绕到末条（selected=10, window_start=4, 末条落在行 i=6）
+            ShortPress(app, t, rlcd_ui::Key::kUser);
+            CHECK_EQ_int(rec_page.selected(), 10);
+            // 行 i=0..5 均不反白（黑多于白），行 i=6（y=176..199）必须反白（白多于黑）
+            for (int row = 0; row < 6; ++row) {
+                const int y0 = 32 + row * 24;
+                PixelStats st = CountRegion(fb, 20, y0, 380, y0 + 23);
+                CHECK(st.black > st.white);
+            }
+            PixelStats last_row = CountRegion(fb, 20, 32 + 6 * 24, 380, 32 + 6 * 24 + 23);
+            CHECK(last_row.white > last_row.black);
+            // 双击播放末条（下标 9）再双击停止
+            key_double_click();
+            CHECK(rec_src.GetSnapshot().state == rlcd_ui::RecorderState::kPlaying);
+            CHECK_EQ_int(rec_src.GetSnapshot().track_index, 9);
+            key_double_click();
+            CHECK(rec_src.GetSnapshot().state == rlcd_ui::RecorderState::kIdle);
+
+            // BOOT 向下滚过第 6 条（selected=0 → 7, window_start=1, entries_[6] 在行 i=6）
+            ShortPress(app, t, rlcd_ui::Key::kBoot);  // 10 -> 0
+            CHECK_EQ_int(rec_page.selected(), 0);
+            for (int step = 0; step < 7; ++step) {
+                ShortPress(app, t, rlcd_ui::Key::kBoot);
+            }
+            CHECK_EQ_int(rec_page.selected(), 7);
+            for (int row = 0; row < 6; ++row) {
+                const int y0 = 32 + row * 24;
+                PixelStats st = CountRegion(fb, 20, y0, 380, y0 + 23);
+                CHECK(st.black > st.white);
+            }
+            PixelStats scrolled_row = CountRegion(fb, 20, 32 + 6 * 24, 380, 32 + 6 * 24 + 23);
+            CHECK(scrolled_row.white > scrolled_row.black);
+        }
+
         // 录音机可视化产物（人工走查用，非断言）：列表视图
         {
             char rec_png[512];
@@ -4218,6 +4274,136 @@ int main() {
         CHECK_EQ_str(home57.sun_text().c_str(), "↑06:32 ↓16:51");
         // 归属行门控联动（票 59 R4 契约在活刷新路径同样成立）
         CHECK(home57.chrome().attribution_visible());
+    }
+
+    // ==================== §24 触摸注入走查（工单 63：SimApp::TouchSample 端到端）====
+    // 鼠标映射口径（standalone/wasm 面板说明同款）：点击=tap / 水平拖拽=滑动
+    // 导航 / 按住 ≥550ms=长按 / 快速连点=双击——手势判定 = 与真机同源
+    // TouchGestureModel + DispatchTouchEvent（ui/framework 单一实现），本段断言
+    // 事件经 sim 分发链到达**未改动页面**的既有语义（页面零改动实证）。
+    // 零触摸注入时既有键路径行为不变 = 上方全部基线段逐字节钉死。
+    {
+        app.router().NavigateTo("menu");
+        PumpFrames(app, t, 4);
+        CHECK(app.router().current_page() == &app.menu());
+        auto& menu24 = app.menu();
+        const int sel0 = menu24.model().selected();
+        const int cnt24 = static_cast<int>(menu24.model().count());
+
+        // 左滑 = BOOT 短按直发 = 下一项（down → 横向位移 ≥40px → up）
+        t += 10;
+        app.TouchSample(200, 150, true, t);
+        PumpFrames(app, t, 2);
+        app.TouchSample(150, 152, true, t);   // dx=-50：识别左滑（收回+直发）
+        PumpFrames(app, t, 2);
+        app.TouchSample(150, 152, false, t);  // 抬起（吞咽期）
+        PumpFrames(app, t, 4);
+        CHECK_EQ_int(menu24.model().selected(), (sel0 + 1) % cnt24);
+
+        // 右滑 = KEY 短按直发 = 上一项（回到 sel0）
+        t += 10;
+        app.TouchSample(150, 150, true, t);
+        PumpFrames(app, t, 2);
+        app.TouchSample(205, 150, true, t);   // dx=+55：右滑
+        PumpFrames(app, t, 2);
+        app.TouchSample(205, 150, false, t);
+        PumpFrames(app, t, 4);
+        CHECK_EQ_int(menu24.model().selected(), sel0);
+
+        // tap = KEY 短按（松手判定 + 400ms 窗到期）= 上一项（环绕）
+        t += 10;
+        app.TouchSample(200, 150, true, t);
+        t += 60;
+        app.TouchSample(200, 150, false, t);
+        PumpFrames(app, t, 15);               // 双击窗期满 → 短按成熟
+        CHECK_EQ_int(menu24.model().selected(), (sel0 - 1 + cnt24) % cnt24);
+        // 复位选择：左滑 = BOOT 短按 = 下一项（环绕回 sel0；右滑是 Prev 会再退）
+        t += 10;
+        app.TouchSample(200, 150, true, t);
+        PumpFrames(app, t, 2);
+        app.TouchSample(150, 152, true, t);   // dx=-50：左滑 → Next
+        PumpFrames(app, t, 2);
+        app.TouchSample(150, 152, false, t);
+        PumpFrames(app, t, 4);
+        CHECK_EQ_int(menu24.model().selected(), sel0);
+
+        // 按住 ≥550ms = KEY 长按（词牌同源）= 进入选中 App
+        app.TouchSample(200, 150, true, t);
+        PumpFrames(app, t, 20);               // ~660ms：长按阈值 Tick 即发
+        app.TouchSample(200, 150, false, t);
+        PumpFrames(app, t, 4);
+        CHECK(app.router().current_page() != &app.menu());  // 已进入子页
+
+        // 双 tap = KEY 双击：菜单页未绑定 → 页面/选择零变化、不崩溃
+        app.router().NavigateTo("menu");
+        PumpFrames(app, t, 4);
+        const int sel_dbl = app.menu().model().selected();
+        t += 10;
+        app.TouchSample(200, 150, true, t);
+        t += 60;
+        app.TouchSample(200, 150, false, t);
+        t += 80;                              // 窗内（<400ms）第二击
+        app.TouchSample(200, 150, true, t);
+        t += 60;
+        app.TouchSample(200, 150, false, t);
+        PumpFrames(app, t, 15);
+        CHECK(app.router().current_page() == &app.menu());
+        CHECK_EQ_int(app.menu().model().selected(), sel_dbl);
+
+        // 误触端到端（M1 同款）：tap 后双击窗内起滑 → 双击成立、滑动放弃——
+        // 菜单页 USER 双击未绑定 → 选择零变化（无 BOOT 短按混入 = 无跳项）
+        t += 10;
+        app.TouchSample(200, 150, true, t);
+        t += 60;
+        app.TouchSample(200, 150, false, t);  // tap → PendingShort
+        t += 80;
+        app.TouchSample(200, 150, true, t);   // 窗内第二触点 → U:dbl
+        t += 40;
+        app.TouchSample(150, 150, true, t);   // 位移达阈值 → 滑动识别（收回失败）
+        PumpFrames(app, t, 2);
+        app.TouchSample(150, 150, false, t);
+        PumpFrames(app, t, 15);
+        CHECK_EQ_int(app.menu().model().selected(), sel_dbl);  // 零变化
+    }
+
+    // ========== 25. 工单 69：全页面稳态空闲零脏区审计 ==========
+    // 1-bit 反射屏任意 1px 脏区即触发整帧推送。时钟冻结（分钟不进位）、无按键、
+    // 无动画/录音/计时运行的空闲态下，推进 2000ms（覆盖 8 轮 250ms 页内 tick +
+    // 2 轮 1Hz 宿主 OnRedraw），LVGL flush 回调计数必须严格为 0。
+    {
+        app.SetTimeScale(1.0f);
+        app.mocks().clock.SetUnixSeconds(1796434800);  // 冻结 2026-12-05 09:40 CST
+        app.mocks().clock.SetTimeSynced(true);
+        app.mocks().recorder.StopRecording();
+        app.mocks().recorder.StopPlayback();
+        app.mocks().music.Stop();
+
+        // 注：hello 示范页有意 1Hz 显示 "开机: N 秒" 秒级计时，不纳入零脏区表。
+        const char* kIdlePages[] = {
+            "menu", "home", "weather", "worldclock", "calendar", "dayview",
+            "memo", "pomodoro", "music", "recorder", "pics",
+            "settings", "webcfg", "listdemo",
+        };
+        for (const char* pid : kIdlePages) {
+            app.router().NavigateTo(pid);
+            // 先泵 1.5s 让首帧渲染与任何进页一次性提示/overlay 完全落稳
+            for (int i = 0; i < 30; ++i) {
+                t += 50;
+                app.Step(t);
+            }
+            const uint64_t before = app.flush_count();
+            // 稳态空转 2000ms（40 × 50ms = 8 次 250ms tick + 2 次 1Hz redraw）
+            for (int i = 0; i < 40; ++i) {
+                t += 50;
+                app.Step(t);
+            }
+            const uint64_t delta = app.flush_count() - before;
+            if (delta != 0) {
+                std::fprintf(stderr, "  [T69 IDLE DIRTY] page=%s flush_delta=%llu\n",
+                             pid, static_cast<unsigned long long>(delta));
+            }
+            CHECK_EQ_int(static_cast<int>(delta), 0);
+        }
     }
 
     std::printf("sim render tests: %d checks, %d failures\n", g_checks, g_failures);

@@ -43,6 +43,17 @@ bool BridgeReleaseOutputLease();
 // false = 未安装（回落原直通 if(!output_enabled()) EnableOutput(true)）。
 bool BridgeRefreshOutputIfHeld();
 
+// ---- 录音/推流互斥桥（工单 65：三源同场产品互斥）----
+// 推流启动收口（application.cc PlayMusicFromUrl）为 main 层板级无关代码，
+// 录音源活跃判定/停止在板级（RecorderManager）——经本桥查询/执行，模式与
+// 上两桥同款（62 先例）：板级启动期安装，未安装回落直通（其他板型无录音
+// 能力，互斥检查恒 false = 零回归）。判定纯函数在板级 managers/
+// media_exclusion_policy.h（宿主断言同源），本桥只透传。
+// true = 录音活跃（RECORDING/PAUSED；调用方应先停录音再启推流）。
+bool BridgeIsRecorderActive();
+// 停录音 + 屏示互斥提示（板级 hook 内含文案与收尾）；未安装 = no-op。
+void BridgeStopRecorderForStream();
+
 // ---- 安装侧（板级启动期调用一次；成员含 null = 视为卸载回落直通）----
 struct DecoderRegistrationHooks {
     bool (*acquire)();  // true = 共享登记取得成功
@@ -53,8 +64,13 @@ struct OutputLeaseHooks {
     void (*release)();
     void (*refresh_if_held)();
 };
+struct RecorderExclusionHooks {
+    bool (*is_active)();        // 录音活跃判定（RECORDING/PAUSED）
+    void (*stop_for_stream)();  // 停录音 + 屏示提示
+};
 void InstallDecoderRegistrationHooks(const DecoderRegistrationHooks& hooks);
 void InstallOutputLeaseHooks(const OutputLeaseHooks& hooks);
+void InstallRecorderExclusionHooks(const RecorderExclusionHooks& hooks);
 
 }  // namespace rlcd_media_shared
 

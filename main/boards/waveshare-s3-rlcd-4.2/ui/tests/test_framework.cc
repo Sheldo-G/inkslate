@@ -12,6 +12,7 @@
 // 8. 三通道分发一致性（工单 04/30）：按键/MCP/串口经同一投递 API 产生相同生命周期序列。
 //
 // 运行：ui/tests/run_tests.ps1（g++ 编译 framework/*.cc + 本文件）。
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,9 @@
 #include "ui/apps/battery_cache.h"  // 工单 51 延后项 1：电量 10s 缓存共享件
 #include "main/ota_server_time.h"  // 工单 22（repo 根经 run_tests.ps1 -I 注入）
 #include "main/media_resource_bridge.h"  // 工单 62 微轮 #2：推流第三源接线桥（宿主可测）
+#include "managers/media_exclusion_policy.h"  // 工单 65：录音/推流互斥纯判定段（设备同源）
+#include "managers/pcm_resample_guard.h"      // v1.5 缺陷 #5：重采样缩块防溢出 + EOF 零填充裁切（设备同源）
+#include "managers/playback_gain.h"           // 工单 70：录音回放数字增益+软限幅（设备同源）
 #include "managers/time_sync.h"  // 工单 20（时间同步职责点纯判定段；板级根经 -I 注入）
 #include "managers/decoder_registry.h"  // 工单 62 D-01：共享解码器登记（引用计数+锁）
 #include "managers/output_lease.h"  // 工单 62 D-02：共享输出租约（refcount，最后释放者停）
@@ -51,12 +55,15 @@
 #include "ui/framework/key_feedback_model.h"  // 工单 54：按键视觉反馈模型（纯逻辑时序）
 #include "ui/framework/key_semantics.h"       // 工单 54：语义标签单一事实源
 #include "ui/framework/key_state_machine.h"   // 工单 54：状态机×反馈模型联动边界
+#include "ui/framework/touch_gesture_model.h" // 工单 63：手势→键语义映射（三端同源）
+#include "ui/framework/st7306_panel.h"        // 工单 64：ST7306 面板纯语义层（设备/宿主同源）
 #include "ui/framework/page_registry.h"
 #include "ui/framework/ui_router.h"
 #include "ui/host/micmap_policy.h"  // 工单 29：micmap 内存守卫/堆核算纯判定段
 #include "ui/host/weather_retry_policy.h"  // 工单 57：天气退避重试纯策略（设备同源）
 #include "activation_retry_policy.h"  // 工单 55：激活退避/预算纯策略（main/ 层，设备同源）
 #include "ota_guard_policy.h"         // 工单 55：OTA 守护状态机纯判定段
+#include "echo_tail_policy.h"         // 工单 71：TTS 尾回声掩蔽窗纯策略（main/ 层，设备同源）
 
 #include "qweather_fixtures.h"  // 工单 12/58：QWeather v1+v7 固定响应样例（同目录）
 
@@ -8063,6 +8070,1247 @@ void TestMediaBridgeStreamBranchMatrix() {
     UninstallFakes();
 }
 
+// ==================== 32. 触摸手势→键语义映射（工单 63） ====================
+// 三块断言：①映射表全语义（tap/按住/连点/左右滑/竖滑回退/慢拖 + 全边界值）；
+// ②KeyStateMachine::CancelPendingHold 新 API 全语义 + 既有按键路径零变化；
+// ③误触矩阵（手势×既有节奏/状态机组合：待删节奏中滑动、长按中 tap、双击窗内
+// 滑动、滑动后 tap、连续滑动不并双击……全组合 golden 序列钉死）。
+// 分发 harness 直调 framework 单一实现 DispatchTouchEvent——与设备
+// ui_host::PostTouchSample / sim SimApp::TouchSample 三端同款零 fork。
+namespace t63 {
+
+struct TouchRig {
+    std::vector<std::string> log;
+    rlcd_ui::DeleteRhythm* rhythm = nullptr;  // M4 组合：语义事件同步喂删除节奏
+    int rhythm_consumed = 0;
+    int rhythm_cancel_count = 0;
+    rlcd_ui::KeyStateMachine sm{
+        rlcd_ui::Key::kUser, rlcd_ui::KeyStateMachine::Config{550, 400},
+        [this](const rlcd_ui::KeyEvent& ev) {
+            log.push_back(Name(ev));
+            if (rhythm != nullptr && rhythm->OnKey(ev, ev.timestamp_ms)) ++rhythm_consumed;
+        }};
+    rlcd_ui::TouchGestureModel model;
+    uint32_t now = 0;
+
+    static std::string Name(const rlcd_ui::KeyEvent& ev) {
+        const char* k = (ev.key == rlcd_ui::Key::kBoot) ? "B:" : "U:";
+        switch (ev.action) {
+            case rlcd_ui::KeyAction::kPressDown: return std::string(k) + "down";
+            case rlcd_ui::KeyAction::kRelease: return std::string(k) + "rel";
+            case rlcd_ui::KeyAction::kShortPress: return std::string(k) + "short";
+            case rlcd_ui::KeyAction::kLongPress: return std::string(k) + "long";
+            case rlcd_ui::KeyAction::kDoubleClick: return std::string(k) + "dbl";
+        }
+        return "?";
+    }
+    void AdvanceTo(uint32_t t) {  // 10ms Tick 步进（对位设备 esp_timer/sim Step）
+        while (now < t) {
+            now = (t - now > 10) ? now + 10 : t;
+            sm.Tick(now);
+            if (rhythm != nullptr) rhythm->Tick(now);
+        }
+    }
+    void Touch(uint32_t t, int32_t x, int32_t y, bool down) {
+        AdvanceTo(t);
+        rlcd_ui::TouchSample s;
+        s.t_ms = t;
+        s.x = x;
+        s.y = y;
+        s.down = down;
+        rlcd_ui::DispatchTouchEvent(model.Feed(s), sm, t, [this, t](rlcd_ui::Key key) {
+            // 语义直发（滑动导航）：与 ui_host PostSemanticShortPress 投递同形态；
+            // "*" 后缀标记 = 不经状态机（误触硬性质取证点）
+            rlcd_ui::KeyEvent ev;
+            ev.key = key;
+            ev.action = rlcd_ui::KeyAction::kShortPress;
+            ev.timestamp_ms = t;
+            log.push_back(std::string(key == rlcd_ui::Key::kBoot ? "B:" : "U:") + "short*");
+            if (rhythm != nullptr && rhythm->OnKey(ev, t)) ++rhythm_consumed;
+        });
+    }
+    std::string Seq() const {
+        std::string out;
+        for (const auto& s : log) {
+            if (!out.empty()) out += ",";
+            out += s;
+        }
+        return out;
+    }
+    void Reset() {
+        log.clear();
+        now = 0;
+        model = rlcd_ui::TouchGestureModel{};
+        rhythm_consumed = 0;
+    }
+};
+
+}  // namespace t63
+
+void TestTouchGestureMappingSemantics() {
+    using t63::TouchRig;
+    // ① tap = KEY 短按（松手判定 + 400ms 窗到期成熟，与实体 KEY 短按全同形）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1080, 201, 150, false);
+        r.AdvanceTo(1600);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+    // ② 按住 550ms = KEY 长按（词牌同源：状态机阈值 Tick 即发，松手不补短按）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.AdvanceTo(1550);  // 恰好 550：长按触发
+        CHECK(r.Seq() == "U:down,U:long");
+        r.Touch(1700, 200, 150, false);
+        r.AdvanceTo(2300);
+        CHECK(r.Seq() == "U:down,U:long,U:rel");
+    }
+    // ③ 双 tap = KEY 双击（第二击按下即发，两击均不再发短按——既有语义原样）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1060, 200, 150, false);
+        r.Touch(1200, 200, 150, true);   // 窗内（1060+400=1460 前）第二击
+        r.Touch(1260, 200, 150, false);
+        r.AdvanceTo(1800);
+        CHECK(r.Seq() == "U:down,U:rel,U:down,U:dbl,U:rel");
+    }
+    // ④ 左滑 = BOOT 短按语义直发（收回 kUser 按住：补 rel 透传 + 无短按残留）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1100, 160, 152, true);   // dx=-40 ≥40，|dx|≥2|dy| → 识别
+        CHECK(r.Seq() == "U:down,U:rel,B:short*");
+        r.Touch(1150, 120, 152, true);   // 识别后帧全吞咽
+        r.Touch(1200, 100, 152, false);  // 抬起终结，无补发
+        r.AdvanceTo(1800);
+        CHECK(r.Seq() == "U:down,U:rel,B:short*");
+        CHECK(!r.model.tracking());
+    }
+    // ⑤ 右滑 = KEY 短按语义直发
+    {
+        TouchRig r;
+        r.Touch(1000, 100, 150, true);
+        r.Touch(1100, 145, 150, true);   // dx=+45 → 右滑
+        CHECK(r.Seq() == "U:down,U:rel,U:short*");
+        r.Touch(1150, 150, 150, false);
+        CHECK(r.Seq() == "U:down,U:rel,U:short*");
+    }
+    // ⑥ 竖滑 = 不映射，回退 tap（v1 裁决：横向不主导 → 按住/抬起照常走状态机）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 100, true);
+        r.Touch(1100, 200, 180, true);   // dy=80, dx=0 → 非滑动
+        r.Touch(1150, 200, 185, false);
+        r.AdvanceTo(1700);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+    // ⑦ 慢拖（识别窗外移动）= hold：长按照发，移动不再识别滑动
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.AdvanceTo(1560);               // 长按已发（550）
+        r.Touch(1600, 100, 150, true);   // t-t0=600 > 500 窗：不识别
+        r.Touch(1700, 60, 150, false);
+        r.AdvanceTo(2200);
+        CHECK(r.Seq() == "U:down,U:long,U:rel");
+    }
+    // ⑧ 空闲期抬起帧忽略（驱动上电毛刺防御）；滑动后新序列正常
+    {
+        TouchRig r;
+        r.Touch(500, 0, 0, false);
+        CHECK(r.Seq().empty());
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1080, 200, 150, false);
+        r.AdvanceTo(1600);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+    // ⑨ 跟踪期第二 down 样本 = 移动帧（单触点模型：无第二个 U:down）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1050, 205, 150, true);   // 第二触点样本（驱动取首点语义）
+        CHECK(r.Seq() == "U:down");
+        r.Touch(1100, 205, 150, false);
+        r.AdvanceTo(1700);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+}
+
+void TestTouchGestureBoundaries() {
+    using t63::TouchRig;
+    // 位移阈值：39px 不识别（回退 tap）/ 40px 恰识别
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1100, 161, 150, true);   // |dx|=39
+        r.Touch(1150, 161, 150, false);
+        r.AdvanceTo(1700);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1100, 160, 150, true);   // |dx|=40 恰达阈值
+        CHECK(r.Seq() == "U:down,U:rel,B:short*");
+    }
+    // 时间窗：500ms 恰内识别 / 501ms 窗外不识别
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1500, 150, 150, true);   // t-t0=500 恰在窗内
+        CHECK(r.Seq() == "U:down,U:rel,B:short*");
+    }
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1501, 150, 150, true);   // t-t0=501 窗外 → 继续 hold
+        CHECK(r.Seq() == "U:down");
+        r.Touch(1540, 150, 150, false);  // 550 长按阈值前松手 = tap
+        r.AdvanceTo(2100);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+    // 横向主导：|dx|=2|dy| 恰识别 / |dx|=2|dy|-1 不识别
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 100, true);
+        r.Touch(1100, 240, 120, true);   // dx=40, dy=20 → 40 ≥ 2×20 ✓ 右滑
+        CHECK(r.Seq() == "U:down,U:rel,U:short*");
+    }
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 100, true);
+        r.Touch(1100, 240, 121, true);   // dx=40, dy=21 → 40 < 42 ✗
+        r.Touch(1150, 240, 121, false);
+        r.AdvanceTo(1700);
+        CHECK(r.Seq() == "U:down,U:rel,U:short");
+    }
+}
+
+void TestKeyStateMachineCancelPendingHold() {
+    // 新 API 全语义（工单 63）；既有按键路径零变化由 t54 全量回归钉死（±0）
+    std::vector<std::string> log;
+    auto name = [](const rlcd_ui::KeyEvent& ev) {
+        switch (ev.action) {
+            case rlcd_ui::KeyAction::kPressDown: return std::string("down");
+            case rlcd_ui::KeyAction::kRelease: return std::string("rel");
+            case rlcd_ui::KeyAction::kShortPress: return std::string("short");
+            case rlcd_ui::KeyAction::kLongPress: return std::string("long");
+            case rlcd_ui::KeyAction::kDoubleClick: return std::string("dbl");
+        }
+        return std::string("?");
+    };
+    rlcd_ui::KeyStateMachine sm{rlcd_ui::Key::kUser, {550, 400},
+                                [&](const rlcd_ui::KeyEvent& ev) { log.push_back(name(ev)); }};
+    auto seq = [&]() {
+        std::string out;
+        for (const auto& s : log) { if (!out.empty()) out += ","; out += s; }
+        return out;
+    };
+    // kDown 未长按：取消成功——补发 rel 透传、零语义、回空闲
+    sm.OnRawPressDown(100);
+    CHECK(sm.CancelPendingHold(200));
+    CHECK(seq() == "down,rel");
+    CHECK(sm.IsIdle());
+    for (uint32_t t = 210; t <= 900; t += 10) sm.Tick(t);  // 无短按/长按残留
+    CHECK(seq() == "down,rel");
+    // 取消后新序列完整可用（tap → 短按）
+    sm.OnRawPressDown(1000);
+    sm.OnRawRelease(1050);
+    for (uint32_t t = 1060; t <= 1500; t += 10) sm.Tick(t);
+    CHECK(seq() == "down,rel,down,rel,short");
+    // 长按已发：取消拒绝（语义已被消费），松手照常回空闲不补短按
+    log.clear();
+    sm.OnRawPressDown(2000);
+    for (uint32_t t = 2010; t <= 2550; t += 10) sm.Tick(t);
+    CHECK(seq() == "down,long");
+    CHECK(!sm.CancelPendingHold(2600));
+    sm.OnRawRelease(2700);
+    for (uint32_t t = 2710; t <= 3200; t += 10) sm.Tick(t);
+    CHECK(seq() == "down,long,rel");
+    // PendingShort：取消拒绝（待判定短按照常到期成熟）
+    log.clear();
+    sm.OnRawPressDown(4000);
+    sm.OnRawRelease(4050);
+    CHECK(!sm.CancelPendingHold(4100));
+    for (uint32_t t = 4060; t <= 4500; t += 10) sm.Tick(t);
+    CHECK(seq() == "down,rel,short");
+    // Idle / DoubleClickDone：取消拒绝零事件
+    log.clear();
+    CHECK(!sm.CancelPendingHold(5000));
+    CHECK(seq().empty());
+    sm.OnRawPressDown(5000);
+    sm.OnRawRelease(5050);
+    sm.OnRawPressDown(5200);  // 双击成立 → DoubleClickDone
+    CHECK(seq() == "down,rel,down,dbl");
+    CHECK(!sm.CancelPendingHold(5250));
+    sm.OnRawRelease(5300);
+    CHECK(sm.IsIdle());
+}
+
+void TestTouchMisfireMatrix() {
+    using t63::TouchRig;
+    // M1 双击窗内滑动：第二触点按下 = 第二击成立双击（同源既有语义），滑动
+    //    语义放弃（裁决：双击已成立不叠加第二语义），补抬起归位——无 B:short*
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1050, 200, 150, false);   // tap#1 → PendingShort（至 1450）
+        r.Touch(1200, 200, 150, true);    // 窗内第二触点 → U:dbl（状态机既有语义）
+        r.Touch(1250, 155, 150, true);    // 移动达阈值 → 滑动识别，收回失败
+        CHECK(r.Seq() == "U:down,U:rel,U:down,U:dbl,U:rel");
+        r.Touch(1300, 120, 150, false);   // 抬起被吞咽
+        r.AdvanceTo(1900);
+        CHECK(r.Seq() == "U:down,U:rel,U:down,U:dbl,U:rel");  // 无 short/short* 残留
+        // 归位后新 tap 正常（无卡死序列）
+        r.Touch(2000, 200, 150, true);
+        r.Touch(2050, 200, 150, false);
+        r.AdvanceTo(2600);
+        CHECK(r.Seq() == "U:down,U:rel,U:down,U:dbl,U:rel,U:down,U:rel,U:short");
+    }
+    // M2 长按中 tap（抬指再点）：长按序列不参与双击窗——重 tap = 独立短按
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.AdvanceTo(1550);                // U:long 已发
+        r.Touch(1600, 200, 150, false);   // 长按松手：无短按补发
+        r.Touch(1700, 200, 150, true);    // 快速再 tap
+        r.Touch(1750, 200, 150, false);
+        r.AdvanceTo(2300);
+        CHECK(r.Seq() == "U:down,U:long,U:rel,U:down,U:rel,U:short");
+    }
+    // M3 连续两次左滑 = 两次 BOOT 短按直发，永不并成 BOOT 双击（硬性质 1：
+    //    直发不经状态机——BOOT 状态机全程零接触，无误触 AI 对话可能）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1050, 155, 150, true);
+        r.Touch(1100, 120, 150, false);
+        r.Touch(1250, 200, 150, true);    // 距上次直发仅 200ms（<400 窗）
+        r.Touch(1300, 155, 150, true);
+        r.Touch(1350, 120, 150, false);
+        r.AdvanceTo(1900);
+        CHECK(r.Seq() == "U:down,U:rel,B:short*,U:down,U:rel,B:short*");
+    }
+    // M4 待删节奏中滑动：长按 KEY 进待删（语义经状态机 = 按键同款）；节奏中
+    //    左滑 → 原始 down/rel 不影响节奏（永不消费既有语义）+ B:short* 直发
+    //    → 节奏按"BOOT 短按 = 取消待删"既有语义响应（与按键路径零降）
+    {
+        TouchRig r;
+        rlcd_ui::DeleteRhythm rhythm;
+        int cancel_calls = 0;
+        rhythm.on_cancel = [&cancel_calls]() { ++cancel_calls; };
+        r.rhythm = &rhythm;
+        r.Touch(1000, 200, 150, true);
+        r.AdvanceTo(1550);                // U:long → 节奏进待删
+        CHECK(rhythm.pending());
+        r.Touch(1600, 200, 150, false);   // 松手（长按后无短按）
+        CHECK(rhythm.pending());          // 原始 rel 不影响节奏
+        r.Touch(2000, 200, 150, true);    // 滑动开始：原始 down 不影响节奏
+        CHECK(rhythm.pending());
+        r.Touch(2050, 155, 150, true);    // 左滑识别 → 收回 + B:short* 喂节奏
+        CHECK(!rhythm.pending());         // BOOT 短按 = 取消待删（既有语义表）
+        CHECK_EQ_int(cancel_calls, 1);
+        r.Touch(2100, 120, 150, false);
+        r.AdvanceTo(2600);
+        CHECK(r.Seq() == "U:down,U:long,U:rel,U:down,U:rel,B:short*");
+    }
+    // M5 滑动吞咽期第二触点：无新序列；抬起后新 tap 正常（无悬挂）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1050, 155, 150, true);    // 滑动识别（swallow）
+        r.Touch(1100, 150, 150, true);    // 吞咽期第二 down：无事件
+        CHECK(r.Seq() == "U:down,U:rel,B:short*");
+        r.Touch(1150, 150, 150, false);
+        r.Touch(1300, 200, 150, true);    // 新序列
+        r.Touch(1350, 200, 150, false);
+        r.AdvanceTo(1900);
+        CHECK(r.Seq() == "U:down,U:rel,B:short*,U:down,U:rel,U:short");
+    }
+    // M6 待判定短按窗**外**滑动：pending 已成熟为短按，随后滑动独立直发
+    //    （硬性质 3：直发不触碰状态机，互不干扰）
+    {
+        TouchRig r;
+        r.Touch(1000, 200, 150, true);
+        r.Touch(1050, 200, 150, false);   // PendingShort 至 1450
+        r.AdvanceTo(1500);                // 窗满 → U:short 成熟
+        r.Touch(1600, 200, 150, true);
+        r.Touch(1650, 155, 150, true);    // 左滑
+        r.Touch(1700, 120, 150, false);
+        r.AdvanceTo(2200);
+        CHECK(r.Seq() == "U:down,U:rel,U:short,U:down,U:rel,B:short*");
+    }
+}
+
+// ==================== 32. 录音/推流产品互斥（工单 65） ====================
+// 三源同场内部 SRAM 2416B 包络外（v143 发现 2）→ 用户裁决：录音×推流互斥，
+// 白噪音与任一方共存不变。本节三层：① 政策矩阵（media_exclusion_policy.h
+// 纯判定段，3 kind × 8 活跃态穷举 + 录音活跃判据 + 共存不变量）；② 互斥桥
+// （media_resource_bridge.h RecorderExclusionHooks）安装/未安装回落/半安装
+// 卸载（62 桥同款纪律）；③ 收口调用位忠实转写（§31 同款风格：
+// application.cc PlayMusicFromUrl 互斥段 1:1——main 层不可宿主编译，以
+// fake 计数驱动桥协议；录音侧收口 RecorderManager::startRecording 的判定
+// 即政策函数本身，①已穷举）。
+namespace t65x {
+
+struct FakeExclCounters {
+    int is_active_calls = 0;
+    int is_active_true = 0;   // 注入为活跃时的 true 返回计数
+    int stop_calls = 0;
+    bool recorder_active = false;  // 注入开关
+};
+FakeExclCounters g_ex;
+
+bool ExclIsActive() {
+    ++g_ex.is_active_calls;
+    if (g_ex.recorder_active) {
+        ++g_ex.is_active_true;
+    }
+    return g_ex.recorder_active;
+}
+void ExclStop() { ++g_ex.stop_calls; }
+
+void InstallExclFakes() {
+    rlcd_media_shared::InstallRecorderExclusionHooks({ExclIsActive, ExclStop});
+}
+void UninstallExclFakes() {
+    rlcd_media_shared::InstallRecorderExclusionHooks({nullptr, nullptr});
+}
+
+// PlayMusicFromUrl 互斥段转写（application.cc 调用位 1:1 对位）
+void RunStreamStartExclusion() {
+    if (rlcd_media_shared::BridgeIsRecorderActive()) {
+        rlcd_media_shared::BridgeStopRecorderForStream();
+    }
+}
+
+}  // namespace t65x
+
+void TestMediaExclusionPolicy() {
+    using namespace rlcd_media;
+    // 全矩阵：3 启动 kind × 8 活跃态（2^3）——白噪音字段不参与任何判定
+    for (int mask = 0; mask < 8; ++mask) {
+        const MediaExclActivity act{(mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0};
+        CHECK_EQ_int(MediaExclusionCheck(kMediaExclStartRecording, act),
+                     act.streaming ? kMediaExclStopStreamFirst : kMediaExclProceed);
+        CHECK_EQ_int(MediaExclusionCheck(kMediaExclStartStream, act),
+                     act.recording ? kMediaExclStopRecorderFirst : kMediaExclProceed);
+        CHECK_EQ_int(MediaExclusionCheck(kMediaExclStartNoise, act), kMediaExclProceed);
+    }
+    // 录音活跃判据（RecorderManager::State 数值对齐）：RECORDING/PAUSED 活跃；
+    // IDLE 空闲、PLAYING 回放不互斥（回放×推流由 62 输出租约治理，票面范围外）
+    CHECK(!MediaRecorderActive(0));
+    CHECK(MediaRecorderActive(1));
+    CHECK(MediaRecorderActive(2));   // PAUSED = RECORDING+语音会话派生态，writer 仍活跃
+    CHECK(!MediaRecorderActive(3));
+    // 共存合法态不变量：仅 录音×推流 非法，白噪音参与组合全合法
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{false, false, false}));
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{true, false, false}));
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{false, true, false}));
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{false, false, true}));
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{true, false, true}));   // 录音+白噪音共存
+    CHECK(MediaCoexistenceLegal(MediaExclActivity{false, true, true}));   // 推流+白噪音共存
+    CHECK(!MediaCoexistenceLegal(MediaExclActivity{true, true, false}));
+    CHECK(!MediaCoexistenceLegal(MediaExclActivity{true, true, true}));
+    // noise 字段翻转判定恒同（两点采样，白噪音零介入证明）
+    CHECK_EQ_int(MediaExclusionCheck(kMediaExclStartRecording,
+                                     MediaExclActivity{false, true, true}),
+                 kMediaExclStopStreamFirst);
+    CHECK_EQ_int(MediaExclusionCheck(kMediaExclStartStream,
+                                     MediaExclActivity{true, false, true}),
+                 kMediaExclStopRecorderFirst);
+}
+
+void TestRecorderExclusionBridge() {
+    using namespace t65x;
+    // 未安装（其他板型出厂态）：判定恒 false、停止 no-op = 直通回落零回归
+    g_ex = FakeExclCounters{};
+    UninstallExclFakes();
+    CHECK(!rlcd_media_shared::BridgeIsRecorderActive());
+    rlcd_media_shared::BridgeStopRecorderForStream();
+    CHECK_EQ_int(g_ex.stop_calls, 0);
+    // 推流启动转写：未安装 → 零停止调用（直接启动）
+    RunStreamStartExclusion();
+    CHECK_EQ_int(g_ex.stop_calls, 0);
+    // 安装 fake + 录音不活跃注入：判定被调用、false、无停止
+    g_ex = FakeExclCounters{};
+    InstallExclFakes();
+    RunStreamStartExclusion();
+    CHECK_EQ_int(g_ex.is_active_calls, 1);
+    CHECK_EQ_int(g_ex.stop_calls, 0);
+    // 录音活跃注入：判定 true + 停止恰一次（互斥执行）
+    g_ex.recorder_active = true;
+    RunStreamStartExclusion();
+    CHECK_EQ_int(g_ex.is_active_true, 1);
+    CHECK_EQ_int(g_ex.stop_calls, 1);
+    // 半安装（任一成员 null）= 视为卸载（62 桥同款纪律：半安装不可表达）
+    rlcd_media_shared::InstallRecorderExclusionHooks({ExclIsActive, nullptr});
+    CHECK(!rlcd_media_shared::BridgeIsRecorderActive());  // 注入仍活跃但已卸载 → false
+    rlcd_media_shared::InstallRecorderExclusionHooks({nullptr, ExclStop});
+    CHECK(!rlcd_media_shared::BridgeIsRecorderActive());
+    // 恢复卸载出厂态（不污染其他节的回落前提）
+    UninstallExclFakes();
+    CHECK(!rlcd_media_shared::BridgeIsRecorderActive());
+    CHECK_EQ_int(g_ex.stop_calls, 1);  // 卸载后停止调用零新增
+}
+
+// ==================== 33. ST7306 面板纯语义层（工单 64，C 板） ====================
+// 五块断言：①格式适配穷举（cell 纯表 16 形态字面期望 / 全 256 字节模式×行对
+// 全组合扫描〔票面"全 256 字节模式→面板字节映射表断言"〕/ 均匀整屏 / 单像素
+// 走位 / 确定性伪随机全帧往返 + 红永不产生不变量〔v1 单色映射构造性保证〕）；
+// ②几何等价钉死（test 内独立复刻 sample pack〔无翻转〕+ BSP mirror_native_y
+// 两步参考实现 vs 一步折算 ConvertMono1bpp，400×300 全帧逐字节比对）；
+// ③窗口写语义（sample draw_bitmap 仅整帧——full-frame 判定/满幅 CASET/RASET
+// 常量/字节数自洽；真机 flush 计数基线复验 = C 板到货轮）；④init 表忠实
+// （28 条转写钉死：关键载荷/延时/顺序/TEON/INVOFF≠INVON/窗口常量表内自洽）；
+// ⑤1bpp 行主序布局权威（设备 LUT = 该纯函数展开，slot 唯一性/全覆盖）+
+// 脏区组合语义（多脏区累积→帧末单次整帧转换，工单 05 批处理纪律宿户口径）。
+namespace t64 {
+
+// 确定性伪随机（固定种子 LCG——跨运行可复现，宿主测试纪律：无真随机）
+struct Lcg {
+    uint64_t s;
+    explicit Lcg(uint64_t seed) : s(seed) {}
+    uint32_t Next() {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(s >> 33);
+    }
+};
+
+// cell 字面期望表（16 形态全覆盖；索引 = TL<<3 | TR<<2 | BL<<1 | BR，黑=1）。
+// 期望值独立推自 sample 实测掩码语义（BLACK A0/50/0A/05 / RED 80/40/08/04，
+// 白=0x33 基线）经 BSP pack+mirror 组合后的行序（BL→bit7、BR→bit6、
+// TL→bit3、TR→bit2）——与 PackCell 实现的等价由本表穷举钉死，组合折算
+// 本身的等价另由 RefPackNoFlip+RefMirrorNativeY 参考实现全帧比对钉死。
+constexpr uint8_t kCellExpect[16] = {
+    0x33, 0x73, 0xB3, 0xF3, 0x37, 0x77, 0xB7, 0xF7,
+    0x3B, 0x7B, 0xBB, 0xFB, 0x3F, 0x7F, 0xBF, 0xFF};
+
+// 独立参考实现 A：sample st7306_get_pixel_location 横屏公式逐像素 pack（无翻转）。
+// 白像素贡献 = 掩码低 2 位、黑 = 全掩码；4 像素掩码互斥 → 自零起 OR 累积
+// 与 sample set_pixel 的读改写合成等价。black[y*w+x] = 该 UI 像素为黑。
+void RefPackNoFlip(const std::vector<bool>& black, int w, int h,
+                   std::vector<uint8_t>& out) {
+    std::fill(out.begin(), out.end(), static_cast<uint8_t>(0));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint32_t index =
+                (static_cast<uint32_t>(x) / 2) * (static_cast<uint32_t>(h) / 2) +
+                static_cast<uint32_t>(y) / 2;
+            const int red_bit = 7 - ((y & 1) * 4 + (x & 1));
+            const uint8_t mask =
+                static_cast<uint8_t>((1u << red_bit) | (1u << (red_bit - 2)));
+            const uint8_t value =
+                black[static_cast<size_t>(y) * w + x] ? mask : static_cast<uint8_t>(mask & 0x33);
+            out[index] = static_cast<uint8_t>(out[index] | value);
+        }
+    }
+}
+
+// 独立参考实现 B：BSP bsp_display_mirror_native_y 转写（cell 列内 cell 行
+// 反转 + nibble 交换；存档 evidence/t64/round1/license/bsp_display_rotation.h
+// .snapshot）——"Align the ST7306 glass with the board's existing touch
+// coordinates"，与本仓 ST7305 横屏 LUT 的 inv_y 翻转同一取向约定。
+void RefMirrorNativeY(std::vector<uint8_t>& frame, int cell_cols, int cell_rows) {
+    for (int cx = 0; cx < cell_cols; ++cx) {
+        uint8_t* col = frame.data() + static_cast<size_t>(cx) * cell_rows;
+        for (int cy = 0; cy < (cell_rows + 1) / 2; ++cy) {
+            const int opp = cell_rows - 1 - cy;
+            const uint8_t first = col[cy];
+            col[cy] = static_cast<uint8_t>((col[opp] << 4) | (col[opp] >> 4));
+            col[opp] = static_cast<uint8_t>((first << 4) | (first >> 4));
+        }
+    }
+}
+
+// 逻辑黑白帧 → 1bpp 行主序中间层（bit=1 白 = RLCD_SetPixel/ColorClear 现行
+// 语义；slot 取位走 RowMajor1bppSlot = 设备 LUT 同一权威）。src 须已按
+// w*h/8 预置尺寸。
+void Encode1bpp(const std::vector<bool>& black, int w, std::vector<uint8_t>& src) {
+    std::fill(src.begin(), src.end(), static_cast<uint8_t>(0xFF));
+    for (size_t i = 0; i < black.size(); ++i) {
+        if (!black[i]) continue;
+        const int x = static_cast<int>(i % static_cast<size_t>(w));
+        const int y = static_cast<int>(i / static_cast<size_t>(w));
+        const rlcd_ui::st7306::Slot1bpp slot = rlcd_ui::st7306::RowMajor1bppSlot(x, y, w);
+        src[slot.index] = static_cast<uint8_t>(src[slot.index] & ~slot.mask);
+    }
+}
+
+}  // namespace t64
+
+void TestSt7306FormatConstants() {
+    using namespace rlcd_ui::st7306;
+    // 原生均匀字节常量（sample "Verified uniform native bytes: WHITE=33,
+    // BLACK=FF, RED=CC"）
+    CHECK_EQ_int(kNativeWhite, 0x33);
+    CHECK_EQ_int(kNativeBlack, 0xFF);
+    CHECK_EQ_int(kNativeRed, 0xCC);
+    // 字节数：原生 2bpp = w*h/4（400×300 → 30000B）；最小测试几何 8×2 → 4B
+    CHECK_EQ_int(NativeFrameBytes(400, 300), 30000);
+    CHECK_EQ_int(NativeFrameBytes(8, 2), 4);
+    // 合法位形 = 每对 2bit 低位（黑平面位）恒置：白=(0,1)/黑=(1,1) 合法，
+    // 红=(1,0)/(0,0) 非法 → 256 字节穷举合法数恰 16（4 个红平面位自由）
+    int valid = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (IsValidNativeByte(static_cast<uint8_t>(b))) ++valid;
+    }
+    CHECK_EQ_int(valid, 16);
+    CHECK(IsValidNativeByte(kNativeWhite) && IsValidNativeByte(kNativeBlack));
+    // RED 字节在 v1 不变量口径下 = 非法位形（"红像素硬件在但软件不用"的
+    // 机器断言形态；后置票若启用红 accent 需同步改本判定——故意钉死）
+    CHECK(!IsValidNativeByte(kNativeRed));
+    CHECK(!IsValidNativeByte(0x00));
+}
+
+void TestSt7306PackCellExhaustive() {
+    using namespace rlcd_ui::st7306;
+    // cell 纯表 16 形态全覆盖 vs 字面期望表（穷举 = 2×2 cell 的完备输入域）
+    for (int bits = 0; bits < 16; ++bits) {
+        const bool tl = (bits & 8) != 0;
+        const bool tr = (bits & 4) != 0;
+        const bool bl = (bits & 2) != 0;
+        const bool br = (bits & 1) != 0;
+        CHECK_EQ_int(PackCell(tl, tr, bl, br), t64::kCellExpect[bits]);
+    }
+}
+
+void TestSt7306RowPairExhaustive() {
+    using namespace rlcd_ui::st7306;
+    // 票面"全 256 字节模式→面板字节映射表断言"：1bpp 行主序一行字节 =
+    // 8 水平像素 = 4 个 cell 的顶行；与相邻行字节全组合 (r0,r1) ∈ 256×256
+    // = 65536 对全扫描（cell 内容域 16 形态在每对 cell 上全覆盖），期望 =
+    // 字面 cell 表独立合成。三扫描：h=2 单 cell 行 / h=4 组合置 cell 行 0 /
+    // 置 cell 行 1——翻转后行序（UI 顶 cell 行 → 原生列末位）一并钉死。
+    int mismatches = 0;
+    // 扫描 1：8×2 帧，dst[cx] = cell(cx)
+    {
+        std::vector<uint8_t> src(2), dst(4);
+        for (int r0 = 0; r0 < 256; ++r0) {
+            for (int r1 = 0; r1 < 256; ++r1) {
+                src[0] = static_cast<uint8_t>(r0);
+                src[1] = static_cast<uint8_t>(r1);
+                ConvertMono1bpp(src.data(), dst.data(), 8, 2);
+                for (int cx = 0; cx < 4; ++cx) {
+                    const int tl = ((r0 >> (7 - 2 * cx)) & 1) ^ 1;  // bit=1 白 → 黑=!bit
+                    const int tr = ((r0 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const int bl = ((r1 >> (7 - 2 * cx)) & 1) ^ 1;
+                    const int br = ((r1 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const uint8_t want = t64::kCellExpect[tl * 8 + tr * 4 + bl * 2 + br];
+                    if (dst[cx] != want) ++mismatches;
+                }
+            }
+        }
+    }
+    // 扫描 2：8×4 帧，(r0,r1) 置顶两行 → cell 行 0 = 翻转后 index cx*2+1，
+    // cell 行 1（白行 2-3）= cx*2+0 恒 0x33
+    {
+        std::vector<uint8_t> src(4), dst(8);
+        src[2] = 0xFF;
+        src[3] = 0xFF;
+        for (int r0 = 0; r0 < 256; ++r0) {
+            for (int r1 = 0; r1 < 256; ++r1) {
+                src[0] = static_cast<uint8_t>(r0);
+                src[1] = static_cast<uint8_t>(r1);
+                ConvertMono1bpp(src.data(), dst.data(), 8, 4);
+                for (int cx = 0; cx < 4; ++cx) {
+                    const int tl = ((r0 >> (7 - 2 * cx)) & 1) ^ 1;
+                    const int tr = ((r0 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const int bl = ((r1 >> (7 - 2 * cx)) & 1) ^ 1;
+                    const int br = ((r1 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const uint8_t want = t64::kCellExpect[tl * 8 + tr * 4 + bl * 2 + br];
+                    if (dst[cx * 2 + 1] != want) ++mismatches;
+                    if (dst[cx * 2 + 0] != kNativeWhite) ++mismatches;
+                }
+            }
+        }
+    }
+    // 扫描 3：(r0,r1) 置底两行 → cell 行 1 = 翻转后 index cx*2+0
+    {
+        std::vector<uint8_t> src(4), dst(8);
+        src[0] = 0xFF;
+        src[1] = 0xFF;
+        for (int r0 = 0; r0 < 256; ++r0) {
+            for (int r1 = 0; r1 < 256; ++r1) {
+                src[2] = static_cast<uint8_t>(r0);
+                src[3] = static_cast<uint8_t>(r1);
+                ConvertMono1bpp(src.data(), dst.data(), 8, 4);
+                for (int cx = 0; cx < 4; ++cx) {
+                    const int tl = ((r0 >> (7 - 2 * cx)) & 1) ^ 1;
+                    const int tr = ((r0 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const int bl = ((r1 >> (7 - 2 * cx)) & 1) ^ 1;
+                    const int br = ((r1 >> (6 - 2 * cx)) & 1) ^ 1;
+                    const uint8_t want = t64::kCellExpect[tl * 8 + tr * 4 + bl * 2 + br];
+                    if (dst[cx * 2 + 0] != want) ++mismatches;
+                    if (dst[cx * 2 + 1] != kNativeWhite) ++mismatches;
+                }
+            }
+        }
+    }
+    CHECK_EQ_int(mismatches, 0);
+    // 极性钉死（行主序 bit=1 = 白 = RLCD_ColorClear(ColorWhite)=memset 0xFF
+    // 现行语义）：全 0xFF 行对 → 全白 cell；全 0x00 → 全黑 cell
+    {
+        std::vector<uint8_t> src(2, 0xFF), dst(4, 0);
+        ConvertMono1bpp(src.data(), dst.data(), 8, 2);
+        int bad = 0;
+        for (size_t i = 0; i < dst.size(); ++i) {
+            if (dst[i] != kNativeWhite) ++bad;
+        }
+        CHECK_EQ_int(bad, 0);
+        std::fill(src.begin(), src.end(), static_cast<uint8_t>(0x00));
+        ConvertMono1bpp(src.data(), dst.data(), 8, 2);
+        bad = 0;
+        for (size_t i = 0; i < dst.size(); ++i) {
+            if (dst[i] != kNativeBlack) ++bad;
+        }
+        CHECK_EQ_int(bad, 0);
+    }
+}
+
+void TestSt7306UniformFrames() {
+    using namespace rlcd_ui::st7306;
+    // 400×300 整屏均匀帧（面板实际几何）：全白中间层（= RLCD_Init 末尾
+    // RLCD_ColorClear(ColorWhite) 的 DispBuffer 形态）→ 原生全 0x33；
+    // 全黑 → 全 0xFF；每字节恒过合法位形判定（红永不产生）。
+    std::vector<uint8_t> src(15000), dst(30000);
+    std::fill(src.begin(), src.end(), static_cast<uint8_t>(0xFF));
+    ConvertMono1bpp(src.data(), dst.data(), 400, 300);
+    int bad = 0;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        if (dst[i] != kNativeWhite || !IsValidNativeByte(dst[i])) ++bad;
+    }
+    CHECK_EQ_int(bad, 0);
+    std::fill(src.begin(), src.end(), static_cast<uint8_t>(0x00));
+    ConvertMono1bpp(src.data(), dst.data(), 400, 300);
+    bad = 0;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        if (dst[i] != kNativeBlack || !IsValidNativeByte(dst[i])) ++bad;
+    }
+    CHECK_EQ_int(bad, 0);
+}
+
+void TestSt7306SinglePixelWalk() {
+    using namespace rlcd_ui::st7306;
+    // 单像素走位：白底帧单黑像素 → 恰 1 原生字节偏离 0x33，位置 =
+    // PixelLocation.index、值 = 0x33 | 红平面位（黑 = 两位全置）；解码往返
+    // 回黑、邻域回白。采样位：四角/四边中点/中心 + 确定性伪随机 8 = 17 点。
+    std::vector<bool> black(400 * 300, false);
+    std::vector<uint8_t> src(15000), dst(30000);
+    struct Pt { int x, y; };
+    std::vector<Pt> pts = {
+        {0, 0}, {399, 0}, {0, 299}, {399, 299},
+        {200, 0}, {200, 299}, {0, 150}, {399, 150}, {200, 150}};
+    t64::Lcg rng(64);
+    for (int i = 0; i < 8; ++i) {
+        pts.push_back(Pt{static_cast<int>(rng.Next() % 400),
+                         static_cast<int>(rng.Next() % 300)});
+    }
+    for (const Pt& p : pts) {
+        black[static_cast<size_t>(p.y) * 400 + p.x] = true;
+        t64::Encode1bpp(black, 400, src);
+        ConvertMono1bpp(src.data(), dst.data(), 400, 300);
+        const NativeSlot s = PixelLocation(p.x, p.y, 300);
+        int diff_count = 0;
+        uint8_t diff_val = 0;
+        for (size_t i = 0; i < dst.size(); ++i) {
+            if (dst[i] != kNativeWhite) {
+                ++diff_count;
+                diff_val = dst[i];
+            }
+        }
+        CHECK_EQ_int(diff_count, 1);
+        CHECK_EQ_int(diff_val, static_cast<int>(0x33 | (s.mask & 0xCC)));
+        CHECK(DecodePixel(dst.data(), p.x, p.y, 300) == Color::kBlack);
+        black[static_cast<size_t>(p.y) * 400 + p.x] = false;
+    }
+}
+
+void TestSt7306GeometryMatchesBspReference() {
+    using namespace rlcd_ui::st7306;
+    // 几何等价钉死（票面"窗口写语义参照 sample"的宿主可证部分）：
+    // ConvertMono1bpp 的一步折算（y'=h-1-y 直接取位）≡ sample pack（无
+    // 翻转，RefPackNoFlip）+ BSP mirror_native_y（RefMirrorNativeY）两步
+    // 组合——两参考实现在 test 内自 sample/BSP 源码独立复刻（存档
+    // evidence/t64/round1/license/），400×300 全帧逐字节比对。
+    // 帧样本：伪随机 ×3 + 全白 + 全黑 + 双对角像素（翻转边角）。
+    std::vector<uint8_t> ref(30000), src(15000), dst(30000);
+    std::vector<bool> black(400 * 300, false);
+    t64::Lcg rng(7306);
+    for (int c = 0; c < 6; ++c) {
+        std::fill(black.begin(), black.end(), false);
+        if (c < 3) {
+            for (size_t i = 0; i < black.size(); ++i) {
+                black[i] = (rng.Next() & 1) != 0;
+            }
+        } else if (c == 3) {
+            // 全白：black 全 false
+        } else if (c == 4) {
+            std::fill(black.begin(), black.end(), true);
+        } else {
+            black[0] = true;
+            black[400 * 300 - 1] = true;
+        }
+        t64::RefPackNoFlip(black, 400, 300, ref);
+        t64::RefMirrorNativeY(ref, 200, 150);
+        t64::Encode1bpp(black, 400, src);
+        ConvertMono1bpp(src.data(), dst.data(), 400, 300);
+        int mismatch = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (ref[i] != dst[i]) ++mismatch;
+        }
+        CHECK_EQ_int(mismatch, 0);
+    }
+}
+
+void TestSt7306RandomRoundTrip() {
+    using namespace rlcd_ui::st7306;
+    // 确定性伪随机全帧往返（票面"随机抽样"覆盖）：逻辑黑白帧 → 1bpp 行
+    // 主序编码 → 原生转换 → 逐像素解码 vs 逻辑帧；双几何（面板实际几何
+    // 400×300 ×4 帧 + 通用几何 64×32 ×4 帧——适配层不限定面板尺寸）。
+    // 每帧附红永不产生不变量（逐字节合法位形判定）。
+    t64::Lcg rng(640306);
+    const int geoms[2][2] = {{400, 300}, {64, 32}};
+    for (int g = 0; g < 2; ++g) {
+        const int w = geoms[g][0];
+        const int h = geoms[g][1];
+        std::vector<bool> black(static_cast<size_t>(w) * h, false);
+        std::vector<uint8_t> src(static_cast<size_t>(w) * h / 8);
+        std::vector<uint8_t> dst(NativeFrameBytes(w, h));
+        for (int f = 0; f < 4; ++f) {
+            for (size_t i = 0; i < black.size(); ++i) {
+                black[i] = (rng.Next() % 100) < 35;  // ~35% 黑密度
+            }
+            t64::Encode1bpp(black, w, src);
+            ConvertMono1bpp(src.data(), dst.data(), w, h);
+            int bad = 0;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const Color want =
+                        black[static_cast<size_t>(y) * w + x] ? Color::kBlack : Color::kWhite;
+                    if (DecodePixel(dst.data(), x, y, h) != want) ++bad;
+                }
+            }
+            CHECK_EQ_int(bad, 0);
+            int invalid = 0;
+            for (size_t i = 0; i < dst.size(); ++i) {
+                if (!IsValidNativeByte(dst[i])) ++invalid;
+            }
+            CHECK_EQ_int(invalid, 0);
+        }
+    }
+}
+
+void TestSt7306WindowSemantics() {
+    using namespace rlcd_ui::st7306;
+    // 窗口写语义（sample draw_bitmap 仅整帧："only full-frame draw is
+    // supported"，README Notes 同文）。宿主可证部分 = 判定函数 + 常量；
+    // 真机 flush 计数/末帧=1 基线复验 = C 板到货轮（票面 §2 挂起项）。
+    CHECK(IsFullFrameWindow(0, 0, 400, 300, 400, 300));
+    CHECK(!IsFullFrameWindow(0, 0, 399, 300, 400, 300));  // 列缺 → 拒
+    CHECK(!IsFullFrameWindow(1, 0, 400, 300, 400, 300));  // 起点非零 → 拒
+    CHECK(!IsFullFrameWindow(0, 8, 400, 24, 400, 300));   // 分钟跳字式单脏区窗 → 拒
+    // 满幅常量：列 0x05..0x36 = 50 单元（对照 ST7305 现行 0x12..0x2A = 25
+    // 单元——2bpp cell 列寻址粒度差异）；行 0x00..0xC7 = 200 单元（同款）
+    CHECK_EQ_int(kColStart, 0x05);
+    CHECK_EQ_int(kColEnd, 0x36);
+    CHECK_EQ_int(kColEnd - kColStart + 1, 50);
+    CHECK_EQ_int(kRowStart, 0x00);
+    CHECK_EQ_int(kRowEnd, 0xC7);
+    CHECK_EQ_int(kRowEnd - kRowStart + 1, 200);
+    // 字节数自洽：50 列单元 × 200 行单元 × 3B = 30000 = w*h/4
+    CHECK_EQ_int(50 * 200 * 3, static_cast<int>(NativeFrameBytes(400, 300)));
+}
+
+void TestSt7306InitTable() {
+    using namespace rlcd_ui::st7306;
+    // init 表忠实（sample st7306_default_init_cmds 逐条转写钉死——OSPTEK
+    // HPM 序列，寄存器值 = 硬件事实数据）。与 ST7305 现行序列的关键差异
+    // （INVON→INVOFF / CASET 范围 / sleep-out 延时 / 尾条 BB）在此显式断言。
+    CHECK_EQ_int(kInitCmdCount, 28);
+    // 首条 NVMLOAD D6 {17 02}
+    CHECK_EQ_int(kInitCmds[0].cmd, 0xD6);
+    CHECK(kInitCmds[0].data != nullptr && kInitCmds[0].len == 2 &&
+          kInitCmds[0].data[0] == 0x17 && kInitCmds[0].data[1] == 0x02);
+    // 扫描定位关键条
+    int i_sleep = -1, i_teon = -1, i_invoff = -1, i_invon = -1;
+    int i_caset = -1, i_raset = -1, i_madctl = -1, i_colmod = -1;
+    for (size_t i = 0; i < kInitCmdCount; ++i) {
+        switch (kInitCmds[i].cmd) {
+            case 0x11: i_sleep = (int)i; break;
+            case 0x35: i_teon = (int)i; break;
+            case 0x20: i_invoff = (int)i; break;
+            case 0x21: i_invon = (int)i; break;
+            case 0x2A: i_caset = (int)i; break;
+            case 0x2B: i_raset = (int)i; break;
+            case 0x36: i_madctl = (int)i; break;
+            case 0x3A: i_colmod = (int)i; break;
+            default: break;
+        }
+    }
+    // sleep-out 延时 120ms（ST7305 现行 200ms——差异落档）
+    CHECK(i_sleep >= 0 && kInitCmds[i_sleep].delay_ms == 120 &&
+          kInitCmds[i_sleep].len == 0);
+    // TEON 0x35 {0x00}（面板侧 TE 输出开启、主机侧不消费——与 A/B 板
+    // ST7305 现行同纪律；BSP 无 TE 引脚定义，核定落档）
+    CHECK(i_teon >= 0 && kInitCmds[i_teon].len == 1 && kInitCmds[i_teon].data[0] == 0x00);
+    // INVOFF 0x20 在表且 INVON 0x21 不在（ST7305 现行为 0x21——反相极性
+    // 差异，sample "inversion OFF" 注记同款）
+    CHECK(i_invoff >= 0);
+    CHECK_EQ_int(i_invon, -1);
+    // CASET/RASET 载荷 = 窗口常量（表内自洽：init 满幅窗与 RLCD_Display
+    // 每帧重发常量同源 kColStart/kColEnd/kRowStart/kRowEnd）
+    CHECK(i_caset >= 0 && kInitCmds[i_caset].len == 2 &&
+          kInitCmds[i_caset].data[0] == kColStart &&
+          kInitCmds[i_caset].data[1] == kColEnd);
+    CHECK(i_raset >= 0 && kInitCmds[i_raset].len == 2 &&
+          kInitCmds[i_raset].data[0] == kRowStart &&
+          kInitCmds[i_raset].data[1] == kRowEnd);
+    // MADCTL 0x36={0x48} / COLMOD 0x3A={0x11}（与 ST7305 现行同值）
+    CHECK(i_madctl >= 0 && kInitCmds[i_madctl].data[0] == 0x48);
+    CHECK(i_colmod >= 0 && kInitCmds[i_colmod].data[0] == 0x11);
+    // 尾四条顺序：IDMOFF 38 → DISPON 29 → INVOFF 20 → BB {4F}（BB =
+    // ST7305 序列无此条，sample 尾条转写）
+    CHECK(kInitCmdCount >= 4);
+    CHECK_EQ_int(kInitCmds[kInitCmdCount - 4].cmd, 0x38);
+    CHECK_EQ_int(kInitCmds[kInitCmdCount - 3].cmd, 0x29);
+    CHECK_EQ_int(kInitCmds[kInitCmdCount - 2].cmd, 0x20);
+    CHECK_EQ_int(kInitCmds[kInitCmdCount - 1].cmd, 0xBB);
+    CHECK(kInitCmds[kInitCmdCount - 1].len == 1 &&
+          kInitCmds[kInitCmdCount - 1].data[0] == 0x4F);
+}
+
+void TestSt7306RowMajorLayoutAuthority() {
+    using namespace rlcd_ui::st7306;
+    // 1bpp 行主序布局权威（设备 RlcdDriver::InitRowMajorLUT = 本纯函数
+    // 展开缓存，单一来源）：slot 语义 / 跨字节 / 行 stride / 尾 slot
+    CHECK_EQ_int(RowMajor1bppSlot(0, 0, 8).index, 0);
+    CHECK_EQ_int(RowMajor1bppSlot(0, 0, 8).mask, 0x80);  // MSB first
+    CHECK_EQ_int(RowMajor1bppSlot(7, 0, 8).mask, 0x01);
+    CHECK_EQ_int(RowMajor1bppSlot(8, 0, 8).index, 1);    // 跨字节
+    CHECK_EQ_int(RowMajor1bppSlot(0, 1, 8).index, 1);    // 行 stride = w/8
+    CHECK_EQ_int(RowMajor1bppSlot(399, 299, 400).index, 14999);  // 整帧尾 slot
+    // 唯一性/全覆盖：400×300 全 120000 slot 互异且铺满 15000 字节的每一位
+    // （LUT 展开无叠位/无空洞 = DispBuffer 全帧可寻址的构造性保证）
+    std::vector<uint8_t> seen(15000, 0);
+    int dup = 0;
+    for (int y = 0; y < 300; ++y) {
+        for (int x = 0; x < 400; ++x) {
+            const Slot1bpp s = RowMajor1bppSlot(x, y, 400);
+            if ((seen[s.index] & s.mask) != 0) ++dup;
+            seen[s.index] = static_cast<uint8_t>(seen[s.index] | s.mask);
+        }
+    }
+    CHECK_EQ_int(dup, 0);
+    int unset = 0;
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] != 0xFF) ++unset;
+    }
+    CHECK_EQ_int(unset, 0);
+}
+
+void TestSt7306DirtyRectCompose() {
+    using namespace rlcd_ui::st7306;
+    // 脏区组合语义（工单 05 帧批处理纪律 / 票面 §2 分钟跳字单脏区基线的
+    // 宿主可证部分）：多个不相交脏区逐像素累积进 1bpp 中间层（与设备
+    // Lvgl_flush_cb → RLCD_SetPixel 同形态的 slot 写）→ 帧末单次整帧转换
+    // → 区内全黑/区外全白（一次转换合成全部脏区，推送恒整帧）。
+    // 真机 flush 计数/末帧=1 复验 = C 板到货轮。
+    const int W = 400, H = 300;
+    std::vector<uint8_t> src(15000, 0xFF);  // 白底（RLCD_ColorClear 出厂态）
+    auto set_black = [&](int x, int y) {
+        const Slot1bpp s = RowMajor1bppSlot(x, y, W);
+        src[s.index] = static_cast<uint8_t>(src[s.index] & ~s.mask);
+    };
+    auto in_rect = [](int x, int y, int x0, int y0, int x1, int y1) {
+        return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    };
+    // 三脏区：分钟跳字数字带（时钟区模拟）/ 状态栏小块 / 底部大块
+    for (int y = 60; y <= 99; ++y)
+        for (int x = 120; x <= 199; ++x) set_black(x, y);
+    for (int y = 10; y <= 29; ++y)
+        for (int x = 300; x <= 339; ++x) set_black(x, y);
+    for (int y = 240; y <= 279; ++y)
+        for (int x = 40; x <= 159; ++x) set_black(x, y);
+    std::vector<uint8_t> dst(30000);
+    ConvertMono1bpp(src.data(), dst.data(), W, H);
+    int bad_inside = 0, bad_outside = 0, invalid = 0;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const bool want_black =
+                in_rect(x, y, 120, 60, 199, 99) || in_rect(x, y, 300, 10, 339, 29) ||
+                in_rect(x, y, 40, 240, 159, 279);
+            const Color got = DecodePixel(dst.data(), x, y, H);
+            if (want_black && got != Color::kBlack) ++bad_inside;
+            if (!want_black && got != Color::kWhite) ++bad_outside;
+        }
+    }
+    for (size_t i = 0; i < dst.size(); ++i) {
+        if (!IsValidNativeByte(dst[i])) ++invalid;
+    }
+    CHECK_EQ_int(bad_inside, 0);
+    CHECK_EQ_int(bad_outside, 0);
+    CHECK_EQ_int(invalid, 0);
+}
+
+// ========== 34. 工单 70：录音回放数字增益 + 软限幅 ==========
+void TestPlaybackGainSilenceAndLinear() {
+    using rlcd_media::ApplyPlaybackGain;
+    using rlcd_media::ApplyPlaybackGainSample;
+    using rlcd_media::kDefaultGainQ8;
+    using rlcd_media::kDefaultKnee;
+    using rlcd_media::kUnityGainQ8;
+    using rlcd_media::PlaybackGainConfig;
+
+    // 默认增益 = 12.0x (+21.58 dB，v1.5 缺陷 #3 抬升以匹配正常说话距离听感)
+    CHECK_EQ_int(kDefaultGainQ8, 3072);
+    CHECK_EQ_int(ApplyPlaybackGainSample(0), 0);
+
+    // 线性区：|in * 12| <= kDefaultKnee(22500) 严格 12x 无失真、正负完全对称
+    for (int16_t v : {int16_t(1), int16_t(100), int16_t(1000), int16_t(1875)}) {
+        CHECK_EQ_int(ApplyPlaybackGainSample(v), v * 12);
+        CHECK_EQ_int(ApplyPlaybackGainSample(static_cast<int16_t>(-v)), -v * 12);
+    }
+
+    // 1.0x / <1.0x 直通不变
+    PlaybackGainConfig bypass;
+    bypass.gain_q8 = kUnityGainQ8;
+    std::vector<int16_t> buf = {0, 123, -456, 32767, -32768};
+    const auto orig = buf;
+    ApplyPlaybackGain(buf.data(), buf.size(), bypass);
+    CHECK(buf == orig);
+
+    // 空指针/零长度安全
+    ApplyPlaybackGain(nullptr, 0);
+    ApplyPlaybackGain(buf.data(), 0);
+}
+
+void TestPlaybackGainSoftLimiterAndBounds() {
+    using rlcd_media::ApplyPlaybackGain;
+    using rlcd_media::ApplyPlaybackGainSample;
+    using rlcd_media::kDefaultCeiling;
+    using rlcd_media::kDefaultKnee;
+
+    // 过膝单调递增且严格 <= ceiling（绝不溢出 int16）
+    int16_t prev = 0;
+    for (int32_t v = 0; v <= 32767; v += 251) {
+        const int16_t out = ApplyPlaybackGainSample(static_cast<int16_t>(v));
+        CHECK(out >= prev);
+        CHECK(out <= kDefaultCeiling);
+        prev = out;
+    }
+
+    // 极端满幅输入：无 int16 回绕、正负对称
+    const int16_t pos_max = ApplyPlaybackGainSample(32767);
+    const int16_t neg_max = ApplyPlaybackGainSample(-32768);
+    CHECK(pos_max > kDefaultKnee && pos_max <= kDefaultCeiling);
+    CHECK(neg_max < -kDefaultKnee && neg_max >= -kDefaultCeiling);
+    CHECK_EQ_int(pos_max, ApplyPlaybackGainSample(32767));
+    CHECK(std::abs(static_cast<int>(pos_max) + static_cast<int>(neg_max)) <= 1);
+
+    // 实景模拟：-33 dBFS 语音正弦（峰 ~1030，RMS ~730）经默认增益后抬升 ~+15.6 dB 且不削顶
+    std::vector<int16_t> speech(1600);
+    double sum_in = 0.0;
+    for (size_t i = 0; i < speech.size(); ++i) {
+        const double phase =
+            2.0 * 3.14159265358979 * 440.0 * static_cast<double>(i) / 16000.0;
+        speech[i] = static_cast<int16_t>(std::lround(std::sin(phase) * 1030.0));
+        sum_in += static_cast<double>(speech[i]) * speech[i];
+    }
+    ApplyPlaybackGain(speech.data(), speech.size());
+    double sum_out = 0.0;
+    int16_t peak_out = 0;
+    for (int16_t x : speech) {
+        sum_out += static_cast<double>(x) * x;
+        if (std::abs(static_cast<int>(x)) > peak_out) {
+            peak_out = static_cast<int16_t>(std::abs(static_cast<int>(x)));
+        }
+    }
+    const double gain_db = 10.0 * std::log10(sum_out / sum_in);
+    CHECK(gain_db > 21.4 && gain_db < 21.7);  // 12.0x = +21.58 dB
+    CHECK(peak_out < kDefaultKnee);           // 正常语音（1030*12=12360）仍不入限幅区
+}
+
+// ========== 35. 工单 71：TTS 尾回声掩蔽窗纯策略 ==========
+void TestEchoTailMaskBasicAndBypass() {
+    CHECK_EQ_int(kDefaultEchoTailMaskMs, 600);
+    CHECK_EQ_int(ClampEchoTailMaskMs(-50), 0);
+    CHECK_EQ_int(ClampEchoTailMaskMs(0), 0);
+    CHECK_EQ_int(ClampEchoTailMaskMs(600), 600);
+    CHECK_EQ_int(ClampEchoTailMaskMs(5000), kMaxEchoTailMaskMs);
+
+    EchoTailMask m;
+    CHECK(!m.active());
+    CHECK(!m.ShouldMask(1000, false));
+
+    // mask_ms = 0：完全透传（零回归）
+    m.OnSpeakingToListening(1000, 0, false);
+    CHECK(!m.active());
+    CHECK(!m.ShouldMask(1000, true));
+
+    // aborted = true（用户主动打断）：跳过掩蔽、零 barge-in 延迟
+    m.OnSpeakingToListening(1000, 600, true);
+    CHECK(!m.active());
+    CHECK(!m.ShouldMask(1000, true));
+
+    // 正常 speaking→listening（播放已排空）：精确掩蔽 [1000, 1600)
+    m.OnSpeakingToListening(1000, 600, false);
+    CHECK(m.active());
+    CHECK(m.ShouldMask(1000, false));
+    CHECK(m.ShouldMask(1300, false));
+    CHECK(m.ShouldMask(1599, false));
+    CHECK_EQ_int(m.window_dropped(), 3);
+    CHECK(!m.ShouldMask(1600, false));  // 边界到期即透传
+    CHECK(!m.active());
+    CHECK_EQ_int(m.total_dropped(), 3);
+}
+
+void TestEchoTailMaskPlaybackDrainAnchorAndCap() {
+    EchoTailMask m;
+
+    // tts stop 时播放链仍有 420ms 尾音未播完 → 必须等到播完后再计 600ms
+    m.OnSpeakingToListening(2000, 600, false);
+    CHECK(m.ShouldMask(2000, true));
+    CHECK(m.ShouldMask(2200, true));
+    CHECK(m.ShouldMask(2419, true));
+    // t=2420 播放排空，自此刻起再掩蔽 600ms → [2420, 3020)
+    CHECK(m.ShouldMask(2420, false));
+    CHECK(m.ShouldMask(3019, false));
+    CHECK(!m.ShouldMask(3020, false));
+    CHECK(!m.active());
+    CHECK_EQ_int(m.window_dropped(), 5);
+
+    // 安全硬上限：即便 playback_active 异常卡 true，超过 kMaxEchoTailTotalMs(3000) 强制放行
+    m.OnSpeakingToListening(10000, 600, false);
+    CHECK(m.ShouldMask(12999, true));
+    CHECK(!m.ShouldMask(13000, true));
+    CHECK(!m.active());
+
+    // Reset 立即清窗（例如重进 speaking / 退回 idle / AbortSpeaking）
+    m.OnSpeakingToListening(20000, 600, false);
+    CHECK(m.ShouldMask(20100, false));
+    m.Reset();
+    CHECK(!m.active());
+    CHECK(!m.ShouldMask(20200, true));
+
+    // 时钟非单调防呆（now_ms < start_ms）：立即释放不死锁
+    m.OnSpeakingToListening(30000, 600, false);
+    CHECK(!m.ShouldMask(29000, false));
+    CHECK(!m.active());
+}
+
+// ========== 36. v1.5 缺陷 #1/#2/#5 专项回归（唤醒包节拍/触摸轮询/AI天气摘要/重采样防护） ==========
+void TestWakeWordBurstPacingAndTouchPollPolicy() {
+    // 唤醒词 35 包突发节拍：每 4 包让出一次，避免 LwIP errno=12
+    CHECK_EQ_int(kWakeWordBurstPacingEvery, 4);
+    CHECK(!ShouldPaceWakeWordBurst(0));
+    CHECK(!ShouldPaceWakeWordBurst(1));
+    CHECK(!ShouldPaceWakeWordBurst(3));
+    CHECK(ShouldPaceWakeWordBurst(4));
+    CHECK(!ShouldPaceWakeWordBurst(5));
+    CHECK(ShouldPaceWakeWordBurst(8));
+    CHECK(ShouldPaceWakeWordBurst(32));
+    CHECK(!ShouldPaceWakeWordBurst(35));
+
+    // 触摸轮询自适应退避与空闲零投递策略（避免 100Hz/800 I2C txns/s 饿死音频核）
+    using rlcd_ui::TouchPollPolicy;
+    CHECK_EQ_int(TouchPollPolicy::kIdlePollPeriodMs, 50);
+    CHECK_EQ_int(TouchPollPolicy::kActivePollPeriodMs, 20);
+    CHECK_EQ_int(TouchPollPolicy::NextPollPeriodMs(false), 50);
+    CHECK_EQ_int(TouchPollPolicy::NextPollPeriodMs(true), 20);
+    CHECK(!TouchPollPolicy::ShouldDispatchSample(false, false));  // 连续空闲：跳过投递
+    CHECK(TouchPollPolicy::ShouldDispatchSample(true, false));    // 按下沿：必投递
+    CHECK(TouchPollPolicy::ShouldDispatchSample(true, true));     // 持续按住：必投递
+    CHECK(TouchPollPolicy::ShouldDispatchSample(false, true));    // 抬起沿：必投递
+}
+
+void TestFormatWeatherForAi() {
+    rlcd_ui::WeatherNow now;
+    now.valid = true;
+    now.city = "北京";
+    now.text = "晴";
+    now.temp_c = 2.0f;
+    now.feels_like_c = -1.0f;
+    now.humidity_percent = 30;
+    now.wind_dir = "西北风";
+    now.wind_speed_kmh = 12.0f;
+    now.uv_index = 3;
+    now.update_time = "16:00";
+
+    std::vector<rlcd_ui::WeatherForecastDay> fc;
+    rlcd_ui::WeatherForecastDay d0;
+    d0.year = 2027;
+    d0.month = 1;
+    d0.day = 1;
+    d0.text_day = "晴";
+    d0.temp_min_c = -6.0f;
+    d0.temp_max_c = 4.0f;
+    fc.push_back(d0);
+
+    // 正常命中：配置城市北京 + 北京有效缓存 → 摘要带北京实况与今日区间，不含苏州
+    const std::string bj = rlcd_ui::FormatWeatherForAi("北京", now, fc);
+    CHECK(bj.find("北京") != std::string::npos);
+    CHECK(bj.find("晴") != std::string::npos);
+    CHECK(bj.find("2°") != std::string::npos);
+    CHECK(bj.find("-6°") != std::string::npos);
+    CHECK(bj.find("4°") != std::string::npos);
+    CHECK(bj.find("苏州") == std::string::npos);
+
+    // 城市刚切换、缓存仍是旧城市：必须明确以新配置城市为准，不把旧城市当今天实况
+    rlcd_ui::WeatherNow stale_sz = now;
+    stale_sz.city = "苏州";
+    const std::string switched = rlcd_ui::FormatWeatherForAi("北京", stale_sz, fc);
+    CHECK(switched.find("北京") != std::string::npos);
+    CHECK(switched.find("刷新") != std::string::npos);
+
+    // 无缓存时：必须仍返回配置城市引导 AI 按该城市查询
+    rlcd_ui::WeatherNow empty_now;
+    const std::string nodata = rlcd_ui::FormatWeatherForAi("北京", empty_now, {});
+    CHECK(nodata.find("北京") != std::string::npos);
+    CHECK(nodata.find("暂无") != std::string::npos);
+}
+
+void TestPcmResampleChunkGuardAndEofTrim() {
+    using rlcd_media::PcmResampleChunkGuard;
+    using rlcd_media::TrimPaddedResampleOutput;
+
+    PcmResampleChunkGuard g;
+    // 首块 1600 帧不需要重开
+    CHECK(!g.ShouldReopenForChunk(1600));
+    g.OnProcessed(1600);
+    // 后续同长块不需要重开
+    CHECK(!g.ShouldReopenForChunk(1600));
+    g.OnProcessed(1600);
+    // 更长块也不需要重开，但抬高高水位
+    CHECK(!g.ShouldReopenForChunk(2048));
+    g.OnProcessed(2048);
+    // 任意缩块（例如 WAV EOF 残帧 512 < 2048）必须触发重开（防 fa_resample_process 堆越界）
+    CHECK(g.ShouldReopenForChunk(512));
+    CHECK(g.ShouldReopenForChunk(1600));
+    CHECK(!g.ShouldReopenForChunk(0));
+    // Reset 后新首块不触发重开
+    g.OnReset();
+    CHECK(!g.ShouldReopenForChunk(512));
+    g.OnProcessed(512);
+    CHECK(g.ShouldReopenForChunk(256));
+
+    // 错误与越界输出夹紧
+    CHECK_EQ_int(PcmResampleChunkGuard::ClampActualOut(false, 2400, 2410), 0);
+    CHECK_EQ_int(PcmResampleChunkGuard::ClampActualOut(true, 2400, 2410), 2400);
+    CHECK_EQ_int(PcmResampleChunkGuard::ClampActualOut(true, 9999, 2410), 2410);
+
+    // EOF 零填充后按比例裁切（16k → 24k：1600 帧→2400 帧）
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 1600, 1600), 2400);  // 满块不裁
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 800, 1600), 1200);   // 半块精确裁半
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 512, 1600), 768);    // rec_0001 EOF 典型 512 帧
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 1, 1600), 2);        // 极短残帧至少保留四舍五入输出
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 0, 1600), 0);        // 0 有效帧 → 0
+    CHECK_EQ_int(TrimPaddedResampleOutput(2400, 2000, 1600), 2400);  // valid > padded 夹紧不越界
+}
+
 int main() {
     TestRegistry();
     TestRouterLifecycle();
@@ -8228,6 +9476,35 @@ int main() {
     TestOutputLeaseRefreshWhileHeld();
     TestMediaBridgeUninstalledFallback();
     TestMediaBridgeStreamBranchMatrix();
+    TestTouchGestureMappingSemantics();
+    TestTouchGestureBoundaries();
+    TestKeyStateMachineCancelPendingHold();
+    TestTouchMisfireMatrix();
+    TestMediaExclusionPolicy();
+    TestRecorderExclusionBridge();
+    // 工单 64 §33：ST7306 面板纯语义层（格式适配穷举/几何等价/窗口语义/
+    // init 表/布局权威/脏区组合）
+    TestSt7306FormatConstants();
+    TestSt7306PackCellExhaustive();
+    TestSt7306RowPairExhaustive();
+    TestSt7306UniformFrames();
+    TestSt7306SinglePixelWalk();
+    TestSt7306GeometryMatchesBspReference();
+    TestSt7306RandomRoundTrip();
+    TestSt7306WindowSemantics();
+    TestSt7306InitTable();
+    TestSt7306RowMajorLayoutAuthority();
+    TestSt7306DirtyRectCompose();
+    // 工单 70 §34：录音回放数字增益 + 软限幅
+    TestPlaybackGainSilenceAndLinear();
+    TestPlaybackGainSoftLimiterAndBounds();
+    // 工单 71 §35：TTS 尾回声掩蔽窗纯策略
+    TestEchoTailMaskBasicAndBypass();
+    TestEchoTailMaskPlaybackDrainAnchorAndCap();
+    // v1.5 缺陷 #1/#2/#5 §36：唤醒包节拍/触摸轮询/AI天气摘要/重采样防护
+    TestWakeWordBurstPacingAndTouchPollPolicy();
+    TestFormatWeatherForAi();
+    TestPcmResampleChunkGuardAndEofTrim();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) {

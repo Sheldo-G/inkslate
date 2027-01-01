@@ -1,0 +1,15 @@
+## 工单 63 vendor 注记（本文件为本仓改动，非上游原文）：
+## 上游 idf 约束为 '>=6.0.2'（sample 仓随附），与本仓 ESP-IDF v5.5.6 冲突；
+## 放宽到 '>=5.5.0' 对齐 sample example 自身声明的范围（examples/esp-idf/01_lvgl/
+## main/idf_component.yml: idf ">=5.5.0,<6.1.0"）。组件源码经核未用任何
+## IDF6 独有 API（esp_lcd_panel_io rx_param(-1) 纯读语义 5.5.6 本地核定 =
+## send_param=(lcd_cmd>=0)，见 evidence/t63/round1/）。
+## 上游原文存档：evidence/t63/round1/license/esp_lcd_touch_cst836u_idf_component.yml.orig
+dependencies:
+  espressif/esp_lcd_touch:
+    public: true
+    version: "1.2.1"
+  idf: '>=5.5.0'
+description: "ESP LCD Touch CST836U controller over I2C"
+license: Apache-2.0
+version: 1.0.0

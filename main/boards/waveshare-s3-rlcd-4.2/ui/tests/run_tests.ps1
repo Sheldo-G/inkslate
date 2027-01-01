@@ -18,6 +18,10 @@ $sources = @(
     (Join-Path $boardDir 'ui\framework\key_feedback_model.cc'),
     # 工单 54 §27 联动断言：真实状态机喂反馈模型（阈值执行/抑制边界同源验证）
     (Join-Path $boardDir 'ui\framework\key_state_machine.cc'),
+    # 工单 63：手势→键语义映射模型（设备/模拟器/宿主三端同源纯函数）
+    (Join-Path $boardDir 'ui\framework\touch_gesture_model.cc'),
+    # 工单 64：ST7306 面板纯语义层（init 表/窗口常量/1bpp→2bpp 格式适配，设备/宿主同源）
+    (Join-Path $boardDir 'ui\framework\st7306_panel.cc'),
     (Join-Path $boardDir 'ui\apps\menu_model.cc'),
     (Join-Path $boardDir 'ui\apps\music_model.cc'),
     (Join-Path $boardDir 'ui\apps\pomodoro_model.cc'),

@@ -34,6 +34,7 @@
     <button id="btn-png">导出 PNG（P）</button>
   </div>
   <p class="hint">按住 = 长按（双键统一 550ms，2026-12-19 用户调优两轮终值：BOOT 回主菜单 / KEY 确定）；400ms 内两击 = 双击（BOOT = AI 对话）。</p>
+  <p class="hint">🖐 触摸（工单 63，直接在屏幕画布上操作）：<b>点击</b> = tap（KEY 短按）· <b>水平拖拽</b> = 滑动导航（左滑 BOOT 下一项 / 右滑 KEY 上一项）· <b>按住 ≥550ms</b> = KEY 长按（词牌同源）· <b>快速连点</b> = KEY 双击。手势判定 = C++ 同源 TouchGestureModel（与真机 CST836U 路径同一实现），前端仅坐标折算。</p>
 </div>
 
 <div id="panel">
@@ -448,6 +449,39 @@ function bindInput() {
   bindKeyButton('btn-boot', 0);
   bindKeyButton('btn-user', 1);
   document.getElementById('btn-png').addEventListener('click', exportPng);
+
+  // ---- 工单 63：canvas 指针事件 → 触摸注入 ----
+  // 映射（与真机 CST836U 触摸语义一致，手势判定在 C++ 同源 TouchGestureModel）：
+  //   点击 = tap（KEY 短按）/ 水平拖拽 = 滑动导航（左滑 BOOT·右滑 KEY）/
+  //   按住 ≥550ms = 长按（词牌同源）/ 快速连点 = 双击。
+  // 前端只做「client 坐标 → 400×300 仿真坐标」折算，零手势逻辑（单一事实源）。
+  let touchDown = false;
+  const toSim = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return [Math.round((e.clientX - r.left) * 400 / r.width),
+            Math.round((e.clientY - r.top) * 300 / r.height)];
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    touchDown = true;
+    const p = toSim(e);
+    Module._sim_touch(1, p[0], p[1]);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!touchDown) return;
+    e.preventDefault();
+    const p = toSim(e);
+    Module._sim_touch(1, p[0], p[1]);
+  });
+  const canvasTouchUp = (e) => {
+    if (!touchDown) return;
+    touchDown = false;
+    const p = toSim(e);
+    Module._sim_touch(0, p[0], p[1]);
+  };
+  canvas.addEventListener('pointerup', canvasTouchUp);
+  canvas.addEventListener('pointercancel', canvasTouchUp);
 }
 
 function bindKeyButton(elId, keyId) {

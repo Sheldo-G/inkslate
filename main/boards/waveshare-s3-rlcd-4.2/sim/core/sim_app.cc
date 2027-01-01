@@ -259,6 +259,26 @@ void SimApp::PressUp(rlcd_ui::Key key, uint32_t wall_ms) {
     }
 }
 
+void SimApp::TouchSample(int32_t x, int32_t y, bool down, uint32_t wall_ms) {
+    (void)wall_ms;  // 时间戳以仿真时钟为准（与 PressDown/Step 同源，测试可确定）
+    rlcd_ui::TouchSample s;
+    s.t_ms = sim_ms_;
+    s.x = x;
+    s.y = y;
+    s.down = down;
+    // 分发契约单一实现（ui/framework DispatchTouchEvent）：与真机
+    // ui_host::PostTouchSample / 宿主断言 harness 三端同款零 fork——
+    // tap/按住/连点喂 kUser 同源状态机，滑动收回后语义直发（router PostKey）。
+    rlcd_ui::DispatchTouchEvent(touch_model_.Feed(s), *key_user_, sim_ms_,
+                                [this](rlcd_ui::Key key) {
+        rlcd_ui::KeyEvent ev;
+        ev.key = key;
+        ev.action = rlcd_ui::KeyAction::kShortPress;
+        ev.timestamp_ms = sim_ms_;
+        router_->PostKey(ev);
+    });
+}
+
 void SimApp::DrainQueue() {
     // 逐条排空；执行中允许再入队（本页 OnKey→导航等），同帧处理完
     while (!queue_.empty()) {
@@ -270,6 +290,7 @@ void SimApp::DrainQueue() {
 
 void SimApp::LvglFlushCb(lv_display_t* disp, const lv_area_t* area, uint8_t* color_p) {
     SimApp* self = static_cast<SimApp*>(lv_display_get_user_data(disp));
+    ++self->flush_count_;
     const uint16_t* buffer = reinterpret_cast<const uint16_t*>(color_p);
     for (int y = area->y1; y <= area->y2; ++y) {
         uint8_t* row = &self->framebuffer_[static_cast<size_t>(y) * kWidth + area->x1];

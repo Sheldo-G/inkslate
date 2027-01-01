@@ -7,8 +7,8 @@ InkSlate（墨石板）——xiaozhi-esp32 在 Waveshare ESP32-S3-RLCD-4.2（400
 ## 构建
 
 - ESP-IDF v5.5.6；下文 `<IDF_DIR>` 换成你的安装目录，工具路径 `IDF_TOOLS_PATH=<IDF_DIR>\tools`
-- 板型：`CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y`（附加 `CONFIG_USE_WECHAT_MESSAGE_STYLE=n`、`CONFIG_USE_DEVICE_AEC=y`、`CONFIG_LV_USE_QRCODE=y`，写在 `sdkconfig` 末尾；三项与板级 `config.json` 的 `sdkconfig_append` 保持同步——QR 开关缺失时 webcfg 页二维码整段被编译裁掉，只剩白底框）
-- 一键引导（幂等，已完成步骤自动跳过）：`pwsh -File scripts/setup_build.ps1` —— `sdkconfig` 缺失/target 不对时 `idf.py set-target esp32s3`、上述 4 行板型配置查重后追加 sdkconfig 末尾、`secret_config.h`（gitignored，含天气 API Key/Host、时区、NTP）缺失时从 example 复制
+- 板型：`CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y`（默认板 A；另支持三 choice 同族：`..._4_2B`=Touch-RLCD-4.2B〔ST7305+CST836U 触摸〕/ `..._4_2C`=Touch-RLCD-4.2C〔ST7306+触摸〕——B/C 与 family 共享实现源树零 fork，差异仅 `boards/<变体>/variant_config.h` caps/触摸引脚 + config.json；板矩阵编译 `pwsh -File scripts/build_board_matrix.ps1`）。附加 `CONFIG_USE_WECHAT_MESSAGE_STYLE=n`、`CONFIG_USE_DEVICE_AEC=y`、`CONFIG_LV_USE_QRCODE=y`、`CONFIG_LV_USE_FONT_PLACEHOLDER=y`，写在 `sdkconfig` 末尾；四项与板级 `config.json` 的 `sdkconfig_append` 保持同步——QR 开关缺失时 webcfg 页二维码整段被编译裁掉，只剩白底框；FONT_PLACEHOLDER 缺失时缺字无占位回退；B/C 板另加 `CONFIG_ESP_LCD_TOUCH_MAX_POINTS=2`
+- 一键引导（幂等，已完成步骤自动跳过）：`pwsh -File scripts/setup_build.ps1` —— `sdkconfig` 缺失/target 不对时 `idf.py set-target esp32s3`、上述板型配置查重后追加 sdkconfig 末尾、`secret_config.h`（gitignored，含天气 API Key/Host、时区、NTP）缺失时从 example 复制
 - 编译（pwsh）：
 
 ```powershell
@@ -17,8 +17,8 @@ $env:IDF_TOOLS_PATH='<IDF_DIR>\tools'
 idf.py build *> build.log; $LASTEXITCODE   # 长输出落日志后读尾部
 ```
 
-- 手工兜底（setup_build.ps1 不可用时）：`idf.py set-target esp32s3` → 手工把上述 4 行板型配置追加到 `sdkconfig` 末尾（先查重）→ 复制 `main/boards/waveshare-s3-rlcd-4.2/secret_config.h.example` 为 `secret_config.h`
-- 测试门禁：`pwsh -File scripts/check_all.ps1`（格式审计+宿主+lunar+sim+QR 全量快速套件）；**必须在 clean shell 跑**——IDF `export.ps1` 环境内会因工具链 DLL entry-point 冲突使 host/sim 段误报 `0xC0000139`（非代码回归）；pre-commit 钩子自动跑 `-Fast` 子集（约 30s；重装 `pwsh -File scripts/install_hooks.ps1`，单次跳过 `git commit --no-verify`）
+- 手工兜底（setup_build.ps1 不可用时）：`idf.py set-target esp32s3` → 手工把上述板型配置追加到 `sdkconfig` 末尾（先查重）→ 复制 `main/boards/waveshare-s3-rlcd-4.2/secret_config.h.example` 为 `secret_config.h`
+- 测试门禁：`pwsh -File scripts/check_all.ps1`（格式审计+秘密扫描+宿主+lunar+sim+QR+并发压力 全量快速套件）；已内置环境自愈，任意窗口可跑；`-Strict`：所有被执行段均为必需段，SKIP=退出 1；pre-commit 钩子自动跑 `-Fast -Strict` 子集（约 30s；重装 `pwsh -File scripts/install_hooks.ps1`，单次跳过 `git commit --no-verify`）
 - 外部 API 验收纪律：涉及第三方 API 的改动，验收必须含**真凭据实调项**（占位 Key 通过不算数）
 - 国内网络：工具下载用 `$env:IDF_GITHUB_ASSETS='dl.espressif.cn/github_assets'`，pip 用清华源
 - 烧录：优先 `idf.py -p COMx flash`（默认 DTR/RTS 复位实测可进下载模式）；若报 `Could not open COMx` / 连不上，用兜底脚本 `python scripts/rlcd_flash.py --port COMx`（强制 `--before usb_reset`，地址自动读 `build/flasher_args.json`，分区表改动后加 `--erase-first` 先整片擦除——注意会连 NVS 一起擦掉，WiFi 凭据需重新配网）；烧完停在下载模式（app 不跑、屏不亮）时 PWR 断电重上电

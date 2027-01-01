@@ -74,8 +74,9 @@ check("C. sim/lv_conf.h LV_USE_QRCODE 1",
 
 # ---------- D. main/CMakeLists.txt：qrcodegen 符号重命名守卫 ----------
 cmake = read(os.path.join(REPO_ROOT, "main", "CMakeLists.txt"))
+# 工单 63：守卫条件从单板 choice 扩为 family 判定（三变体同款 QR 开关）
 check("D. qrcodegen 符号重命名守卫存在（CONFIG_LV_USE_QRCODE 门控）",
-      "CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2 AND CONFIG_LV_USE_QRCODE" in cmake
+      "RLCD_BOARD_FAMILY AND CONFIG_LV_USE_QRCODE" in cmake
       and '"${qr_sym}=rlcd_${qr_sym}"' in cmake)
 
 # ---------- E. scripts/setup_build.ps1：一键引导载体与规范源对齐（工单 51/Q-01） ----------

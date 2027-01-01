@@ -2,8 +2,11 @@
 //
 // 与 WASM/SDL 版同一份 SimApp / 阈值管线 / 按键状态机；GDI StretchDIBits 2× 呈现。
 // 键位：→/B = BOOT，←/K = KEY，P = 导出 PNG（exe 工作目录），Esc = 退出。
+// 触摸（工单 63，鼠标映射）：左键点击 = tap（KEY 短按）、水平拖拽 = 滑动导航
+//（左滑 BOOT/右滑 KEY）、按住 ≥550ms = 长按（词牌同源）、快速连点 = 双击。
 // 构建：CMake 检测不到 third_party/SDL2-* 时自动选用本文件。
 #include <windows.h>
+#include <windowsx.h>  // GET_X_LPARAM/GET_Y_LPARAM（工单 63 触摸映射）
 
 #include <cstdio>
 #include <cstring>
@@ -22,6 +25,7 @@ constexpr int kH = rlcd_sim::SimApp::kHeight;
 rlcd_sim::SimApp g_app;
 bool g_boot_held = false;
 bool g_user_held = false;
+bool g_touch_down = false;  // 工单 63：鼠标左键触摸跟踪态
 
 // 8bpp 灰度 DIB 信息头（256 项调色板，恒等灰阶）；行自底向上
 std::vector<uint8_t> g_dib;  // BITMAPINFO + 像素数据（拷贝自帧缓冲，倒序行）
@@ -107,6 +111,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;  // 全量重绘，免闪烁
+        // ---- 工单 63：鼠标 → 触摸注入（点击=tap / 水平拖拽=滑 / 按住=长按 /
+        // 连点=双击；手势判定在同源 TouchGestureModel，本层只做坐标折算）----
+        case WM_LBUTTONDOWN: {
+            SetCapture(hwnd);
+            g_touch_down = true;
+            g_app.TouchSample(GET_X_LPARAM(lp) / kScale, GET_Y_LPARAM(lp) / kScale,
+                              true, WallMs());
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_touch_down) {
+                g_app.TouchSample(GET_X_LPARAM(lp) / kScale, GET_Y_LPARAM(lp) / kScale,
+                                  true, WallMs());
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_touch_down) {
+                g_touch_down = false;
+                ReleaseCapture();
+                g_app.TouchSample(GET_X_LPARAM(lp) / kScale, GET_Y_LPARAM(lp) / kScale,
+                                  false, WallMs());
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (g_touch_down) {  // 捕获丢失（系统级）：合成抬起，防序列悬挂
+                g_touch_down = false;
+                g_app.TouchSample(0, 0, false, WallMs());
+            }
+            return 0;
+        }
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;

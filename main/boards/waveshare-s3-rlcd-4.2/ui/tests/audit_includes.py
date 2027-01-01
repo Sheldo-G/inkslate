@@ -61,6 +61,11 @@ ALLOW_FRAMEWORK_HEADERS = {
     "ui/framework/app_context.h",
     "ui/framework/ui_router.h",
     "ui/framework/key_state_machine.h",
+    # 手势→键语义映射模型（工单 63：设备/模拟器/宿主三端同源纯件）
+    "ui/framework/touch_gesture_model.h",
+    # ST7306 面板纯语义层（工单 64：init 表/窗口常量/1bpp→2bpp 格式适配；
+    # 设备 RlcdDriver C 板分支 + 宿主断言同源，sim 不引用，零硬件依赖）
+    "ui/framework/st7306_panel.h",
     # 按键语义标签单一事实源 + 视觉反馈模型（工单 54，均纯逻辑零硬件依赖）
     "ui/framework/key_semantics.h",
     "ui/framework/key_feedback_model.h",

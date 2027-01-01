@@ -2,6 +2,9 @@
 // WAV 头与守卫阈值的契约唯一实现在 ui/apps/recorder_model.cc（宿主可测）。
 #include "recorder_manager.h"
 
+#include "display/display.h"          // 工单 65：互斥屏示提示（SetChatMessage）
+#include "media_exclusion_policy.h"   // 工单 65：互斥判定纯函数（宿主断言同源）
+
 #include <freertos/idf_additions.h>  // 工单 37/38：xTaskCreatePinnedToCoreWithCaps（PSRAM 任务栈）
 
 #include <esp_heap_caps.h>
@@ -20,6 +23,7 @@
 #include "application.h"
 #include "audio_service.h"
 #include "board.h"
+#include "playback_gain.h"      // 工单 70：回放侧数字补偿增益 + C¹ 软拐点限幅（宿主同源）
 #include "sdcard_manager.h"
 #include "yielding_playback.h"  // 工单 34②：让路谓词/输出门/重采样 RAII/声道转换共享件
 
@@ -180,6 +184,33 @@ bool RecorderManager::startRecording(std::string* message) {
         ESP_LOGW(TAG, "拒绝录音：%s", m);
         return false;
     };
+    // 工单 65：录音/推流产品互斥——推流活跃则先自动停推流 + 屏示提示。
+    // 全入口一致：串口 rec start / UI 按键（recorder_page）/ device_services
+    // 桥（MCP/语音）均收口本函数（互斥单实现位）。StopMusicPlayback 任意
+    // 线程安全（置停止标志 + 轮询等任务退出，阻塞上界同既有先例 ≤3s）；
+    // 白噪音（pomodoro）共存不变零改动。判定 = media_exclusion_policy.h
+    // 纯函数（宿主断言同源，入口矩阵单点定义）。
+    {
+        auto& app_excl = Application::GetInstance();
+        const rlcd_media::MediaExclActivity act{false, app_excl.IsMusicPlaying(), false};
+        if (rlcd_media::MediaExclusionCheck(rlcd_media::kMediaExclStartRecording, act) ==
+            rlcd_media::kMediaExclStopStreamFirst) {
+            ESP_LOGW(TAG, "录音/推流互斥：推流播放中，自动停止推流后启动录音");
+            // fail-safe（工单 65）：停推流限时 5s——弱网下推流收尾可被组件
+            // 阻塞 recv 挂起（真机复测实证）。超时则放弃本次录音启动（拒绝
+            // 文案入 message），**不允许推流×录音共存窗**（内存包络优先 =
+            // 本票根因）；推流僵尸由其收尾迟到自清理。
+            if (!app_excl.StopMusicPlayback(true, 5000)) {
+                return fail("AI 推流停止超时（网络慢），请稍后再试录音");
+            }
+            auto* display_excl = Board::GetInstance().GetDisplay();
+            if (display_excl != nullptr) {
+                display_excl->SetChatMessage(
+                    "system", "录音已开始：AI 推流播放已自动停止（录音与推流不可同时使用）");
+            }
+        }
+    }
+
     // 便宜前置读（锁外，只为尽早给出拒绝文案；权威 busy 判定在启动窗口锁内）
     const int s = lifecycle_.state();
     if (s == RECORDING) return fail("正在录音中");
@@ -665,153 +696,168 @@ void RecorderManager::DiagTask(void* arg) {
 // 与番茄钟白噪音同模式（pomodoro_manager.cc WhiteNoiseTask 先例）：
 // 语音会话让路暂停 + SetExternalPlaybackActive 防省电定时器关输出。
 void RecorderManager::PlaybackTask(void* arg) {
-    std::unique_ptr<std::string> path(static_cast<std::string*>(arg));
-    auto& app = Application::GetInstance();
-    auto& audio_svc = app.GetAudioService();
-    auto* codec = Board::GetInstance().GetAudioCodec();
-    auto* self = &RecorderManager::getInstance();
-
-    // 工单 51（审计 D-04）：回放期持 SD I/O 租约（与重挂载互斥）。任务以
-    // vTaskDeleteWithCaps 结束不回栈，释放点必须显式（fclose 后 reset）。
-    std::unique_ptr<SdcardManager::IoLease> sd_lease =
-        std::make_unique<SdcardManager::IoLease>();
-    if (!sd_lease->ok()) {
-        sd_lease.reset();
-        {
-            // 工单 62 / 审计 D-03：状态提交 + 句柄归还同锁（进度成员同临界区清理）
-            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
-            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
-            self->play_index_.store(-1);
-        }
-        self->setMessage("SD 卡重挂载进行中，请稍后再播");
-        vTaskDeleteWithCaps(nullptr);
-        return;
-    }
-
-    FILE* fp = std::fopen(path->c_str(), "rb");
-    if (fp == nullptr) {
-        sd_lease.reset();
-        {
-            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
-            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
-            self->play_index_.store(-1);
-        }
-        self->setMessage(std::string("打开文件失败：") + *path);
-        vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
-        return;
-    }
-    char head[RecorderModel::kWavHeaderSize];
-    const auto info = (std::fread(head, 1, sizeof(head), fp) == sizeof(head))
-                          ? RecorderModel::ParseWavHeader(head, sizeof(head))
-                          : RecorderModel::WavHeaderInfo{};
-    if (!info.valid || info.bits_per_sample != 16 || info.channels < 1 || info.channels > 2) {
-        std::fclose(fp);
-        sd_lease.reset();  // 工单 51：文件关闭即还租约
-        {
-            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
-            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
-            self->play_index_.store(-1);
-        }
-        self->setMessage("文件格式不支持（需 16bit PCM WAV）");
-        vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
-        return;
-    }
-
-    // 工单 34②：重采样器 RAII（任务级一次 open，原"创建失败降级直出"语义保留）
-    rlcd_media::PcmRateConverter rate_cvt;
-    if (static_cast<int>(info.sample_rate) != codec->output_sample_rate()) {
-        // channel = codec 输出声道数：重采样发生在声道转换之后（pomodoro 白噪音同款顺序）
-        if (!rate_cvt.Ensure(static_cast<int>(info.sample_rate), codec->output_sample_rate(),
-                             codec->output_channels())) {
-            // 降级：不重采样直接输出（音调偏差好过无声）
-            ESP_LOGW(TAG, "重采样器创建失败，按原采样率输出");
-        }
-    }
-
-    // 工单 34②：让路输出门（原 output_enabled_here 标志；Acquire = 原任务开头
-    // SetActive(true) + 未开则开 + 置位 true 的逐调用等价体）
-    // 工单 62 / 审计 D-02：持有位改共享输出租约（三站点同一注册表，最后释放
-    // 者才停 codec + 清 external——回放结束不踩白噪音/音乐活跃源）
-    rlcd_media::PlaybackOutputGate gate(rlcd_media::SharedOutputLease(audio_svc, *codec));
-    gate.Acquire();
-
-    constexpr size_t kSamplesPerRead = 1600;  // 100ms @16kHz
-    std::vector<int16_t> pcm(kSamplesPerRead * info.channels);
-    uint32_t remaining = info.data_size;
-
-    while (!self->play_stop_.load() && remaining > 0) {
-        // 语音会话让路（pomodoro 白噪音互斥策略同款）：让出 I2S 输出，轮询等待
-        //（工单 34②：谓词收敛 rlcd_media::InVoiceSession，判定集合逐字一致）
-        const DeviceState ds = app.GetDeviceState();
-        const bool in_voice = rlcd_media::InVoiceSession(ds);
-        if (in_voice) {
-            gate.Release();
-            vTaskDelay(pdMS_TO_TICKS(120));
-            continue;
-        }
-        gate.AcquireIfOff();
-
-        const size_t want_samples = std::min<size_t>(
-            kSamplesPerRead * info.channels,
-            (remaining / sizeof(int16_t)) / info.channels * info.channels);
-        const size_t got = std::fread(pcm.data(), sizeof(int16_t), want_samples, fp);
-        if (got == 0) {
-            break;  // EOF/读错
-        }
-        remaining -= static_cast<uint32_t>(got * sizeof(int16_t));
-        self->play_pos_ms_.store(
-            self->play_pos_ms_.load() +
-            static_cast<uint32_t>(got / info.channels * 1000 / info.sample_rate));
-
-        std::vector<int16_t> out(pcm.begin(), pcm.begin() + got);
-        // 声道转换（文件 mono → codec stereo 时复制；stereo → mono 时混音）
-        //（工单 34②：模板共享件；本站 std::vector 内部 RAM 分配模式为 33 既成
-        // 基线，保持不变——每块新建向量的原分配行为逐字保留）
-        const int codec_channels = codec->output_channels();
-        if (static_cast<int>(info.channels) == 2 && codec_channels == 1) {
-            std::vector<int16_t> mono;
-            rlcd_media::StereoToMono(out, mono);
-            out = std::move(mono);
-        } else if (static_cast<int>(info.channels) == 1 && codec_channels == 2) {
-            std::vector<int16_t> stereo;
-            rlcd_media::MonoToStereo(out, stereo);
-            out = std::move(stereo);
-        }
-        // 重采样到 codec 输出率（16k → 24k；工单 34②：PcmRateConverter，
-        // 缓冲仍每块新建 std::vector——原分配模式不变）
-        if (rate_cvt.ready() && !out.empty()) {
-            const uint32_t in_samples = static_cast<uint32_t>(out.size() / codec_channels);
-            const uint32_t max_out = rate_cvt.MaxOutSamples(in_samples);
-            std::vector<int16_t> resampled(static_cast<size_t>(max_out) * codec_channels);
-            const uint32_t actual =
-                rate_cvt.Process(out.data(), in_samples, resampled.data(), max_out);
-            resampled.resize(static_cast<size_t>(actual) * codec_channels);
-            out = std::move(resampled);
-        }
-        if (!out.empty()) {
-            codec->OutputData(out);
-        }
-    }
-
-    std::fclose(fp);
-    sd_lease.reset();  // 工单 51：文件关闭即还租约
-    rate_cvt.Close();  // 显式关闭（vTaskDeleteWithCaps 不返回，析构不会执行）
-    gate.ReleaseForced();  // 形态 F：租约归还（最后释放者停 codec + 清 external）
-    const bool stopped = self->play_stop_.load();
+    // v1.5 缺陷 #5：vTaskDeleteWithCaps(nullptr) 不返栈，必须先用内层作用域析构
+    // path / pcm / out / resampled / rate_cvt / sd_lease，消除每次回放泄漏 3.2KB+。
     {
-        // 工单 62 / 审计 D-03：IDLE 提交 + 进度清零 + 句柄归还同锁（旧实现
-        // 先暴露 IDLE、尾段才清 play_task_——窗口内重入 playRecording 会被
-        // 迟到清句柄干扰，stopPlayback 等待即刻穿透）
-        std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
-        self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
-        self->play_index_.store(-1);
-        self->play_total_ms_.store(0);
-        self->play_pos_ms_.store(0);
+        std::unique_ptr<std::string> path(static_cast<std::string*>(arg));
+        auto& app = Application::GetInstance();
+        auto& audio_svc = app.GetAudioService();
+        auto* codec = Board::GetInstance().GetAudioCodec();
+        auto* self = &RecorderManager::getInstance();
+
+        // 工单 51（审计 D-04）：回放期持 SD I/O 租约（与重挂载互斥）。
+        std::unique_ptr<SdcardManager::IoLease> sd_lease =
+            std::make_unique<SdcardManager::IoLease>();
+        if (!sd_lease->ok()) {
+            sd_lease.reset();
+            {
+                // 工单 62 / 审计 D-03：状态提交 + 句柄归还同锁（进度成员同临界区清理）
+                std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+                self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+                self->play_index_.store(-1);
+            }
+            self->setMessage("SD 卡重挂载进行中，请稍后再播");
+            goto exit_task;
+        }
+
+        FILE* fp = std::fopen(path->c_str(), "rb");
+        if (fp == nullptr) {
+            sd_lease.reset();
+            {
+                std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+                self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+                self->play_index_.store(-1);
+            }
+            self->setMessage(std::string("打开文件失败：") + *path);
+            goto exit_task;
+        }
+        char head[RecorderModel::kWavHeaderSize];
+        const auto info = (std::fread(head, 1, sizeof(head), fp) == sizeof(head))
+                              ? RecorderModel::ParseWavHeader(head, sizeof(head))
+                              : RecorderModel::WavHeaderInfo{};
+        if (!info.valid || info.bits_per_sample != 16 || info.channels < 1 || info.channels > 2) {
+            std::fclose(fp);
+            sd_lease.reset();  // 工单 51：文件关闭即还租约
+            {
+                std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+                self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+                self->play_index_.store(-1);
+            }
+            self->setMessage("文件格式不支持（需 16bit PCM WAV）");
+            goto exit_task;
+        }
+
+        // 工单 34②：重采样器 RAII（任务级一次 open，原"创建失败降级直出"语义保留）
+        rlcd_media::PcmRateConverter rate_cvt;
+        if (static_cast<int>(info.sample_rate) != codec->output_sample_rate()) {
+            // channel = codec 输出声道数：重采样发生在声道转换之后（pomodoro 白噪音同款顺序）
+            if (!rate_cvt.Ensure(static_cast<int>(info.sample_rate), codec->output_sample_rate(),
+                                 codec->output_channels())) {
+                // 降级：不重采样直接输出（音调偏差好过无声）
+                ESP_LOGW(TAG, "重采样器创建失败，按原采样率输出");
+            }
+        }
+
+        // 工单 34②：让路输出门（原 output_enabled_here 标志；Acquire = 原任务开头
+        // SetActive(true) + 未开则开 + 置位 true 的逐调用等价体）
+        // 工单 62 / 审计 D-02：持有位改共享输出租约（三站点同一注册表，最后释放
+        // 者才停 codec + 清 external——回放结束不踩白噪音/音乐活跃源）
+        rlcd_media::PlaybackOutputGate gate(rlcd_media::SharedOutputLease(audio_svc, *codec));
+        gate.Acquire();
+
+        constexpr size_t kSamplesPerRead = 1600;  // 100ms @16kHz
+        std::vector<int16_t> pcm(kSamplesPerRead * info.channels);
+        std::vector<int16_t> out;
+        std::vector<int16_t> ch_buf;
+        std::vector<int16_t> resampled;
+        uint32_t remaining = info.data_size;
+
+        while (!self->play_stop_.load() && remaining > 0) {
+            // 语音会话让路（pomodoro 白噪音互斥策略同款）：让出 I2S 输出，轮询等待
+            //（工单 34②：谓词收敛 rlcd_media::InVoiceSession，判定集合逐字一致）
+            const DeviceState ds = app.GetDeviceState();
+            const bool in_voice = rlcd_media::InVoiceSession(ds);
+            if (in_voice) {
+                gate.Release();
+                vTaskDelay(pdMS_TO_TICKS(120));
+                continue;
+            }
+            gate.AcquireIfOff();
+
+            const size_t want_samples = std::min<size_t>(
+                kSamplesPerRead * info.channels,
+                (remaining / sizeof(int16_t)) / info.channels * info.channels);
+            const size_t got = std::fread(pcm.data(), sizeof(int16_t), want_samples, fp);
+            if (got == 0) {
+                break;  // EOF/读错
+            }
+            remaining -= static_cast<uint32_t>(got * sizeof(int16_t));
+            self->play_pos_ms_.store(
+                self->play_pos_ms_.load() +
+                static_cast<uint32_t>(got / info.channels * 1000 / info.sample_rate));
+
+            out.assign(pcm.begin(), pcm.begin() + got);
+            // 工单 70 + v1.5 缺陷 #3：回放侧纯软件数字增益（12.0x / +21.58 dB）+ C¹ 软拐点限幅；
+            // 落在声道转换与重采样之前（ceiling=30500 预留重采样滤波器防过冲余量），
+            // ES7210 硬件 mic PGA 与 SD 卡原始 WAV 保持原样不动。
+            rlcd_media::ApplyPlaybackGain(out.data(), out.size());
+            // 声道转换（文件 mono → codec stereo 时复制；stereo → mono 时混音）
+            const int codec_channels = codec->output_channels();
+            if (static_cast<int>(info.channels) == 2 && codec_channels == 1) {
+                rlcd_media::StereoToMono(out, ch_buf);
+                out.swap(ch_buf);
+            } else if (static_cast<int>(info.channels) == 1 && codec_channels == 2) {
+                rlcd_media::MonoToStereo(out, ch_buf);
+                out.swap(ch_buf);
+            }
+            // 重采样到 codec 输出率（16k → 24k；v1.5 缺陷 #5：EOF 残帧先零填充到
+            // kSamplesPerRead 满块再重采样，随后按比例裁回真实长度，既彻底规避
+            // esp_audio_effects v1.2.1 缩块越界，又保持尾段滤波器连续无咔哒声）。
+            if (rate_cvt.ready() && !out.empty()) {
+                const uint32_t valid_frames =
+                    static_cast<uint32_t>(out.size() / static_cast<size_t>(codec_channels));
+                uint32_t padded_frames = valid_frames;
+                if (valid_frames < kSamplesPerRead) {
+                    padded_frames = static_cast<uint32_t>(kSamplesPerRead);
+                    out.resize(static_cast<size_t>(padded_frames) *
+                               static_cast<size_t>(codec_channels),
+                               0);
+                }
+                const uint32_t max_out = rate_cvt.MaxOutSamples(padded_frames);
+                resampled.resize(static_cast<size_t>(max_out) *
+                                 static_cast<size_t>(codec_channels));
+                const uint32_t actual =
+                    rate_cvt.Process(out.data(), padded_frames, resampled.data(), max_out);
+                const uint32_t trimmed = rlcd_media::TrimPaddedResampleOutput(
+                    actual, valid_frames, padded_frames);
+                resampled.resize(static_cast<size_t>(trimmed) *
+                                 static_cast<size_t>(codec_channels));
+                out.swap(resampled);
+            }
+            if (!out.empty()) {
+                codec->OutputData(out);
+            }
+        }
+
+        std::fclose(fp);
+        sd_lease.reset();      // 工单 51：文件关闭即还租约
+        rate_cvt.Close();      // 显式关闭
+        gate.ReleaseForced();  // 形态 F：租约归还（最后释放者停 codec + 清 external）
+        const bool stopped = self->play_stop_.load();
+        {
+            // 工单 62 / 审计 D-03：IDLE 提交 + 进度清零 + 句柄归还同锁
+            std::unique_lock<std::mutex> lk = self->lifecycle_.Lock();
+            self->lifecycle_.FinalizeLocked(lk, xTaskGetCurrentTaskHandle());
+            self->play_index_.store(-1);
+            self->play_total_ms_.store(0);
+            self->play_pos_ms_.store(0);
+        }
+        self->setMessage(stopped ? "已停止播放" : "播放结束");
+        // 工单 37 取证（常设）：栈余量 = uxTaskGetStackHighWaterMark（历史最小剩余
+        // 字节），回放路径栈需求的实测观测点。
+        ESP_LOGI(TAG, "播放任务退出（stopped=%d 栈余量=%uB）", static_cast<int>(stopped),
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     }
-    self->setMessage(stopped ? "已停止播放" : "播放结束");
-    // 工单 37 取证（常设）：栈余量 = uxTaskGetStackHighWaterMark（历史最小剩余
-    // 字节），回放路径栈需求的实测观测点。
-    ESP_LOGI(TAG, "播放任务退出（stopped=%d 栈余量=%uB）", static_cast<int>(stopped),
-             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+exit_task:
     vTaskDeleteWithCaps(nullptr);  // 工单 37/38：PSRAM 栈任务配对删除
 }

@@ -1199,4 +1199,61 @@ bool ParseCityLookup(const std::string& json, double* out_lat, double* out_lon,
     return true;
 }
 
+std::string FormatWeatherForAi(const std::string& configured_city,
+                               const WeatherNow& now,
+                               const std::vector<WeatherForecastDay>& forecast) {
+    const std::string city =
+        TrimSpaces(configured_city).empty() ? std::string(kWeatherDefaultCity)
+                                            : TrimSpaces(configured_city);
+    if (!now.valid) {
+        return "设备配置城市：" + city + "；暂无本地天气缓存（请按" + city +
+               "查询或等待后台刷新）";
+    }
+    const std::string cached_city = TrimSpaces(now.city);
+    if (!cached_city.empty() && cached_city != city) {
+        return "设备配置城市已更新为：" + city + "；本地缓存仍为旧城市（" + cached_city +
+               "），正在后台刷新，请按" + city + "播报或查询";
+    }
+    char buf[192];
+    std::string out = "设备配置城市：" + city + "，当前实况：" +
+                      (now.text.empty() ? std::string("未知") : now.text);
+    if (!std::isnan(now.temp_c)) {
+        std::snprintf(buf, sizeof(buf), " %d°C", static_cast<int>(std::lroundf(now.temp_c)));
+        out += buf;
+    }
+    if (!std::isnan(now.feels_like_c)) {
+        std::snprintf(buf, sizeof(buf), "（体感 %d°C）",
+                      static_cast<int>(std::lroundf(now.feels_like_c)));
+        out += buf;
+    }
+    if (now.humidity_percent >= 0) {
+        std::snprintf(buf, sizeof(buf), "，湿度 %d%%", now.humidity_percent);
+        out += buf;
+    }
+    const std::string wind = FormatWeatherWind(now.wind_dir, now.wind_speed_kmh);
+    if (!wind.empty() && wind != "--") {
+        out += "，" + wind;
+    }
+    if (now.uv_index >= 0) {
+        std::snprintf(buf, sizeof(buf), "，紫外线指数 %d", now.uv_index);
+        out += buf;
+    }
+    if (!forecast.empty()) {
+        const WeatherForecastDay& today = forecast.front();
+        if (!std::isnan(today.temp_min_c) && !std::isnan(today.temp_max_c)) {
+            std::snprintf(buf, sizeof(buf), "，今日气温 %d°C~%d°C",
+                          static_cast<int>(std::lroundf(today.temp_min_c)),
+                          static_cast<int>(std::lroundf(today.temp_max_c)));
+            out += buf;
+        }
+        if (!today.text_day.empty()) {
+            out += "（白天" + today.text_day + "）";
+        }
+    }
+    if (!now.update_time.empty()) {
+        out += "，更新时间 " + now.update_time;
+    }
+    return out;
+}
+
 }  // namespace rlcd_ui

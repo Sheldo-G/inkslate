@@ -15,6 +15,7 @@
 
 #include <cstdio>
 
+#include "ui/apps/label_util.h"
 #include "ui/framework/key_semantics.h"
 
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
@@ -193,7 +194,7 @@ void ListDemoPage::RefreshList() {
 
     char buf[96];
     std::snprintf(buf, sizeof(buf), "列表演示 · %u 项", static_cast<unsigned>(items_.size()));
-    lv_label_set_text(title_label_, buf);
+    SetLabelTextIfChanged(title_label_, buf);
 
     const bool blink_on = rhythm_.BlinkVisible(now);
     for (int i = 0; i < kMaxRows; ++i) {
@@ -202,27 +203,25 @@ void ListDemoPage::RefreshList() {
             continue;
         }
         if (i >= static_cast<int>(items_.size())) {
-            lv_label_set_text(label, "");
-            lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
+            SetLabelTextIfChanged(label, "");
+            SetRowInverted(label, false);
             continue;
         }
         const bool sel = (i == selected_);
         std::snprintf(buf, sizeof(buf), "%s %s", sel ? ">" : " ", items_[i].c_str());
-        lv_label_set_text(label, buf);
-        // 选中行反白；待删态随闪烁相位在"反白/正常"间交替（1-bit 屏上即行闪烁）
+        SetLabelTextIfChanged(label, buf);
+        // 选中行反白；待删态随闪烁相位在"反白/正常"间交替（工单 69：同值短路）
         const bool invert = sel && (!rhythm_.pending() || blink_on);
-        lv_obj_set_style_bg_opa(label, invert ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_color(label, lv_color_white(), 0);
-        lv_obj_set_style_text_color(label, invert ? lv_color_black() : lv_color_white(), 0);
+        SetRowInverted(label, invert);
     }
 
     if (rhythm_.pending()) {
         // 47 R2 B4 审视：修剪孤行换行（旧串 384px 顶满容器宽，"消"落第二行）
-        lv_label_set_text(status_label_, "待删：再长按KEY=确认 BOOT=取消 4s自动取消");
+        SetLabelTextIfChanged(status_label_, "待删：再长按KEY=确认 BOOT=取消 4s自动取消");
     } else if (items_.empty()) {
-        lv_label_set_text(status_label_, "列表已空");
+        SetLabelTextIfChanged(status_label_, "列表已空");
     } else {
-        lv_label_set_text(status_label_, " ");
+        SetLabelTextIfChanged(status_label_, " ");
     }
 }
 

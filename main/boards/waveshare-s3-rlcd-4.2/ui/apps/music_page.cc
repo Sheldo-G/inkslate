@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ui/apps/label_util.h"
+
 LV_FONT_DECLARE(alibaba_puhui_48);
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 R2：全局 Unifont
 
@@ -492,7 +494,7 @@ void MusicPage::RefreshList() {
         const int idx = window_start_ + i;
         if (empty || idx >= count) {
             SetLabelIfChanged(label, "");
-            lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
+            SetRowInverted(label, false);
             continue;
         }
         const bool is_sel = (idx == sel);
@@ -502,11 +504,9 @@ void MusicPage::RefreshList() {
                       is_playing ? "♪" : " ",
                       MusicModel::DisplayName(tracks_[idx]).c_str());
         SetLabelIfChanged(label, buf);
-        // 选中行反白；待删态随闪烁相位在"反白/正常"间交替（listdemo 同款视觉）
+        // 选中行反白；待删态随闪烁相位在"反白/正常"间交替（工单 69：同值短路）
         const bool invert = is_sel && (!rhythm_.pending() || blink_on);
-        lv_obj_set_style_bg_opa(label, invert ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_color(label, lv_color_white(), 0);
-        lv_obj_set_style_text_color(label, invert ? lv_color_black() : lv_color_white(), 0);
+        SetRowInverted(label, invert);
     }
 
     // 空态引导三行（无卡降级：spec 用户故事 30 的"没有卡也不崩"呈现面）
@@ -601,27 +601,9 @@ void MusicPage::RefreshStream() {
 }
 
 void MusicPage::SetViewVisible(View view) {
-    if (list_view_ != nullptr) {
-        if (view == View::kList) {
-            lv_obj_remove_flag(list_view_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(list_view_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    if (local_view_ != nullptr) {
-        if (view == View::kLocal) {
-            lv_obj_remove_flag(local_view_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(local_view_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    if (stream_view_ != nullptr) {
-        if (view == View::kStream) {
-            lv_obj_remove_flag(stream_view_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(stream_view_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
+    SetObjVisibleIfChanged(list_view_, view == View::kList);
+    SetObjVisibleIfChanged(local_view_, view == View::kLocal);
+    SetObjVisibleIfChanged(stream_view_, view == View::kStream);
 }
 
 void MusicPage::SetLabelIfChanged(lv_obj_t* label, const char* text) {

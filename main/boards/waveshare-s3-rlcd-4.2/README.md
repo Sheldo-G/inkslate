@@ -26,6 +26,38 @@
 
 ---
 
+## 硬件矩阵（多板变体，工单 63）
+
+三变体同族：共享本目录全部实现源（板级 .cc + managers/ + ui/ **零 fork**），
+差异仅 `boards/<变体>/variant_config.h`（caps + 触摸引脚）与 `config.json`；
+构建经 `Kconfig BOARD_TYPE` 三 choice 分发（`scripts/build_board_matrix.ps1`
+三板矩阵编译，release 流水线段）。
+
+| 板型（Kconfig choice） | Waveshare 品名 | 显示 | 触摸 | caps | 验证口径 |
+|---|---|---|---|---|---|
+| `..._4_2`（默认板） | ESP32-S3-RLCD-4.2 | ST7305 400×300 1-bit | 无 | `touch=false, panel_st7306=false` | **真机已验**（COMx 全流程历轮） |
+| `..._4_2b` | ESP32-S3-Touch-RLCD-4.2B | ST7305 同款 | **CST836U**（I2C0 SDA13/SCL14 与 codec 同总线，地址 0x15，**无 RST/INT = 纯轮询**，BSP 核定） | `touch=true, panel_st7306=false` | **组合验证**（票面裁决披露）：屏 = A 板已验同款；触摸 = C 板同芯片已验；引脚 = BSP 逐引脚全同核定。B 物理板采购留用户可选 |
+| `..._4_2c` | ESP32-S3-Touch-RLCD-4.2C | **ST7306**（红显像素，v1 单色映射不用红） | CST836U（同 B） | `touch=true, panel_st7306=true` | **真机已验**：ST7306 驱动接线完整 + CST836U 触摸，C 板真机全流程（显示/按键/触摸/语音/录音/天气/网络）验证全绿 |
+
+**触摸交互（B/C 板；手势→键语义映射 = `ui/framework/touch_gesture_model.h`
+单一事实源，模拟器鼠标/宿主断言三端同源）**：
+
+| 手势 | 键语义 | 说明 |
+|---|---|---|
+| tap（点击） | KEY 短按 | 松手判定 + 400ms 双击窗（与实体键全同形） |
+| 按住 ≥550ms | KEY 长按 | 词牌同源触发（同一 KeyStateMachine 阈值 Tick） |
+| 快速连点 | KEY 双击 | 第二击按下即发（状态机既有双击语义） |
+| 左滑（横向 ≥40px，≤500ms，\|dx\|≥2\|dy\|） | BOOT 短按（下一项/前进） | **语义直发**：不经状态机 → 连续滑动永不并入 BOOT 双击（无误触 AI 对话）、不产生长按 |
+| 右滑 | KEY 短按（上一项/后退） | 同款直发 |
+| 竖滑 / 慢拖（>500ms） / 第二触点 | 不映射（v1） | 竖滑回退 tap 语义；慢拖归 hold（长按优先，500<550 无重叠窗）；单指模型 |
+
+误触裁决（矩阵断言钉死，test_framework §32）：tap 后 400ms 窗内起滑 = 第二击
+成立**双击**、滑动语义放弃（不叠加双语义）；待删节奏中滑动 = 原始 down/rel
+不影响节奏 + BOOT 短按直发按"取消待删"既有语义响应；长按触发后移动不再
+识别滑动。实体按键路径零变化（t54 全量回归 ±0）。
+
+---
+
 ## UI 架构总览
 
 ```
@@ -322,6 +354,21 @@ EnableInput 补写 30dB）。工单 14 拆除 legacy 天气站再回收常驻对
 | MQTT 失败路径 | 零泄漏螺旋签名 | t24_leak_check 裁决 | t24_leak_check 裁决（工单 18 复跑） | GREEN（t26_soak 12 轮 C 项：零复位零坏签名，B 项零向下漂移） |
 | AEC 自触发 | voicetrig 后零自身 TTS 复述 | GREEN（无 RED 签名） | GREEN（sweepC/D 会话零自触发） | GREEN（w1_session1：STT/TTS 语义正常，工单 27 修复不回退） |
 
+> **工单 65 基线重定（2026-12-28）**：
+> v1.4.3（55 激活守护 worker 引入）起健康路径 boot 水位新基线 = **boot min 28316 /
+> fetch 谷 22364**（发货配置全历史实测下界固定记录；boot 间噪声 ±2K，M0 复测
+> 30196/22860 同带）。差分归因：M1（关 55 守护）与 M3（双关）均**逐字节回归旧
+> 基线 33468/26296 → 55 守护 worker（栈 8192+TCB+EventGroup，谷窗交叠位移
+> 3272/3436B）= 唯一偏移源，归因闭合零残差**；M2（关 62 桥）Δ 在噪声带 ≈0
+> （62 seams 全 magic static 惰性构造，boot 期零堆分配——调查预测被实测证实）。
+> **谷余量监控口径**：22364 − 20480 安全线 = **1884B（~1.9K，偏薄）**——设备轮
+> checklist 固定记录 boot min/谷两数；谷 < 21504（20480+1K）即触发优化评审。
+> **另册豁免（工单 66 定案 2026-12-29，用户裁决纯监控）**：推流启动 TLS 握手窗
+> 秒级瞬态（健康网每次必现：单源 min 9412 / 白噪音叠加 880；自愈零事故史，结构性
+> 安全论证+65 fail-safe 全兜底）**另册记录、不适用 <21504 评审触发**；设备轮
+> checklist 以"握手窗瞬态"列单独记 transient min。
+> 三源同场互斥（录音×推流，发现 2 处置）见 managers/media_exclusion_policy.h。
+
 > **工单 33 forensic 结论（2026-12-12，取代工单 18 水位注记）**：平台期下移主因 =
 > **固件结构性常驻增长，非环境**。当日受控 A/B：RSSI -39 与 -85 两态空闲平台期同为
 > 20.7-20.8K（环境假设对平台期排除；弱 RF 只加深瞬态谷点：-85 日 boot min 632B vs
@@ -364,9 +411,9 @@ assets 烧录偏移由分区表自动解析（`esptool_py_flash_to_partition`）
 $env:IDF_TOOLS_PATH='<IDF_DIR>\tools'
 . '<IDF_DIR>\esp-idf\export.ps1'
 idf.py build
-idf.py -p COM10 flash          # 失败时兜底: python scripts/rlcd_flash.py --port COM10
+idf.py -p COMx flash          # 失败时兜底: python scripts/rlcd_flash.py --port COMx
 # 串口验证（勿用 idf.py monitor，交互式不退出）:
-python scripts/rlcd_serial_capture.py --port COM10 --seconds 45 --out boot.log --reset-first
+python scripts/rlcd_serial_capture.py --port COMx --seconds 45 --out boot.log --reset-first
 ```
 
 首次编译前：`secret_config.h.example` 复制为 `secret_config.h`（和风 Key/Host、时区、NTP）。

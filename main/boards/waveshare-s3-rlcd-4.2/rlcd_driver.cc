@@ -8,6 +8,13 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+// 工单 64（C 板 ST7306）：面板纯语义层（init 表/窗口常量/1bpp→2bpp 格式
+// 适配）——设备与宿主断言同源单一实现；许可/参照注记见该头文件头注释
+// （MIT, Copyright (c) 2026 Waveshare；存档 evidence/t64/round1/license/）。
+#include "ui/framework/st7306_panel.h"
+#endif
+
 static const char *TAG = "RlcdDriver";
 
 // ===== 构造 / 析构 =====
@@ -74,11 +81,21 @@ RlcdDriver::RlcdDriver(spi_display_config_t spiconfig, int width, int height,
     PixelBitLUT   = (uint8_t (*)[300])heap_caps_malloc(transfer * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
     assert(PixelIndexLUT);
     assert(PixelBitLUT);
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板 ST7306）：1bpp 中间层改行主序布局（st7306_panel 唯一
+    // 权威定义，RLCD_SetPixel/ColorClear 语义不变）+ 分配原生 2bpp 转换
+    // 缓冲（30000B PSRAM；内部 RAM 零增量，flush 仍走工单 26 bounce 分块）。
+    NativeLen = transfer >> 2;
+    NativeBuffer = (uint8_t *)heap_caps_malloc(NativeLen, MALLOC_CAP_SPIRAM);
+    assert(NativeBuffer);
+    InitRowMajorLUT();
+#else
     if (width_ == 400) {
         InitLandscapeLUT();
     } else {
         InitPortraitLUT();
     }
+#endif
 
     ESP_LOGI(TAG, "RLCD 硬件驱动初始化完成 (%dx%d)", width_, height_);
 }
@@ -87,6 +104,9 @@ RlcdDriver::~RlcdDriver() {
     if (DispBuffer) heap_caps_free(DispBuffer);
     if (PixelIndexLUT) heap_caps_free(PixelIndexLUT);
     if (PixelBitLUT) heap_caps_free(PixelBitLUT);
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    if (NativeBuffer) heap_caps_free(NativeBuffer);
+#endif
     if (TxBounce) heap_caps_free(TxBounce);
     if (TxDoneSem) vSemaphoreDelete(TxDoneSem);
 }
@@ -125,6 +145,34 @@ void RlcdDriver::InitLandscapeLUT() {
         }
     }
 }
+
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+// 工单 64（C 板 ST7306）：行主序 MSB-first 1bpp 中间层 LUT。
+// 布局唯一权威 = ui/framework/st7306_panel.h RowMajor1bppSlot（constexpr
+// 纯函数，宿主断言同源）——设备 LUT 只是它的展开缓存，漂移结构性不可能
+// （63 caps 单点纪律同款）。
+void RlcdDriver::InitRowMajorLUT() {
+    for (uint16_t y = 0; y < height_; y++) {
+        for (uint16_t x = 0; x < width_; x++) {
+            const rlcd_ui::st7306::Slot1bpp slot =
+                rlcd_ui::st7306::RowMajor1bppSlot(x, y, width_);
+            PixelIndexLUT[x][y] = (uint16_t)slot.index;
+            PixelBitLUT  [x][y] = slot.mask;
+        }
+    }
+}
+
+// 单事务 cmd+params 发送（sample esp_lcd_st7306 对 init/窗口命令的
+// esp_lcd_panel_io_tx_param(io, cmd, data, len) 同形态）。与既有
+// RLCD_SendCommand/RLCD_SendData 的分离事务风格并存：C 板为未实测
+// 硬件，命令帧形态从参照实现（降险）；失败处理走同一 LogSendFailure。
+void RlcdDriver::SendCmdParams(uint8_t cmd, const uint8_t *data, size_t len) {
+    esp_err_t ret = esp_lcd_panel_io_tx_param(io_handle_, cmd, data, len);
+    if (ret != ESP_OK) {
+        LogSendFailure("tx_param(params)", ret);
+    }
+}
+#endif
 
 // ===== 硬件控制 =====
 
@@ -233,6 +281,22 @@ void RlcdDriver::RLCD_ColorClear(uint8_t color) {
 void RlcdDriver::RLCD_Init() {
     RLCD_Reset();
 
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板 ST7306）：init 序列 = sample esp_lcd_st7306 默认表
+    // 逐条转写（28 条，OSPTEK HPM：B2=12、MADCTL=48、inversion OFF、
+    // sleep-out 后 120ms、尾条 BB=4F）——表体与许可/参照注记在
+    // ui/framework/st7306_panel.h（宿主断言钉死表内容/顺序/延时/窗口
+    // 常量自洽）。与 ST7305 序列的寄存器级差异对照落档验收页 §驱动。
+    // 复位沿极性/时序保留本驱动现行（50/20/50ms 低脉冲；覆盖 sample
+    // 10/10/10ms 有余量，A 板 ST7305 真机实证形态）。
+    for (size_t i = 0; i < rlcd_ui::st7306::kInitCmdCount; i++) {
+        const rlcd_ui::st7306::InitCmd &c = rlcd_ui::st7306::kInitCmds[i];
+        SendCmdParams(c.cmd, c.data, c.len);
+        if (c.delay_ms != 0) {
+            vTaskDelay(pdMS_TO_TICKS(c.delay_ms));
+        }
+    }
+#else
     RLCD_SendCommand(0xD6); RLCD_SendData(0x17); RLCD_SendData(0x02);
     RLCD_SendCommand(0xD1); RLCD_SendData(0x01);
     RLCD_SendCommand(0xC0); RLCD_SendData(0x11); RLCD_SendData(0x04);
@@ -262,6 +326,7 @@ void RlcdDriver::RLCD_Init() {
     RLCD_SendCommand(0xD0); RLCD_SendData(0xFF);
     RLCD_SendCommand(0x38);
     RLCD_SendCommand(0x29);
+#endif
     RLCD_ColorClear(ColorWhite);
 }
 
@@ -276,6 +341,23 @@ void RlcdDriver::RLCD_SetPixel(uint16_t x, uint16_t y, uint8_t color) {
 }
 
 void RlcdDriver::RLCD_Display() {
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板 ST7306）：整帧窗口语义——sample draw_bitmap 显式仅
+    // 接受整帧窗口（"only full-frame draw is supported"）。与本仓 flush
+    // 纪律（工单 05 帧批处理：LVGL 脏区像素只累积进 1bpp 中间层、帧末
+    // flush_is_last 一次整屏推送）天然吻合：分钟跳字单脏区 → 末帧推送
+    // 1 次语义不变（真机 flush 计数基线复验 = C 板到货轮，票面 §2）。
+    // 链路：整帧转换（纯函数 st7306::ConvertMono1bpp）→ 满幅 CASET/
+    // RASET（单事务，sample 同形态）→ RAMWR 经工单 26 bounce 分块发送
+    // （30000B = 8×3750B；cmd 分离 + tx_color(-1) 分块 = A 板实证形态）。
+    rlcd_ui::st7306::ConvertMono1bpp(DispBuffer, NativeBuffer, width_, height_);
+    const uint8_t caset[2] = {rlcd_ui::st7306::kColStart, rlcd_ui::st7306::kColEnd};
+    const uint8_t raset[2] = {rlcd_ui::st7306::kRowStart, rlcd_ui::st7306::kRowEnd};
+    SendCmdParams(0x2A, caset, sizeof(caset));
+    SendCmdParams(0x2B, raset, sizeof(raset));
+    RLCD_SendCommand(0x2C);
+    RLCD_Sendbuffera(NativeBuffer, NativeLen);
+#else
     RLCD_SendCommand(0x2A);
     RLCD_SendData(0x12);
     RLCD_SendData(0x2A);
@@ -284,6 +366,7 @@ void RlcdDriver::RLCD_Display() {
     RLCD_SendData(0xC7);
     RLCD_SendCommand(0x2c);
     RLCD_Sendbuffera(DispBuffer, DisplayLen);
+#endif
 }
 
 void RlcdDriver::SetContrast(uint8_t level) {
@@ -299,7 +382,16 @@ void RlcdDriver::SetContrast(uint8_t level) {
     
     RLCD_SendCommand(0xC0);  // VCOM 控制寄存器
     RLCD_SendData(level);    // 设置 VCOM 高电压
+#if defined(CONFIG_RLCD_BOARD_PANEL_ST7306)
+    // 工单 64（C 板 ST7306）：出厂 C0 = {0x12, 0x0A}（sample init 表）——
+    // 第二字节按 sample 保持 0x0A（ST7305 为 0x04）。设置页 contrast 取值
+    // 范围 13-21 为 ST7305 玻璃实调经验值；ST7306 玻璃的最佳值/范围留
+    // C 板真机轮实调（Phase S 只保证接线正确，init 后未调用本函数时
+    // 保持出厂 0x12）。
+    RLCD_SendData(0x0A);     // 设置 VCOM 低电压（ST7306 sample 出厂值）
+#else
     RLCD_SendData(0x04);     // 设置 VCOM 低电压（保持默认）
+#endif
     
     ESP_LOGI(TAG, "屏幕对比度已设置为: 0x%02X", level);
 }

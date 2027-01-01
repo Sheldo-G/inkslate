@@ -438,6 +438,30 @@ std::string HandleRefGain(const std::string& arg) {
     return buf;
 }
 
+// 工单 71：TTS 尾回声掩蔽窗运行期查询/调参（A/B 实测：echomask 0=关，默认 600ms，上限 2000ms）
+std::string HandleEchoMask(const std::string& arg) {
+    auto& app = Application::GetInstance();
+    const uint32_t prev = app.GetEchoTailMaskMs();
+    if (arg.empty()) {
+        char buf[112];
+        std::snprintf(buf, sizeof(buf), "echomask: %u ms (total_dropped=%u)",
+                      static_cast<unsigned>(prev),
+                      static_cast<unsigned>(app.GetEchoTailDroppedCount()));
+        return buf;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(arg.c_str(), &end, 10);
+    if (end == arg.c_str() || *end != '\0' || val < 0 || val > 2000) {
+        return "echomask: 须为 0-2000 的整数毫秒（0=关闭，默认 600）";
+    }
+    app.SetEchoTailMaskMs(static_cast<uint32_t>(val));
+    char buf[112];
+    std::snprintf(buf, sizeof(buf), "echomask: %u -> %ld ms (total_dropped=%u)",
+                  static_cast<unsigned>(prev), val,
+                  static_cast<unsigned>(app.GetEchoTailDroppedCount()));
+    return buf;
+}
+
 // 串口适配层（注册表 handler 签名）
 std::string CmdVoiceTrig(const std::string& text) {
     return HandleVoiceTrig(text);
@@ -466,6 +490,7 @@ const char* DiagHelpFragment() {
            " | micmap [mode:0=正弦PA开|1=正弦PA关|2=静默] [秒] [音量]"
            "（ES7210 4-slot 电平测绘，工单 27；内部内存<36KB拒绝执行，工单 29）"
            " | refgain [db:0-37.5]（MIC3 回环参考 PGA 运行期 A/B，工单 27）"
+           " | echomask [ms:0-2000]（TTS 尾回声掩蔽窗，0=关/默认600，工单 71）"
            " | heapstat（内部SRAM水位+任务栈高水位+rssi，工单 25/33）"
            " | heapdump（内部堆空闲块直方图，碎片化取证，工单 33）";
 }
@@ -478,6 +503,7 @@ void RegisterDiagCommands() {
     RegisterCommand("qstat", CmdQStat, false);         // 工单 26：音频队列归因快照
     RegisterCommand("micmap", HandleMicMap, false);    // 工单 27：ES7210 4-slot 电平测绘
     RegisterCommand("refgain", HandleRefGain, false);  // 工单 27：参考通道 PGA 运行期 A/B
+    RegisterCommand("echomask", HandleEchoMask, false);  // 工单 71：TTS 尾回声掩蔽窗
     RegisterCommand("heapstat", CmdHeapStat, false);   // 工单 25：内部 SRAM 水位 + 任务栈高水位
     RegisterCommand("heapdump", CmdHeapDump, false);   // 工单 33：内部堆空闲块直方图
     RegisterHelpFragment(DiagHelpFragment());

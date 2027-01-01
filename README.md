@@ -1,8 +1,8 @@
 # InkSlate · 墨石板
 
-**微雪 ESP32-S3-RLCD-4.2（4.2" 400×300 1-bit 反射屏）的 AI 桌面终端固件**——App 化仪表盘 UI + 完整小智 AI 语音能力。
+**微雪 ESP32-S3-RLCD-4.2 / 4.2B / 4.2C（4.2" 400×300 1-bit 反射屏）的 AI 桌面终端固件**——App 化仪表盘 UI + 完整小智 AI 语音能力 + CST836U 触摸支持。
 
-*An app-style 1-bit dashboard firmware with a full AI voice assistant for the Waveshare ESP32-S3-RLCD-4.2 reflective LCD, built on [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) (MIT).*
+*An app-style 1-bit dashboard firmware with a full AI voice assistant for Waveshare ESP32-S3-RLCD-4.2 reflective LCD family (4.2 / 4.2B / 4.2C), built on [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) (MIT).*
 
 <p align="center">
   <img src="docs/screenshots/29_home_idle.png" alt="主页仪表盘" width="48%">
@@ -29,6 +29,11 @@
 - **Web 配置页加固**：QR 随机会话 token 闸门（无 token 读敏感/改全拒）+ 天气 Key GET 掩码 + 和风 host 官方域白名单（ADR-0002）
 - **并发所有权治理**：解码器登记本（引用计数+锁）、共享输出租约（最后释放者停功放）、录音生命周期锁门+胸牌三 seam；推流路径接入第三源；并发压力段入 `-Strict` 门禁（10/10 并发负载稳定）
 - **弱信号激活守护**：应用层 45s 总预算斩断无预算 TLS 握手循环 + 有界退避重试（阶梯封顶 120s+jitter、cap10、最坏约 21min，对照旧版无限挂起）；重试计数 Alert 可见
+- **3-SKU 多板变体支持（v1.5）**：三款微雪反射屏板型同源支持（4.2 标准板、Touch-4.2B、Touch-4.2C），提供独立 1-click 固件；B/C 板自带 CST836U 触摸
+- **CST836U 触摸交互（B/C 板）**：点击（KEY 短按）、按住 550ms（长按词牌触发）、双击、左滑（下一项）、右滑（上一项）；自适应轮询节拍与唤醒词 UDP 发包起搏，根治对讲录音卡顿与回声
+- **`self.weather.get` 专属天气 MCP 工具**：小智 AI 对话可直接查询本机当前所在城市实时天气与预报，与屏幕数据完全对齐，杜绝地域幻觉
+- **录音回放 12.0x 增益限幅器**：+21.58 dB 硬件增益提升，配合 C¹ 连续软限幅，音量洪亮且零削顶破音
+- **列表循环高亮与 EOF 安全**：录音列表循环滚动末项高亮正常显示；播放结束重采样收尾防缓冲区溢出
 
 ## 🖥️ 没有硬件？浏览器直接玩
 
@@ -42,7 +47,12 @@ main/boards/waveshare-s3-rlcd-4.2/sim/dist/standalone/index.html
 
 ## 🔧 硬件
 
-[Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.net/wiki/ESP32-S3-RLCD-4.2)：ESP32-S3 16MB Flash / 8MB PSRAM，4.2" 400×300 单色反射屏（ST7305），双麦 ES7210 + 喇叭 ES8311，BOOT/KEY 两键，TF 卡座（音乐/录音/图片可选）。
+支持 Waveshare ESP32-S3 反射屏家族全系列：
+- **ESP32-S3-RLCD-4.2**（默认板）：ST7305 400×300 1-bit 反射屏，双麦 ES7210 + 喇叭 ES8311，BOOT/KEY 两键，TF 卡座。
+- **ESP32-S3-Touch-RLCD-4.2B**：ST7305 400×300 1-bit 反射屏 + **CST836U 电容触摸屏**。
+- **ESP32-S3-Touch-RLCD-4.2C**：ST7306 400×300 反射屏 + **CST836U 电容触摸屏**。
+
+全部板型均为 ESP32-S3 16MB Flash / 8MB PSRAM，硬件引脚全兼容，同源编译支持。
 
 ### 真机实拍
 
@@ -106,7 +116,9 @@ idf.py -p COMx flash
 - **看不到激活码？** 激活码是"未绑定设备"的一次性绑定仪式：设备若已绑定（或想换绑定账号），先在控制台解绑该设备，或重置设备身份（擦除 NVS 后重刷，见 [AGENTS.md](AGENTS.md)），下次开机即重新弹码
 - **自建服务器**（开发者可选）：部署 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) 后，把设备 OTA 地址指向自建端点（NVS `wifi.ota_url`，开发向操作），走 websocket 协议、无需激活码
 
-## 🎛️ 按键
+## 🎛️ 按键与触控
+
+### 实体按键（全板型）
 
 | 键 | 短按 | 长按 550ms | 双击 |
 |---|---|---|---|
@@ -114,6 +126,16 @@ idf.py -p COMx flash
 | **KEY** | 上一项 | 确认/进入（列表页进入待删节奏） | 页内次要动作（播放/勾选/滚动…） |
 
 按下即有**顶部凸起**视觉反馈；长按到阈值瞬间浮出**语义词牌**（显示该页该键长按功能）并立即执行；双击出语义词牌+双脉冲。完整键位表见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)。
+
+### 触摸手势（Touch-4.2B / 4.2C 板型）
+
+| 手势 | 映射语义 | 说明 |
+|---|---|---|
+| **点击（Tap）** | KEY 短按 | 松手判定 + 400ms 双击窗（与实体键全同形） |
+| **按住 ≥550ms** | KEY 长按 | 词牌同源触发，立即执行确认/进入 |
+| **快速连点** | KEY 双击 | 第二击按下即发（页内次要动作） |
+| **左滑** | BOOT 短按 | 下一项/前进，不经状态机直接响应 |
+| **右滑** | KEY 短按 | 上一项/后退，不经状态机直接响应 |
 
 ## 📖 文档
 

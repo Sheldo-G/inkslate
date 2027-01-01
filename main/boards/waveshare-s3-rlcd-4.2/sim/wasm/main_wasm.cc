@@ -48,6 +48,13 @@ void sim_key_up(int key) {
                g_app->sim_millis());
 }
 
+// 工单 63：触摸注入（index.html canvas 指针事件折算后送入；down=1 按下/移动
+// 帧、0 抬起帧——手势判定在 C++ 侧同源 TouchGestureModel，JS 零手势逻辑）
+EMSCRIPTEN_KEEPALIVE
+void sim_touch(int down, int x, int y) {
+    g_app->TouchSample(x, y, down != 0, g_app->sim_millis());
+}
+
 // ===== Mock 数据注入（与原生/宿主测试同一 MockServices） =====
 EMSCRIPTEN_KEEPALIVE
 void sim_set_battery(int level, int charging) {

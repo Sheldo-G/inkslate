@@ -14,6 +14,7 @@
 //   默认 bg_color=白，显式化后渲染逐位一致，sim 基线截图核证）。
 #include <lvgl.h>
 
+#include <cstring>
 #include <string>
 
 namespace rlcd_ui {
@@ -36,14 +37,58 @@ inline void SetLabelIfChanged(lv_obj_t* label, const std::string& text,
     SetLabelIfChanged(label, text.c_str(), cache);
 }
 
+// "文本变化才写"（现读控件版，免外部缓存）：与控件当前文本逐字节相同则不触碰。
+inline void SetLabelTextIfChanged(lv_obj_t* label, const char* text) {
+    if (label == nullptr || text == nullptr) {
+        return;
+    }
+    const char* cur = lv_label_get_text(label);
+    if (cur != nullptr && std::strcmp(cur, text) == 0) {
+        return;
+    }
+    lv_label_set_text(label, text);
+}
+
+// "可见性变化才写"（工单 69）：LVGL 9 中 add/remove LV_OBJ_FLAG_HIDDEN 无条件写
+// 可能触发脏区失效，仅在当前标志与目标不一致时触碰控件。
+inline void SetObjVisibleIfChanged(lv_obj_t* obj, bool visible) {
+    if (obj == nullptr) {
+        return;
+    }
+    const bool hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    if (visible && hidden) {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else if (!visible && !hidden) {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// "图像源变化才写"（工单 69）：同一图标描述符指针不重复 lv_image_set_src。
+inline void SetImageSrcIfChanged(lv_obj_t* img, const void* src) {
+    if (img == nullptr || lv_image_get_src(img) == src) {
+        return;
+    }
+    lv_image_set_src(img, src);
+}
+
 // 行反白（选中/待删闪烁/imminent 共用 1-bit 视觉语义）：白底黑字整行。
+// 工单 69 同值短路：若背景透明度与字色已一致（且反白时背景已为白），不写样式，
+// 消除 250ms/1Hz 周期刷新对 1-bit 屏的稳态空闲整帧推送。
 inline void SetRowInverted(lv_obj_t* row, bool inverted) {
     if (row == nullptr) {
         return;
     }
-    lv_obj_set_style_bg_opa(row, inverted ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(row, lv_color_white(), 0);
-    lv_obj_set_style_text_color(row, inverted ? lv_color_black() : lv_color_white(), 0);
+    const lv_opa_t want_opa = inverted ? LV_OPA_COVER : LV_OPA_TRANSP;
+    const lv_color_t want_fg = inverted ? lv_color_black() : lv_color_white();
+    const lv_color_t want_bg = lv_color_white();
+    if (lv_obj_get_style_bg_opa(row, LV_PART_MAIN) == want_opa &&
+        lv_color_eq(lv_obj_get_style_text_color(row, LV_PART_MAIN), want_fg) &&
+        (!inverted || lv_color_eq(lv_obj_get_style_bg_color(row, LV_PART_MAIN), want_bg))) {
+        return;
+    }
+    lv_obj_set_style_bg_opa(row, want_opa, 0);
+    lv_obj_set_style_bg_color(row, want_bg, 0);
+    lv_obj_set_style_text_color(row, want_fg, 0);
 }
 
 }  // namespace rlcd_ui

@@ -14,6 +14,7 @@ $exe = Join-Path $env:TEMP 'rlcd_sim_core_test.exe'
 $mainDir = (Resolve-Path (Join-Path $boardDir '..\..')).Path
 $sources = @(
     (Join-Path $boardDir 'ui\framework\key_state_machine.cc'),
+    (Join-Path $boardDir 'ui\framework\touch_gesture_model.cc'),
     (Join-Path $boardDir 'ui\apps\calendar_model.cc'),
     (Join-Path $boardDir 'ui\apps\memo_model.cc'),
     (Join-Path $boardDir 'ui\apps\music_model.cc'),

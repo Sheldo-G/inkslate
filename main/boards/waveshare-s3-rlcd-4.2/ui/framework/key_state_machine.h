@@ -38,6 +38,14 @@ public:
     void OnRawRelease(uint32_t now_ms);
     void Tick(uint32_t now_ms);
 
+    // 工单 63（触摸滑动收回）：取消进行中的按住序列。仅 kDown 且长按未触发
+    // 时有效——补发原始 kRelease 透传（凸起回弹/节奏组件收到与物理抬指同款
+    // 原始事件对），但**不产生任何语义事件**（无短按待判定残留），回 kIdle
+    // 返回 true。长按已触发（语义已被消费）/ PendingShort / DoubleClickDone /
+    // Idle 均返回 false 且状态零改动。按键路径从不调用本方法——既有按钮语义
+    // 零变化（t54 全量回归钉死）。
+    bool CancelPendingHold(uint32_t now_ms);
+
     // 是否完全空闲（无进行中的按住/待判定序列）。
     // 真机宿主用它做 Tick 定时器的按需启停（无按键序列时零唤醒）。
     bool IsIdle() const { return phase_ == Phase::kIdle; }

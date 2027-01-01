@@ -22,6 +22,7 @@
 #include <math.h>
 
 #include "ui/apps/home_model.h"  // WeekAbbr（全仓唯一星期表，pre-v1.2 清理轮去重）
+#include "ui/apps/label_util.h"  // 工单 69：SetImageSrcIfChanged / SetObjVisibleIfChanged
 
 LV_FONT_DECLARE(font_uni16_global);  // 工单 47 B2：菜单中文项名换 Unifont
 LV_FONT_DECLARE(font_hint_5x7);
@@ -158,12 +159,7 @@ std::string LabelText(const lv_obj_t* label) {
 }
 
 void SetVisible(lv_obj_t* obj, bool visible) {
-    if (obj == nullptr) return;
-    if (visible) {
-        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-    }
+    SetObjVisibleIfChanged(obj, visible);
 }
 
 // 状态栏星期缩写（全栏无中文，工单 35）：rlcd_ui::WeekAbbr 单一来源
@@ -657,11 +653,11 @@ void MenuPage::RefreshStatusBar() {
     }
     SetLabelIfChanged(sbar_right_, buf);
 
-    // WiFi 图标（已连接/未连接两态；A8 掩模随栏着白色）
+    // WiFi 图标（已连接/未连接两态；A8 掩模随栏着白色，Build 时已设 recolor；
+    // 工单 69：同源短路，1Hz OnRedraw 空闲态零脏区）
     if (sbar_wifi_ != nullptr) {
         const bool on = (ctx_.system != nullptr) ? ctx_.system->IsWifiConnected() : true;
-        lv_image_set_src(sbar_wifi_, on ? &ui_img_menu_wifi : &ui_img_menu_wifi_off);
-        lv_obj_set_style_image_recolor(sbar_wifi_, lv_color_white(), 0);
+        SetImageSrcIfChanged(sbar_wifi_, on ? &ui_img_menu_wifi : &ui_img_menu_wifi_off);
     }
 }
 

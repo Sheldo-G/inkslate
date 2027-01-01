@@ -120,7 +120,24 @@ choice BOARD_TYPE
     config BOARD_TYPE_WAVESHARE_S3_RLCD_4_2
         bool "Waveshare ESP32-S3-RLCD-4.2"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_WAVESHARE_S3_RLCD_4_2B
+        bool "Waveshare ESP32-S3-Touch-RLCD-4.2B (ST7305 + CST836U touch)"
+        depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_WAVESHARE_S3_RLCD_4_2C
+        bool "Waveshare ESP32-S3-Touch-RLCD-4.2C (ST7306 + CST836U touch)"
+        depends on IDF_TARGET_ESP32S3
 endchoice
+
+# 工单 63：板能力派生开关（单一来源 = 板型 choice；各 variant_config.h 的 caps
+# 与本组符号经板级 .cc static_assert 绑定，杜绝两处漂移）。无 prompt = 不可
+# 手工设置。A 板两者皆 n = 触摸/新面板路径编译期剔除（零开销断言口径）。
+config RLCD_BOARD_HAS_TOUCH
+    bool
+    default y if BOARD_TYPE_WAVESHARE_S3_RLCD_4_2B || BOARD_TYPE_WAVESHARE_S3_RLCD_4_2C
+
+config RLCD_BOARD_PANEL_ST7306
+    bool
+    default y if BOARD_TYPE_WAVESHARE_S3_RLCD_4_2C
 
 choice DISPLAY_STYLE
     prompt "Select display style"
@@ -206,7 +223,7 @@ config USE_AUDIO_PROCESSOR
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
     default n
-        depends on USE_AUDIO_PROCESSOR && BOARD_TYPE_WAVESHARE_S3_RLCD_4_2
+        depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_WAVESHARE_S3_RLCD_4_2 || BOARD_TYPE_WAVESHARE_S3_RLCD_4_2B || BOARD_TYPE_WAVESHARE_S3_RLCD_4_2C)
     help
         To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
 

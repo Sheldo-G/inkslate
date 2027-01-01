@@ -78,7 +78,11 @@ PROJECT_MANAGER_PREFIXES = (
 # 独立入域的单文件（相对仓库根）
 EXTRA_FILES = ("main/psram_allocator.h", "main/ota_server_time.h",
                # 工单 62 微轮 #2：推流第三源接线桥（板级无关纯件，宿主可测）
-               "main/media_resource_bridge.h", "main/media_resource_bridge.cc")
+               "main/media_resource_bridge.h", "main/media_resource_bridge.cc",
+               # 工单 63：板能力 caps（Kconfig 派生单一事实源）+ B/C 变体触摸引脚头
+               "main/boards/waveshare-s3-rlcd-4.2/board_caps.h",
+               "main/boards/waveshare-s3-rlcd-4.2b/variant_config.h",
+               "main/boards/waveshare-s3-rlcd-4.2c/variant_config.h")
 
 # BASELINE-BEGIN（--prune 重写此段；条目 = 文件: [sha1(行内容)前16位, ...]）
 BASELINE = {

@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "ui/framework/key_event.h"
+#include "ui/framework/touch_gesture_model.h"  // 工单 63：TouchSample/手势模型（分发契约单一实现）
 
 class CustomLcdDisplay;
 
@@ -47,6 +48,14 @@ UiRouter* Router();
 // （按键语义事件的唯一来源，见文件头按键链路说明）。
 // pressed = true 对应按下（BUTTON_PRESS_DOWN），false 对应松开（BUTTON_PRESS_UP）。
 void PostRawKey(Key key, bool pressed);
+
+// 工单 63（触摸输入层）：触摸样本统一入口（触摸轮询任务线程调用）。host 内
+// 单一实现：TouchGestureModel（与模拟器/宿主测试同源）→ DispatchTouchEvent
+//（分发契约单一实现：tap/按住/连点喂 kUser 同源状态机——短按/长按 550/双击
+// 400 全部既有参数；滑动收回按住序列后语义直发 kShortPress，绕过状态机 =
+// 导航滑动永不并入双击）。语义事件来源自本票起 = 状态机 + 触摸滑动直发
+// 两路，均在 host 内单点投递给路由，形态完全同款。
+void PostTouchSample(const TouchSample& sample);
 
 // DataUpdateTask 周期调用（1Hz / 省电 0.2Hz）：有框架页面激活时投递重绘。
 void RequestRedraw();

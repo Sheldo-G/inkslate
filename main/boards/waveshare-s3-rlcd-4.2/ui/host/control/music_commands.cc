@@ -151,8 +151,14 @@ std::string HandleMusic(const std::string& raw_arg) {
                   : "AI 推流启动失败（防重播/URL 无效/任务创建失败）";
     }
     if (sub == "streamstop") {
-        Application::GetInstance().StopMusicPlayback();
-        return "AI 推流已停止";
+        // 工单 65：有界等待（5s）——弱网下推流收尾可被组件 3.6.3 EspSsl 阻塞
+        // recv 挂起（第三轮真机复测实证：streamstop 无界等待挂死 ControlPlane，
+        // 后续命令全丢）。停止标志已置位，任务迟到收尾自清理；超时返回异步
+        // 形态应答（停止请求语义不变，调用线程存活）。根治属 3.8.x 升级票。
+        if (Application::GetInstance().StopMusicPlayback(true, 5000)) {
+            return "AI 推流已停止";
+        }
+        return "停止指令已下发：网络慢，推流正在后台收尾（稍后自动完成）";
     }
     return HandleMusicLocal(sub, TrimLower(rest));
 }
