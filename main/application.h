@@ -140,6 +140,15 @@ public:
      */
     void ResetProtocol();
 
+    // 工单 72：重型服务（WebConfig httpd / 音乐推流）启动前的统一语音会话拆解——
+    // 停 TTS、关音频通道、回 Idle，并**同步**销毁 AfeAudioProcessor + 清陈旧上行
+    // 队列（回收 ~12KB 内部 SRAM，先于重型服务分配任务栈/socket）。任意线程可调。
+    void ExitVoiceSessionForHeavyService(const char* reason);
+    // 工单 72：WebConfig 服务窗口期间压制唤醒词检测（suppressed=true 立即停检；
+    // false 且处于 Idle 时恢复）。状态机 Idle 分支与唤醒恢复路径统一查询此标志，
+    // 避免服务窗口内被异步状态事件重新打开检测。
+    void SetWakeWordSuppressed(bool suppressed);
+
 private:
     Application();
     ~Application();
@@ -166,6 +175,9 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     std::atomic<bool> music_playing_{false};
     std::atomic<bool> stop_music_playback_{false};
+    // 工单 72：唤醒词检测压制标志（WebConfig 服务窗口）；EnableWakeWordDetection(true)
+    // 的自动恢复路径（Idle 分支 / ContinueWakeWordInvoke 兜底）须先查询本标志。
+    std::atomic<bool> wake_word_suppressed_{false};
     std::atomic<uint32_t> music_progress_ms_{0};  // 当前播放位置（毫秒），供 MCP 查询
     std::atomic<uint32_t> music_total_ms_{0};     // 歌曲总时长（毫秒，来自歌词末尾时间戳）
     TaskHandle_t music_playback_task_handle_ = nullptr;

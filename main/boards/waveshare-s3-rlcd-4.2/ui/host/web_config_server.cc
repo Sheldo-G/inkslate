@@ -8,6 +8,7 @@
 // 未接入时端点优雅返回"未就绪"）。
 #include "ui/host/web_config_server.h"
 
+#include <esp_heap_caps.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
 #include <esp_random.h>  // 工单 60：会话 token 熵源（硬件 RNG）
@@ -23,6 +24,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include "application.h"
+#include "board.h"
 #include "custom_lcd_display.h"
 #include "ui/apps/memo_model.h"         // 备忘校验/Trim（工单 43，Web 端点同一判据）
 #include "ui/apps/webcfg_page.h"
@@ -44,7 +47,9 @@ namespace host {
 namespace {
 
 constexpr size_t kMaxBodyBytes = 8192;   // POST JSON 上限（配置项都是短文本）
-constexpr int kHttpStackBytes = 8192;    // handler 用 cJSON + std::string，默认 4K 偏紧
+// httpd 任务直接写 NVS（spi_flash 要求内部 DRAM 栈）；13/13 selftest 实测峰值 2644B，
+// 4608B 留足 ~2KB 余量且能装进语音会话期碎片化 DRAM 最大连续块（~4.6-5.9KB）。
+constexpr int kHttpStackBytes = 4608;
 constexpr uint32_t kIdleCheckPeriodUs = 5 * 1000 * 1000;  // 空闲检查 5s 周期
 
 uint32_t NowMs() {
@@ -626,41 +631,85 @@ void WebConfigServer::Bind(UiRouter* router, CustomLcdDisplay* display) {
 
 bool WebConfigServer::Start(std::string* message) {
     httpd_handle_t server = nullptr;
+    std::string url;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const uint32_t now = NowMs();
         if (server_ != nullptr) {
             model_.NotifyRequest(now);  // 幂等：重复开启仅刷新空闲计时
             if (message != nullptr) {
-                *message = "Web 配置已在运行: " + GetUrl();
+                *message = "Web 配置已在运行: " +
+                           WebConfigModel::BuildUrl(WifiManager::GetInstance().GetIpAddress());
             }
             return true;
         }
+        // 工单 72：另一线程正在锁外执行启动重段（拆语音会话 + httpd_start）
+        if (starting_) {
+            if (message != nullptr) {
+                *message = "Web 配置正在启动，请稍候";
+            }
+            return false;
+        }
         const std::string ip = WifiManager::GetInstance().GetIpAddress();
-        const std::string url = WebConfigModel::BuildUrl(ip);
+        url = WebConfigModel::BuildUrl(ip);
         if (url.empty()) {
             if (message != nullptr) {
                 *message = "未连接 WiFi，无法开启 Web 配置（请先完成配网）";
             }
             return false;
         }
-        httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-        config.server_port = 80;
-        config.max_uri_handlers = 12;
-        config.stack_size = kHttpStackBytes;
-        config.lru_purge_enable = true;
-        if (httpd_start(&server, &config) != ESP_OK) {
-            if (message != nullptr) {
-                *message = "HTTP 服务启动失败（资源不足，请稍后再试）";
-            }
-            return false;
+        starting_ = true;
+    }
+    // ---- 工单 72：锁外重段 ----
+    // ExitVoiceSessionForHeavyService → CloseAudioChannel → on_audio_channel_closed_
+    // → Board::SetPowerSaveLevel(LOW_POWER) → 本类 IsRunning() 要拿同一把 mutex_；
+    // httpd_start/esp_timer_stop 亦不可持锁（handler 收尾同样进锁）。因此拆语音
+    // 会话、唤醒词压制、httpd 启停一律在锁外执行（与 StopInternal 同一纪律）。
+    auto& app = Application::GetInstance();
+    // 服务窗口内压制唤醒词（httpd 栈/socket 与语音链路争内部 SRAM；StopInternal
+    // 或失败回滚时恢复）。顺序：先压制（关检测）再拆会话，避免拆解瞬间被唤醒。
+    app.SetWakeWordSuppressed(true);
+    app.ExitVoiceSessionForHeavyService("webcfg");
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 80;
+    config.max_uri_handlers = 12;
+    // 工单 72：socket 池收窄——lwIP 全局 10 槽（CONFIG_LWIP_MAX_SOCKETS），语音/
+    // 系统常态自占 ~4 槽（MQTT/UDP/listen/ctrl），httpd 默认 7 槽会让全局池先
+    // 耗尽（LRU 永不触发）。收紧到 4 槽给系统服务留位，配合 lru_purge 淘汰闲连接。
+    config.max_open_sockets = 4;
+    config.stack_size = kHttpStackBytes;
+    config.lru_purge_enable = true;
+    const esp_err_t start_err = httpd_start(&server, &config);
+    if (start_err != ESP_OK) {
+        const size_t int_free =
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const size_t int_largest =
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ESP_LOGE(TAG,
+                 "httpd_start 失败: %s (stack=%d, int_free=%u, int_largest=%u)",
+                 esp_err_to_name(start_err), kHttpStackBytes,
+                 static_cast<unsigned>(int_free),
+                 static_cast<unsigned>(int_largest));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            starting_ = false;
         }
-        RegisterHandlers(server);
+        app.SetWakeWordSuppressed(false);  // 失败回滚：恢复唤醒词检测
+        if (message != nullptr) {
+            *message = "HTTP 服务启动失败（资源不足，请稍后再试）";
+        }
+        return false;
+    }
+    RegisterHandlers(server);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
         server_ = server;
+        starting_ = false;
         // 工单 60 S-07：每次 Start 生成**新**会话 token（生命周期 = 本服务窗口；
         // Stop/空闲超时即失效，重开必换）。token 只进 QR 扫码 URL 与串口 status，
         // 不进 MCP/屏显开启文案（云端会话在 ADR-0001 威胁基线内，见 ADR-0002）。
-        model_.Open(now, MakeSessionToken());
+        model_.Open(NowMs(), MakeSessionToken());
         // 空闲检查定时器（5s 周期，仅服务运行期间跑）
         if (idle_timer_ == nullptr) {
             const esp_timer_create_args_t args = {
@@ -685,9 +734,12 @@ bool WebConfigServer::Start(std::string* message) {
             *message = "Web 配置已开启: " + url + "（扫码持证 · 10 分钟自动关闭）";
         }
     }
+    // 运行期切换 WiFi 为高性能（关 MAX_MODEM 1024ms listen_interval），避免手机刷新页面卡顿；
+    // CustomBoard::SetPowerSaveLevel 在运行期守住 PERFORMANCE，关闭时按空闲态恢复。
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     // 日志只落裸地址（token 不入日志——boot.log 会归档流转，少一处泄露面）
     ESP_LOGI(TAG, "Web 配置服务已开启: %s（扫码持证；令牌见串口 webcfg status）",
-             GetUrl().c_str());
+             url.c_str());
     return true;
 }
 
@@ -715,6 +767,15 @@ void WebConfigServer::StopInternal(const char* exit_notice) {
     }
     if (server != nullptr) {
         httpd_stop(server);
+    }
+    auto& app = Application::GetInstance();
+    // 工单 72：服务窗口结束（手动关闭/空闲超时/退页联动）——恢复唤醒词检测。
+    // SetWakeWordSuppressed(false) 仅在 Idle 态真正重启检测，其余状态由状态机
+    // 各自分支管理。锁外调用（与本函数其余重操作同一纪律）。
+    app.SetWakeWordSuppressed(false);
+    // 仅在非语音/非音乐播放的空闲态恢复 WiFi 省电，不抢占正在进行的音频链路。
+    if (app.GetDeviceState() == kDeviceStateIdle && !app.IsMusicPlaying()) {
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     }
     ESP_LOGI(TAG, "Web 配置服务已关闭");
     PostExitPage(exit_notice);

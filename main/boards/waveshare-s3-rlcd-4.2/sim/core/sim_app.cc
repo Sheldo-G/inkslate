@@ -89,6 +89,11 @@ void SimApp::Init(uint32_t wall_ms) {
         }
     });
 
+    // 框架级二次确认浮框（工单 72）：挂 screen 于 ui_root 之后、KeyFeedbackOverlay 之前
+    confirm_ = std::make_unique<rlcd_ui::ConfirmOverlay>();
+    confirm_->Build(lv_screen_active());
+    router_->SetModalInterceptor(confirm_.get());
+
     // Mock 服务注入（AppContext；页面代码与真机同一份）
     rlcd_ui::AppContext ctx;
     ctx.nav = router_.get();
@@ -103,7 +108,8 @@ void SimApp::Init(uint32_t wall_ms) {
     ctx.system = &mocks_.system;
     ctx.webcfg = &mocks_.webcfg;
     ctx.pics = &mocks_.pics;
-    ctx.memo = &mocks_.memo;   // 工单 43：备忘（主页右列 + 备忘 App）
+    ctx.memo = &mocks_.memo;        // 工单 43：备忘（主页右列 + 备忘 App）
+    ctx.confirm = confirm_.get();   // 工单 72：框架级确认浮框
     ctx.log = &log_sink_;
     // 图片浏览（工单 17）：MockPics 的 JPEG 解码经 TJpgDec 注入（fixture 为
     // 编译期 C 数组；阶段 1 纯逻辑测试不绑定 → Decode 优雅报"解码器未绑定"）

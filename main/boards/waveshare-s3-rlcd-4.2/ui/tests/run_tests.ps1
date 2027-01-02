@@ -14,6 +14,7 @@ $sources = @(
     (Join-Path $boardDir 'ui\framework\ui_router.cc'),
     (Join-Path $boardDir 'ui\framework\delete_rhythm.cc'),
     (Join-Path $boardDir 'ui\framework\chat_flow_policy.cc'),
+    (Join-Path $boardDir 'ui\framework\confirm_modal_model.cc'),
     (Join-Path $boardDir 'ui\framework\key_semantics.cc'),
     (Join-Path $boardDir 'ui\framework\key_feedback_model.cc'),
     # 工单 54 §27 联动断言：真实状态机喂反馈模型（阈值执行/抑制边界同源验证）

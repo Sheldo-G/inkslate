@@ -999,14 +999,19 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
         // 状态漂移（如"通道已开 + idle"）早退且状态恰为 idle，恢复检测，
         // 避免唤醒词就此静默（其余状态由各自的状态机分支管理检测开关）。
         if (GetDeviceState() == kDeviceStateIdle) {
-            audio_service_.EnableWakeWordDetection(true);
+            // 工单 72：WebConfig 服务窗口内压制生效时不恢复检测（Stop 时统一恢复）
+            if (!wake_word_suppressed_.load(std::memory_order_acquire)) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
         }
         return;
     }
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
-            audio_service_.EnableWakeWordDetection(true);
+            if (!wake_word_suppressed_.load(std::memory_order_acquire)) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
             return;
         }
     }
@@ -1053,8 +1058,15 @@ void Application::HandleStateChangedEvent() {
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             }
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
+            // 工单 72：会话结束回 Idle 即停机并销毁 AfeAudioProcessor（回收
+            // ~12KB 内部 SRAM + 清陈旧上行队列），下次会话 EnableVoiceProcessing
+            // (true) 惰性重建——不再常驻。与 ExitVoiceSessionForHeavyService 的
+            // 同步调用幂等叠加（Release 内部判 initialized/running）。
+            audio_service_.ReleaseVoiceProcessor();
+            // 工单 72：WebConfig 服务窗口内压制唤醒词（Stop 时统一恢复）
+            if (!wake_word_suppressed_.load(std::memory_order_acquire)) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1309,6 +1321,36 @@ void Application::PlaySound(const std::string_view& sound) {
     audio_service_.PlaySound(sound);
 }
 
+// 工单 72：重型服务窗口（WebConfig httpd 等）压制/恢复唤醒词检测。
+// suppressed=true 立即停检；恢复仅在 Idle 态执行——其余状态的检测开关由
+// HandleStateChangedEvent 各自分支管理（且这些分支同样查询压制标志）。
+void Application::SetWakeWordSuppressed(bool suppressed) {
+    wake_word_suppressed_.store(suppressed, std::memory_order_release);
+    if (suppressed) {
+        audio_service_.EnableWakeWordDetection(false);
+    } else if (GetDeviceState() == kDeviceStateIdle) {
+        audio_service_.EnableWakeWordDetection(true);
+    }
+}
+
+// 工单 72：重型服务（WebConfig httpd / 音乐推流）启动前的统一语音会话拆解。
+// 关键在**同步**调用 ReleaseVoiceProcessor：SRAM 必须在重型服务分配任务栈/
+// socket 之前就地回收，不等异步 MAIN_EVENT_STATE_CHANGED（Idle 分支的
+// ReleaseVoiceProcessor 幂等，二次进入零成本）。
+void Application::ExitVoiceSessionForHeavyService(const char* reason) {
+    ESP_LOGI(TAG, "Exiting voice session for heavy service: %s (state=%d)",
+             reason ? reason : "unknown", (int)GetDeviceState());
+    if (GetDeviceState() == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+    }
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+    SetDeviceState(kDeviceStateIdle);
+    audio_service_.ReleaseVoiceProcessor();
+    audio_service_.ResetDecoder();
+}
+
 bool Application::PlayMusicFromUrl(const std::string& url, const std::string& title, const std::string& artist,
                                    const std::string& lyric, const std::string& lyric_url) {
     if (url.empty()) {
@@ -1351,14 +1393,9 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
     }
 
     // 音乐播放前先退出当前语音会话，避免服务端音频与本地音乐混播。
-    if (GetDeviceState() == kDeviceStateSpeaking) {
-        AbortSpeaking(kAbortReasonNone);
-    }
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
-    }
-    SetDeviceState(kDeviceStateIdle);
-    audio_service_.ResetDecoder();
+    // 工单 72：收口统一拆解（额外同步销毁 AfeAudioProcessor 回收内部 SRAM——
+    // 推流 HTTP 任务栈/SSL 缓冲/socket 与 AFE 同池竞争）。
+    ExitVoiceSessionForHeavyService("music_stream");
     // 工单 62 微轮 #2（审计 D-02 第三源）：external 播放持有改经共享输出租约
     //（refcount，最后释放者停 codec + 清 external——不再踩 music/白噪音/回放
     // 活跃源）；桥未安装（其他板型）回落原直通语义。

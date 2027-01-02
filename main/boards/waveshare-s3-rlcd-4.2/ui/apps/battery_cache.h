@@ -29,7 +29,7 @@ public:
         if (battery == nullptr) {
             return;
         }
-        if (level_ == kUnknown ||
+        if (level_ < 0 ||
             static_cast<int32_t>(now_ms - last_ms_) >= kIntervalMs) {
             level_ = battery->GetLevelPercent();
             charging_ = battery->IsCharging();

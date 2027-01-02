@@ -106,6 +106,9 @@ QWeatherClient& QWeatherClient::Instance() {
 }
 
 QWeatherClient::QWeatherClient() {
+    // 构造即预读配置态（零网络/零 Board 依赖）：避免开机 45s 错峰窗内
+    // IsConfigured() 误报 false 让天气页闪现"天气未配置"引导页。
+    LoadConfig();
     wake_ = xSemaphoreCreateBinary();
     if (wake_ == nullptr) {
         ESP_LOGE(TAG, "wake 信号量创建失败，天气后台任务不启动");
@@ -258,11 +261,10 @@ std::string QWeatherClient::StatusText() {
 
 void QWeatherClient::TaskMain(void* arg) {
     auto* self = static_cast<QWeatherClient*>(arg);
-    vTaskDelay(pdMS_TO_TICKS(45000));  // 开机错峰（工单 18/17）：让激活 TLS / MCP
-    // tools/list 分页 / NTP 的 burst 窗口（实测 10-36s）先结束再首拉——静窗实测
-    // 首拉与 tools/list 分页重叠时 boot min 跌到 11.7K（不重叠 16.3K）；45s 后
-    // 平台期 free≈32K 稳定，首拉 TLS 瞬态不再与开机 burst 叠加。
-    uint32_t wait_ms = 5000;           // 首拉窗口
+    // 开机错峰（工单 18/17）：默认仍等 45s 避开激活 TLS / MCP tools/list / NTP
+    // burst 窗口，但改由 wake_ 可中断等待——用户手动刷新或语音查天气立刻响应，
+    // 不再死等 45s vTaskDelay。
+    uint32_t wait_ms = 45000;
     bool complained_unconfigured = false;
     for (;;) {
         xSemaphoreTake(self->wake_, pdMS_TO_TICKS(wait_ms));
@@ -295,7 +297,7 @@ void QWeatherClient::TaskMain(void* arg) {
         }
         if (ds == kDeviceStateStarting || ds == kDeviceStateWifiConfiguring ||
             ds == kDeviceStateUnknown) {
-            wait_ms = 30000;
+            wait_ms = self->force_full_.load() ? 5000 : 30000;
             continue;
         }
 
@@ -548,11 +550,12 @@ void QWeatherClient::RunFetchCycle(const Config& cfg, bool retry_only) {
         ep_fails_[0].store(now_ok ? 0 : ep_fails_[0].load() + 1);
     }
     std::vector<WeatherForecastDay> days;
+    WeatherNow daily_sun;  // 独立接收 daily 日出/日落（重试轮 now_ok=false 亦不丢）
     bool days_ok = false;
     if (want[1]) {
         if (HttpGet(base + "daily/" + location + "?days=5&lang=zh&localTime=true",
                     cfg.key, &body)) {
-            days_ok = ParseWeatherDaily(body, 5, &days, now_ok ? &now : nullptr);
+            days_ok = ParseWeatherDaily(body, 5, &days, &daily_sun);
             if (!days_ok) {
                 ESP_LOGW(TAG, "每日预报解析失败/为空 (len=%zu)", body.size());
             }
@@ -596,9 +599,7 @@ void QWeatherClient::RunFetchCycle(const Config& cfg, bool retry_only) {
     const WeatherHour h0 = (hours_n > 0) ? hours[0] : WeatherHour();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (now_ok) {
-            now_ = now;
-        }
+        CommitWeatherSun(&now_, now_ok ? &now : nullptr, now_ok, daily_sun, days_ok);
         if (days_ok) {
             forecast_ = std::move(days);
         }

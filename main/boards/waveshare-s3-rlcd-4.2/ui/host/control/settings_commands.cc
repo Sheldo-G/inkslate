@@ -202,7 +202,15 @@ void RegisterSettingsMcpTools() {
             } catch (...) {
                 return std::string("缺少参数：需要 key 与 value");
             }
-            std::string result = HandleSettingsSet(key + " " + value);
+            std::string result;
+            // 工单 72：语音 MCP 触发 textcfg=open 走确认浮框（不自启 httpd、
+            // 不自动退对话），与 self.webconfig.open 保持一致；串口 settings set
+            // textcfg open 仍走 ApplySettingKeyValue 直启。
+            if (TrimLower(key) == "textcfg" && TrimLower(value) == "open") {
+                RequestWebConfigConfirmFromMcp(&result);
+            } else {
+                result = HandleSettingsSet(key + " " + value);
+            }
             ESP_LOGI(TAG, "MCP self.settings.set('%s','%s') -> %s",
                      key.c_str(), value.c_str(), result.c_str());
             return result;

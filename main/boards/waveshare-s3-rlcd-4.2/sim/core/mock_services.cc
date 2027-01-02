@@ -1044,6 +1044,13 @@ MockWebConfig::MockWebConfig()
 
 bool MockWebConfig::Open(std::string* message) {
     ++open_count_;
+    if (fail_open_) {
+        running_ = false;
+        if (message != nullptr) {
+            *message = fail_message_.empty() ? "启动失败（模拟）" : fail_message_;
+        }
+        return false;
+    }
     running_ = true;
     if (message != nullptr) {
         *message = "已开启（模拟器占位）";
@@ -1085,6 +1092,11 @@ void MockWebConfig::SetToken(const std::string& token) { token_ = token; }
 
 void MockWebConfig::SetIdleRemainingSeconds(uint32_t seconds) {
     remaining_seconds_ = seconds;
+}
+
+void MockWebConfig::SetOpenFail(bool fail, const std::string& message) {
+    fail_open_ = fail;
+    fail_message_ = message;
 }
 
 // ==================== MockPics（工单 17） ====================

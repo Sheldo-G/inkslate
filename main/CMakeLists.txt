@@ -165,11 +165,15 @@ if(RLCD_BOARD_FAMILY)
         "boards/waveshare-s3-rlcd-4.2/ui/framework/key_feedback_model.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/delete_rhythm.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/framework/chat_flow_policy.cc"
+        # 框架级二次确认浮框纯状态机与入口策略（工单 72；可被工单 61 复用）
+        "boards/waveshare-s3-rlcd-4.2/ui/framework/confirm_modal_model.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/hello_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/list_demo_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/page_chrome.cc"
         # 按键视觉反馈覆盖层（工单 54）：顶部凸起 + 长按/双击文字牌（框架级组件）
         "boards/waveshare-s3-rlcd-4.2/ui/apps/key_feedback_overlay.cc"
+        # 框架级二次确认浮框覆盖层（工单 72：1-bit 居中双框模态，可被工单 61 复用）
+        "boards/waveshare-s3-rlcd-4.2/ui/apps/confirm_overlay.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/menu_model.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/menu_page.cc"
         "boards/waveshare-s3-rlcd-4.2/ui/apps/music_model.cc"

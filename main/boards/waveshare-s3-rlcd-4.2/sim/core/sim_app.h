@@ -11,7 +11,7 @@
 
 #include "sim/core/mock_services.h"
 #include "ui/apps/calendar_page.h"
-#include "ui/apps/calendar_page.h"
+#include "ui/apps/confirm_overlay.h"
 #include "ui/apps/dayview_page.h"
 #include "ui/apps/hello_page.h"
 #include "ui/apps/home_page.h"
@@ -117,6 +117,8 @@ public:
     rlcd_ui::PicsPage& pics() { return *pics_; }
     // 按键视觉反馈覆盖层（工单 54；与真机 ui_host 同款接线）
     rlcd_ui::KeyFeedbackOverlay& keyfb() { return *keyfb_; }
+    // 框架级二次确认浮框覆盖层（工单 72；与真机 ui_host 同款接线）
+    rlcd_ui::ConfirmOverlay& confirm_overlay() { return *confirm_; }
 
 private:
     void DrainQueue();
@@ -146,8 +148,8 @@ private:
     MockServices mocks_;
     rlcd_ui::PageRegistry registry_;
     std::unique_ptr<rlcd_ui::UiRouter> router_;
-    // 按键视觉反馈覆盖层（工单 54）：声明先于页面 → 析构晚于页面（覆盖层
-    // 析构只删自己的对象树，与页面树无依赖，顺序仅为确定性）
+    // 按键视觉反馈与二次确认覆盖层（工单 54 / 72）：声明先于页面 → 析构晚于页面
+    std::unique_ptr<rlcd_ui::ConfirmOverlay> confirm_;
     std::unique_ptr<rlcd_ui::KeyFeedbackOverlay> keyfb_;
     std::unique_ptr<rlcd_ui::MenuPage> menu_;
     std::unique_ptr<rlcd_ui::HomePage> home_;

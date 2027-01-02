@@ -71,6 +71,8 @@ ALLOW_FRAMEWORK_HEADERS = {
     "ui/framework/key_feedback_model.h",
     "ui/framework/delete_rhythm.h",
     "ui/framework/chat_flow_policy.h",
+    # 框架级确认浮框纯状态机与入口策略（工单 72；可被工单 61 复用，零 LVGL 依赖）
+    "ui/framework/confirm_modal_model.h",
     "ui/apps/hello_page.h",
     "ui/apps/list_demo_page.h",
     # 电量 10s 采样缓存共享件（工单 51 延后项 1：page_chrome/home/menu 三拷贝收敛）
@@ -84,6 +86,8 @@ ALLOW_FRAMEWORK_HEADERS = {
     "ui/apps/page_chrome.h",
     # 按键视觉反馈覆盖层（工单 54：顶部凸起 + 文字牌，PageChrome 同层组件）
     "ui/apps/key_feedback_overlay.h",
+    # 框架级确认浮框 LVGL 覆盖层（工单 72：居中模态浮框，可被工单 61 复用）
+    "ui/apps/confirm_overlay.h",
     "ui/apps/page_tick_timer.h",
     "ui/apps/pomodoro_model.h",
     "ui/apps/pomodoro_page.h",

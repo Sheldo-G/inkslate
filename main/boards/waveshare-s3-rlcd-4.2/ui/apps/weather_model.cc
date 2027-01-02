@@ -1256,4 +1256,34 @@ std::string FormatWeatherForAi(const std::string& configured_city,
     return out;
 }
 
+void CommitWeatherSun(WeatherNow* cached_now, WeatherNow* fresh_now, bool now_ok,
+                      const WeatherNow& daily_sun, bool days_ok) {
+    if (cached_now == nullptr) {
+        return;
+    }
+    if (now_ok && fresh_now != nullptr) {
+        if (days_ok) {
+            if (!daily_sun.sunrise.empty()) fresh_now->sunrise = daily_sun.sunrise;
+            if (!daily_sun.sunset.empty()) fresh_now->sunset = daily_sun.sunset;
+        }
+        // 同城（或冷启 daily 先于 current 落盘时 cached_now 尚未写城市）保留已有
+        // 日出/日落，不因单次 daily 失败清空缓存；换城时不沿用旧城数据。
+        const bool same_city_or_cold =
+            cached_now->city.empty() || cached_now->city == fresh_now->city;
+        if (same_city_or_cold) {
+            if (fresh_now->sunrise.empty() && !cached_now->sunrise.empty()) {
+                fresh_now->sunrise = cached_now->sunrise;
+            }
+            if (fresh_now->sunset.empty() && !cached_now->sunset.empty()) {
+                fresh_now->sunset = cached_now->sunset;
+            }
+        }
+        *cached_now = *fresh_now;
+    } else if (days_ok) {
+        // 重试轮仅 daily 成功（或冷启 daily 先于 current 成功）：回填日出/日落到缓存。
+        if (!daily_sun.sunrise.empty()) cached_now->sunrise = daily_sun.sunrise;
+        if (!daily_sun.sunset.empty()) cached_now->sunset = daily_sun.sunset;
+    }
+}
+
 }  // namespace rlcd_ui

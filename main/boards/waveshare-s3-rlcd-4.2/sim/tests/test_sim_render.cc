@@ -1607,9 +1607,11 @@ int main() {
     app.mocks().clock.SetUnixSeconds(-1);  // 还原跟随宿主墙钟
     app.router().GoBack();                 // 回主菜单（后续人工走查起点）
     PumpFrames(app, t, 3);
-    // ---------- 12. webcfg 页（工单 08；工单 60：QR 编码带会话 token 的扫码 URL） ----------
+    // ---------- 12. webcfg 页（工单 08；工单 60：QR 编码带会话 token 的扫码 URL；
+    //               工单 72：开启动作必经框架级确认浮框） ----------
     // 12.1 设置页 textcfg（selected=9）：KEY 长按=进入编辑 → KEY 长按=确认 →
-    //      Mock 服务开启 + 跳转 webcfg 页（三入口同分发的设置页路径）
+    //      工单 72：确认浮框先行（服务不即启、停留设置页）→ 浮框内 KEY 短按确认 →
+    //      Mock 服务开启 + 跳转 webcfg 页（三入口同分发的设置页路径；专段见 12.5）
     app.router().NavigateTo("settings");
     PumpFrames(app, t, 3);
     ShortPress(app, t, rlcd_ui::Key::kBoot);  // 7 → 8
@@ -1622,6 +1624,14 @@ int main() {
     CHECK_EQ_str(settings.model().EditedKey(), "textcfg");
     LongPress(app, t, rlcd_ui::Key::kUser);   // 确认 → ExecuteAction(textcfg, open)
     PumpFrames(app, t, 6);
+    // 工单 72：确认浮框先于开启——Open 未被调用、服务未启、页面留在设置页
+    CHECK(app.confirm_overlay().visible());
+    CHECK(app.confirm_overlay().IsModalOpen());
+    CHECK_EQ_int(app.mocks().webcfg.open_count(), 0);
+    CHECK(!app.mocks().webcfg.IsRunning());
+    CHECK(app.router().current_page() == &app.settings());
+    ShortPress(app, t, rlcd_ui::Key::kUser);  // 浮框内 KEY 短按=确认 → Open + 跳页
+    CHECK(!app.confirm_overlay().visible());
     CHECK_EQ_int(app.mocks().webcfg.open_count(), 1);
     CHECK(app.mocks().webcfg.IsRunning());
     CHECK(app.router().current_page() == &app.webcfg());
@@ -1731,23 +1741,225 @@ int main() {
     PumpFrames(app, t, 4);
     CHECK_EQ_int(module_hash(), hash_a);  // 同 token → 同图案（渲染确定性）
 
-    // 12.3 页内 KEY 长按 = 关闭服务（状态行同步）
+    // 12.3 页内 KEY 长按 = 关闭服务（状态行同步；工单 72：关闭路径无模态直停）
     LongPress(app, t, rlcd_ui::Key::kUser);
     PumpFrames(app, t, 4);
     CHECK_EQ_int(app.mocks().webcfg.close_count(), 1);
     CHECK(!app.mocks().webcfg.IsRunning());
     CHECK(!webcfg.showing_running());
+    CHECK(!app.confirm_overlay().visible());   // 工单 72：关闭不弹确认框
 
-    // 12.4 KEY 长按 = 重新开启；BOOT 长按不消费 → 全局兜底 = 回主菜单（工单 30，
-    //      旧语义为返回设置页）
+    // 12.3b 开启失败反馈不得被紧随的 Refresh / 1Hz OnRedraw 冲掉（v1.5 缺陷回归；
+    //       工单 72 起开启路径 = KEY 长按弹框 → KEY 短按确认 → Open 失败回写状态行）
+    app.mocks().webcfg.SetOpenFail(true, "服务启动失败（内存不足）");
     LongPress(app, t, rlcd_ui::Key::kUser);
+    CHECK(app.confirm_overlay().visible());    // 停止态长按：确认浮框先行
+    CHECK(!app.mocks().webcfg.IsRunning());
+    ShortPress(app, t, rlcd_ui::Key::kUser);   // 确认 → StartServiceNow → Open 失败
+    CHECK(!app.confirm_overlay().visible());
+    PumpFrames(app, t, 40);  // >1s：覆盖 1Hz OnRedraw
+    CHECK(!app.mocks().webcfg.IsRunning());
+    CHECK(!webcfg.showing_running());
+    CHECK_EQ_str(webcfg.status_text().c_str(), "服务启动失败（内存不足）");
+    app.mocks().webcfg.SetOpenFail(false);
+
+    // 12.4 KEY 长按 = 重新开启（工单 72：停止态长按 → 弹框 → KEY 短按确认才开启）；
+    //      BOOT 长按不消费 → 全局兜底 = 回主菜单（工单 30，旧语义为返回设置页）
+    LongPress(app, t, rlcd_ui::Key::kUser);
+    CHECK(app.confirm_overlay().visible());    // 弹框先于开启（服务未启）
+    CHECK(!app.mocks().webcfg.IsRunning());
+    ShortPress(app, t, rlcd_ui::Key::kUser);   // 浮框内确认 → 服务开启
     PumpFrames(app, t, 4);
+    CHECK(!app.confirm_overlay().visible());
     CHECK(app.mocks().webcfg.IsRunning());
     CHECK(webcfg.showing_running());
+    CHECK_EQ_str(webcfg.status_text().c_str(), "● 服务运行中");
     LongPress(app, t, rlcd_ui::Key::kBoot);
     PumpFrames(app, t, 4);
     CHECK(app.router().current_page() == &app.menu());
     CHECK_EQ_int(app.router().back_depth(), 0);  // home 清空返回栈
+
+    // 12.5 工单 72 专段（TestConfirmOverlayWebCfgFlow）：框架级确认浮框
+    //      ConfirmOverlay 在真实 LVGL 1-bit 模拟器里的端到端断言——弹窗渲染像素 /
+    //      模态期全键拦截（BOOT 长按不回菜单、BOOT 双击不拉对话）/ BOOT 短按取消 /
+    //      15s 无操作超时自动取消（1Hz redraw 驱动 OnModalTick 倒计时）/
+    //      KEY 短按确认开启并跳页 / webcfg 页运行态长按=不弹框直停、停止态长按=
+    //      弹框 / KEY 短按确认开启 / 关闭后弹窗区像素级还原（无残影）。
+    {
+        auto& confirm72 = app.confirm_overlay();
+        // 基线：停服务（12.4 末态为开启）→ 回设置页并对位 textcfg（selected=9）
+        app.mocks().webcfg.Close();
+        app.router().NavigateTo("settings");
+        PumpFrames(app, t, 4);
+        CHECK(app.router().current_page() == &app.settings());
+        CHECK(!confirm72.visible());
+        for (int i = 0; i < 12 && settings.model().selected() != 9; ++i) {
+            ShortPress(app, t, rlcd_ui::Key::kBoot);
+        }
+        CHECK_EQ_int(settings.model().selected(), 9);
+        PumpFrames(app, t, 4);
+        const int opens72a = app.mocks().webcfg.open_count();
+        const std::vector<uint8_t> pre_modal(fb, fb + kPixels);  // 弹窗前基线帧
+
+        // 相位对齐（确定性守门）：SimApp::Step 的 1Hz redraw 与按键同帧结算——
+        // 若秒边界恰落在"长按阈值触发弹窗"那一帧（PressDown 后第 17 帧，+561ms），
+        // OnModalTick 会同帧把倒计时 15→14，remaining==15 首帧断言将随上游泵帧
+        // 历史漂移。此处把按压起点的仿真相位推进到远离秒边界（+561ms 落
+        // [150,850]ms 区间）再按下。
+        auto AlignRedrawPhase = [&app](uint32_t& tt) {
+            for (int i = 0; i < 40; ++i) {
+                const uint32_t phase = (app.sim_millis() + 561) % 1000;
+                if (phase >= 150 && phase <= 850) {
+                    return;
+                }
+                tt += 33;
+                app.Step(tt);
+            }
+        };
+
+        // (a) 触发 textcfg=open：弹窗先行——浮框打开（15s 倒计时起点）/ Open 未调 /
+        //     停留设置页 / 居中弹窗区 (33,53)-(366,246) 黑白像素齐备（非空白）
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 进编辑态
+        CHECK(settings.model().state() == SettingsState::kEdit);
+        CHECK_EQ_str(settings.model().EditedKey(), "textcfg");
+        AlignRedrawPhase(t);
+        app.PressDown(rlcd_ui::Key::kUser, t);
+        PumpFrames(app, t, 17);   // 561ms ≥ 550ms：阈值帧弹窗（同帧零间隙断言）
+        CHECK(confirm72.visible());
+        CHECK(confirm72.IsModalOpen());
+        CHECK(confirm72.IsConfirmOpen());
+        CHECK_EQ_int(confirm72.remaining_seconds(), 15);
+        app.PressUp(rlcd_ui::Key::kUser, t);
+        PumpFrames(app, t, 3);
+        CHECK(!app.mocks().webcfg.IsRunning());          // 确认前服务未开启
+        CHECK_EQ_int(app.mocks().webcfg.open_count(), opens72a);
+        CHECK(app.router().current_page() == &app.settings());
+        CHECK(settings.status_text().find("请在弹窗按 KEY 确认开启") !=
+              std::string::npos);
+        CHECK_EQ_str(confirm72.title_text().c_str(), "开启网页配置？");
+        CHECK(!confirm72.body_text().empty());
+        PixelStats modal_px = CountRegion(fb, 33, 53, 366, 246);
+        CHECK_EQ_int(modal_px.other, 0);                 // 1-bit 纯两值
+        CHECK(modal_px.white > 5000);                    // 白底卡片主体（324×184）
+        CHECK(modal_px.black > 2000);                    // 黑标题栏/黑确认胶囊/墨迹
+        {
+            char png[512];
+            std::snprintf(png, sizeof(png), "%s\\rlcd_sim_confirm_modal_snapshot.png",
+                          tmp ? tmp : ".");
+            if (rlcd_sim::WritePngFile(png, fb, SimApp::kWidth, SimApp::kHeight)) {
+                std::printf("确认弹窗快照已写出：%s\n", png);
+            }
+        }
+
+        // (b) 模态期全键拦截：BOOT 长按不走全局兜底（不回主菜单/主页），
+        //     BOOT 双击不触发 ToggleChat（对话不拉起），弹窗保持打开
+        LongPress(app, t, rlcd_ui::Key::kBoot);
+        CHECK(app.router().current_page() == &app.settings());  // 未跳 menu/home
+        CHECK(confirm72.visible());
+        const int toggles72 = app.mocks().audio.toggle_count();
+        const bool chat72 = app.mocks().audio.IsChatActive();
+        const bool demo72 = app.mocks().chat.demo_running();
+        DoublePress(app, t, rlcd_ui::Key::kBoot);
+        CHECK_EQ_int(app.mocks().audio.toggle_count(), toggles72);  // 双击被吞咽
+        CHECK(app.mocks().audio.IsChatActive() == chat72);          // 对话未激活
+        CHECK(app.mocks().chat.demo_running() == demo72);
+        CHECK(confirm72.visible());                                 // 弹窗仍在
+        CHECK(app.router().current_page() == &app.settings());
+        // 1Hz redraw 推进倒计时（累计 ~4s：remaining 递减但远未归零）
+        PumpFrames(app, t, 70);
+        CHECK(confirm72.visible());
+        CHECK(confirm72.remaining_seconds() < 15);
+        CHECK(confirm72.remaining_seconds() >= 9);
+
+        // (c) BOOT 短按 = 取消：关框 / 服务未启 / 停留设置页 / 状态行报取消
+        ShortPress(app, t, rlcd_ui::Key::kBoot);
+        CHECK(!confirm72.visible());
+        CHECK(!confirm72.IsModalOpen());
+        CHECK(!app.mocks().webcfg.IsRunning());
+        CHECK_EQ_int(app.mocks().webcfg.open_count(), opens72a);
+        CHECK(app.router().current_page() == &app.settings());
+        CHECK(settings.status_text().find("已取消开启 Web 配置") !=
+              std::string::npos);
+        // 关闭后像素还原：弹窗区与弹窗前基线帧逐像素一致（无残留/残影）。
+        // 取样 y53..241：避开设置页状态行 y246（取消文案已改写）与顶部栏/时钟。
+        {
+            bool restored = true;
+            for (int y = 53; y <= 241 && restored; ++y) {
+                for (int x = 33; x <= 366; ++x) {
+                    if (pre_modal[static_cast<size_t>(y) * SimApp::kWidth + x] !=
+                        Px(fb, x, y)) {
+                        restored = false;
+                        break;
+                    }
+                }
+            }
+            CHECK(restored);
+        }
+
+        // (d) 重触发 + 仿真时钟推进 >15s：1Hz PostRedraw 驱动 OnModalTick 倒计时
+        //     归零 → 超时自动取消（服务未启、停留设置页、状态行报取消）
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 进编辑态
+        AlignRedrawPhase(t);
+        app.PressDown(rlcd_ui::Key::kUser, t);
+        PumpFrames(app, t, 17);                          // 阈值帧 → 弹窗
+        CHECK(confirm72.visible());
+        CHECK_EQ_int(confirm72.remaining_seconds(), 15);
+        app.PressUp(rlcd_ui::Key::kUser, t);
+        PumpFrames(app, t, 340);                         // 累计 ~11.2s：倒计时进行中
+        CHECK(confirm72.visible());
+        CHECK(confirm72.remaining_seconds() < 5);
+        CHECK(confirm72.remaining_seconds() > 0);
+        PumpFrames(app, t, 200);                         // 累计 ~17.8s > 15s → 超时
+        CHECK(!confirm72.visible());
+        CHECK(!confirm72.IsModalOpen());
+        CHECK(!app.mocks().webcfg.IsRunning());          // 超时=取消，服务未开启
+        CHECK_EQ_int(app.mocks().webcfg.open_count(), opens72a);
+        CHECK(app.router().current_page() == &app.settings());
+        CHECK(settings.status_text().find("已取消开启 Web 配置") !=
+              std::string::npos);
+
+        // (e) 重触发 + KEY 短按 = 确认：关框 → 服务开启 → 路由跳 webcfg 页
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 进编辑态
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 确认 → 弹窗
+        PumpFrames(app, t, 4);
+        CHECK(confirm72.visible());
+        CHECK(!app.mocks().webcfg.IsRunning());
+        ShortPress(app, t, rlcd_ui::Key::kUser);         // 浮框确认 → Open+跳页
+        CHECK(!confirm72.visible());
+        CHECK_EQ_int(app.mocks().webcfg.open_count(), opens72a + 1);
+        CHECK(app.mocks().webcfg.IsRunning());
+        CHECK(app.router().current_page() == &app.webcfg());
+
+        // (f) webcfg 页：运行态 KEY 长按 = 立即停止（不弹框）；停止态 KEY 长按 =
+        //     弹确认框（不直启）；KEY 短按 = 确认开启（留在本页）
+        const int closes72 = app.mocks().webcfg.close_count();
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 运行 → 停止
+        CHECK(!confirm72.visible());                     // 关闭路径无确认框
+        CHECK(!confirm72.IsModalOpen());
+        CHECK(!app.mocks().webcfg.IsRunning());
+        CHECK_EQ_int(app.mocks().webcfg.close_count(), closes72 + 1);
+        LongPress(app, t, rlcd_ui::Key::kUser);          // 停止 → 弹确认框
+        PumpFrames(app, t, 2);
+        CHECK(confirm72.visible());
+        CHECK(confirm72.IsModalOpen());
+        CHECK(!app.mocks().webcfg.IsRunning());
+        CHECK(app.router().current_page() == &app.webcfg());
+        ShortPress(app, t, rlcd_ui::Key::kUser);         // 确认 → 服务开启
+        CHECK(!confirm72.visible());
+        CHECK(app.mocks().webcfg.IsRunning());
+        CHECK(webcfg.showing_running());
+        CHECK(app.router().current_page() == &app.webcfg());
+
+        // 收尾还原：停服务（运行态长按即停，不弹框）→ BOOT 长按全局兜底回主菜单
+        //（对齐 12.4 末态：下游 §13 起的页面起点/返回栈基线不漂移）
+        LongPress(app, t, rlcd_ui::Key::kUser);
+        CHECK(!app.mocks().webcfg.IsRunning());
+        CHECK(!confirm72.visible());
+        LongPress(app, t, rlcd_ui::Key::kBoot);
+        PumpFrames(app, t, 4);
+        CHECK(app.router().current_page() == &app.menu());
+        CHECK_EQ_int(app.router().back_depth(), 0);
+    }
 
     // ---------- 13. 天气页（工单 12）：布局/6 类图标/降级状态机/刷新键位 ----------
     // 进程 TZ 固定为 UTC+8：预报列"今天偏移"依赖本地日期，跨机器可复现
@@ -1997,6 +2209,28 @@ int main() {
         app.mocks().weather.SetNow(ok);
         PumpFrames(app, t, 40);
         CHECK(wx.status() == rlcd_ui::WeatherStatus::kLive);
+
+        // 13.6b 空/残缺预报不残留悬空图标（v1.5 缺陷回归）
+        const auto saved_forecast = app.mocks().weather.GetForecast();
+        app.mocks().weather.SetForecast({});
+        PumpFrames(app, t, 40);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(!wx.col_icon_visible(i));
+        }
+        if (saved_forecast.size() >= 2) {
+            app.mocks().weather.SetForecast({saved_forecast[0], saved_forecast[1]});
+            PumpFrames(app, t, 40);
+            CHECK(wx.col_icon_visible(0));
+            CHECK(wx.col_icon_visible(1));
+            CHECK(!wx.col_icon_visible(2));
+            CHECK(!wx.col_icon_visible(3));
+            CHECK(!wx.col_icon_visible(4));
+        }
+        app.mocks().weather.SetForecast(saved_forecast);
+        PumpFrames(app, t, 40);
+        for (int i = 0; i < 5 && i < static_cast<int>(saved_forecast.size()); ++i) {
+            CHECK(wx.col_icon_visible(i));
+        }
     }
 
     // 13.7 工单 44 ④：折线图边界态与降级（缺数据/全零降水/恒温/零下/极值/标记移动）
@@ -3331,18 +3565,22 @@ int main() {
 
         // 19.5 b2 图标状态行：条件图标随启停出现/消失 + 充电闪电 + 无闪烁
         CHECK_EQ_int(home.status_row().size(), 2);
+        CHECK(home.battery_label_visible());
         std::string msg;
         app.mocks().recorder.StartRecording(&msg);
         PumpFrames(app, t, 10);
         CHECK_EQ_int(home.status_row().size(), 3);
         CHECK(home.status_row()[2].icon == rlcd_ui::StatusIconId::kRecorder);
+        CHECK(home.battery_label_visible());  // 尾部无文本条件图标不得误隐藏电量 %
         app.mocks().webcfg.Open(&msg);
         PumpFrames(app, t, 10);
         CHECK_EQ_int(home.status_row().size(), 4);
+        CHECK(home.battery_label_visible());
         app.mocks().pomodoro.Start(25, false);
         PumpFrames(app, t, 10);
         CHECK_EQ_int(home.status_row().size(), 5);
         CHECK(home.status_row()[4].icon == rlcd_ui::StatusIconId::kPomodoro);
+        CHECK(home.battery_label_visible());
         // 无闪烁：同态相邻两帧（250ms+）b2 行逐像素一致
         const std::vector<uint8_t> b2_a(fb + 265 * SimApp::kWidth,
                                         fb + 265 * SimApp::kWidth + 24 * SimApp::kWidth);

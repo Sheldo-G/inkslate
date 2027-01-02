@@ -159,6 +159,11 @@ void UiRouter::ExecuteKey(const KeyEvent& key) {
     if (key_observer_ != nullptr) {
         key_observer_->OnKeyEvent(key);
     }
+    // 框架级模态确认浮框拦截（工单 72）：打开期间优先消费全部按键，
+    // 阻止透传到页面 OnKey 与 ApplyGlobalFallback（关闭后自然恢复路由）。
+    if (modal_interceptor_ != nullptr && modal_interceptor_->OnModalKey(key)) {
+        return;
+    }
     Page* current = current_page_.load();
     if (current == nullptr) {
         return;
@@ -204,6 +209,10 @@ void UiRouter::SetChatFlow(ChatFeed* chat_feed, const char* chat_page_id,
 }
 
 void UiRouter::ExecuteRedraw() {
+    // 模态确认浮框 1Hz 超时倒计时（工单 72）：即便无页面切换也持续推进。
+    if (modal_interceptor_ != nullptr) {
+        modal_interceptor_->OnModalTick();
+    }
     Page* current = current_page_.load();
     if (current == nullptr) {
         return;

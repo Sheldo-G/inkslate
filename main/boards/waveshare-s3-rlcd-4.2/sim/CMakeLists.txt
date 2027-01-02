@@ -65,11 +65,15 @@ add_library(sim_core STATIC
     "${RLCD_BOARD_DIR}/ui/framework/key_feedback_model.cc"
     "${RLCD_BOARD_DIR}/ui/framework/delete_rhythm.cc"
     "${RLCD_BOARD_DIR}/ui/framework/chat_flow_policy.cc"
+    # 框架级二次确认浮框纯状态机与入口策略（工单 72；可被工单 61 复用）
+    "${RLCD_BOARD_DIR}/ui/framework/confirm_modal_model.cc"
     "${RLCD_BOARD_DIR}/ui/apps/hello_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/list_demo_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/page_chrome.cc"
     # 按键视觉反馈覆盖层（工单 54）：顶部凸起 + 长按/双击文字牌（与真机同源）
     "${RLCD_BOARD_DIR}/ui/apps/key_feedback_overlay.cc"
+    # 框架级二次确认浮框覆盖层（工单 72：1-bit 居中双框模态，与真机同源）
+    "${RLCD_BOARD_DIR}/ui/apps/confirm_overlay.cc"
     "${RLCD_BOARD_DIR}/ui/apps/menu_model.cc"
     "${RLCD_BOARD_DIR}/ui/apps/menu_page.cc"
     "${RLCD_BOARD_DIR}/ui/apps/music_model.cc"

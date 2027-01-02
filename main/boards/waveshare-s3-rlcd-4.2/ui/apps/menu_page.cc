@@ -330,6 +330,7 @@ bool MenuPage::Destroy() {
     slide_built_ = false;
     grid_built_ = false;
     built_count_ = 0;
+    battery_cache_.Reset();
     return true;
 }
 

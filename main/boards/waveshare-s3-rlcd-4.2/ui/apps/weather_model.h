@@ -234,6 +234,15 @@ std::string FormatWeatherForAi(const std::string& configured_city,
                                const WeatherNow& now,
                                const std::vector<WeatherForecastDay>& forecast);
 
+// 端点独立提交时的日出/日落合并（v1.5 缺陷修复）：
+// - now_ok && days_ok：fresh_now 吸收 daily_sun 的日出/日落（空则同城保留旧值）；
+// - now_ok && !days_ok：同城（或首次缓存无城市）保留 cached_now 已有日出/日落，
+//   不因单次 daily 失败把缓存日出/日落清零；
+// - !now_ok && days_ok：重试轮仅 daily 成功时把 daily_sun 回填进 cached_now
+//   （无论 cached_now.valid 是否已就绪——daily 先到、current 后到亦自动衔接）。
+void CommitWeatherSun(WeatherNow* cached_now, WeatherNow* fresh_now, bool now_ok,
+                      const WeatherNow& daily_sun, bool days_ok);
+
 }  // namespace rlcd_ui
 
 #endif  // RLCD_UI_APPS_WEATHER_MODEL_H

@@ -784,6 +784,7 @@ void HomePage::RefreshStatusRow() {
 
     // ---- 布局：固定顺序左起摆放；未出现的图标隐藏 ----
     bool placed[kStatusIconKindCount] = {};
+    bool placed_batt_text = false;
     int cursor = HomeGeometry::kStatusRowX0;
     for (const StatusRowItem& item : row) {
         const int slot = static_cast<int>(item.icon);
@@ -799,16 +800,18 @@ void HomePage::RefreshStatusRow() {
         lv_obj_remove_flag(status_img_[slot], LV_OBJ_FLAG_HIDDEN);
         cursor += HomeGeometry::kStatusIconSize + 2;
         if (!item.text.empty()) {
+            placed_batt_text = true;
             if (batt_label_ != nullptr) {
                 lv_label_set_text(batt_label_, item.text.c_str());
                 lv_obj_set_pos(batt_label_, cursor, HomeGeometry::kStatusRowY + 4);
                 lv_obj_remove_flag(batt_label_, LV_OBJ_FLAG_HIDDEN);
             }
             cursor += 36 + HomeGeometry::kStatusIconGap - 2;
-        } else if (batt_label_ != nullptr) {
-            lv_obj_add_flag(batt_label_, LV_OBJ_FLAG_HIDDEN);
         }
         cursor += HomeGeometry::kStatusIconGap - 2;
+    }
+    if (!placed_batt_text && batt_label_ != nullptr) {
+        lv_obj_add_flag(batt_label_, LV_OBJ_FLAG_HIDDEN);
     }
     for (int i = 0; i < kStatusIconKindCount; ++i) {
         if (!placed[i] && status_img_[i] != nullptr) {
@@ -835,6 +838,10 @@ bool HomePage::weather_widgets_visible() const {
     }
     return !lv_obj_has_flag(weather_img_, LV_OBJ_FLAG_HIDDEN) &&
            !lv_obj_has_flag(temp_label_, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool HomePage::battery_label_visible() const {
+    return batt_label_ != nullptr && !lv_obj_has_flag(batt_label_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void HomePage::PollTimerCb(lv_timer_t* timer) {

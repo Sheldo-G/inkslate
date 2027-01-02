@@ -9,10 +9,14 @@ namespace rlcd_ui {
 namespace host {
 namespace control {
 
-// Web 配置开启（工单 08）：三入口（串口 webcfg on / MCP self.webconfig.open /
-// 设置页 textcfg 动作）共用——启动 HTTP 服务 + 跳转 webcfg 框架页（URL+二维码）。
-// 跨域导出：settings 域 ApplySettingKeyValue 的 textcfg=open 动作调用。
+// Web 配置直启（串口 webcfg on / selftest / 确认浮框 on_confirm 回调）：
+// 启动 HTTP 服务（内部自动退出语音会话+暂停唤醒词）+ 跳转 webcfg 框架页。
 bool OpenWebConfig(std::string* message);
+
+// 工单 72：语音 MCP 入口专用（self.webconfig.open / self.settings.set(textcfg,open)）。
+// 仅向 UI 线程投递确认浮框，不立即启动 httpd、不自动退出当前对话——让 TTS 完整
+// 播报提示后，由用户手动短按 KEY 键触发 OpenWebConfig（BOOT 短按或 15s 超时取消）。
+bool RequestWebConfigConfirmFromMcp(std::string* message);
 
 void RegisterWebCfgCommands();   // 串口命令 + help 片段
 void RegisterWebCfgMcpTools();   // MCP self.webconfig.open

@@ -147,6 +147,9 @@ public:
 
     void EnableWakeWordDetection(bool enable);
     void EnableVoiceProcessing(bool enable);
+    // 工单 72：会话回 Idle 时停机并销毁语音处理器（AfeAudioProcessor）及陈旧上行队列，
+    // 回收内部 SRAM，供 WebConfig httpd / 推流 / 长期运行复用；下次会话按需重建。
+    void ReleaseVoiceProcessor();
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 

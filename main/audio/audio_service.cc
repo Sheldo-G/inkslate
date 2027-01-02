@@ -235,6 +235,11 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
         codec_->EnableInput(true);
+        if (!codec_->input_enabled()) {
+            // 工单 72：瞬态 DMA 堆不足被延迟开启，短退避后由 AudioInputTask 重试
+            vTaskDelay(pdMS_TO_TICKS(200));
+            return false;
+        }
     }
 
     if (codec_->input_sample_rate() != sample_rate) {
@@ -331,10 +336,14 @@ void AudioService::AudioInputTask() {
             std::vector<int16_t> data;
             int samples = wake_word_->GetFeedSize();
             if (samples > 0) {
+                // 工单 72：ReadAudioData 失败（含 EnableInput 被 DMA 堆守卫延迟）
+                // 时回环重试，勿落入 "Should not be here" 永久杀死输入任务
                 if (ReadAudioData(data, 16000, samples)) {
                     wake_word_->Feed(data);
-                    continue;
                 }
+                continue;
+            } else if ((xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING) == 0) {
+                continue;
             }
         }
 
@@ -343,10 +352,14 @@ void AudioService::AudioInputTask() {
             std::vector<int16_t> data;
             int samples = audio_processor_->GetFeedSize();
             if (samples > 0) {
+                // 工单 72：同上——读失败短退避回环重试，不退出输入任务
                 if (ReadAudioData(data, 16000, samples)) {
                     audio_processor_->Feed(std::move(data));
-                    continue;
                 }
+                continue;
+            } else if ((xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING) == 0) {
+                // 工单 72：ReleaseVoiceProcessor 并发清位+释放 AFE 时安全回环，勿退出输入任务
+                continue;
             }
         }
 
@@ -685,6 +698,12 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             // 工单 26：初始化失败（如 AFE 任务栈 OOM，GetFeedSize()==0）时不置位，
             // 下个会话重试；失败路径本身已在 AfeAudioProcessor 内显式报错并自清理。
             audio_processor_initialized_ = audio_processor_->GetFeedSize() > 0;
+            if (!audio_processor_initialized_) {
+                // 工单 72：初始化失败仍置 RUNNING 位会让 AudioInputTask 拿到
+                // GetFeedSize()==0 而落入致命分支——直接跳过启动，下个会话重试
+                ESP_LOGE(TAG, "Voice processor not initialized, skipping start");
+                return;
+            }
         }
 
         /* We should make sure no audio is playing */
@@ -704,6 +723,20 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         audio_processor_->Stop();
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     }
+}
+
+void AudioService::ReleaseVoiceProcessor() {
+    xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+    if (audio_processor_) {
+        audio_processor_->Release();
+    }
+    audio_processor_initialized_ = false;
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        audio_encode_queue_.clear();
+        audio_send_queue_.clear();
+    }
+    audio_queue_cv_.notify_all();
 }
 
 void AudioService::EnableAudioTesting(bool enable) {

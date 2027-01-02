@@ -469,15 +469,38 @@ void SettingsPage::ExecuteAction(const std::string& key, const std::string& valu
             SetStatus("Web 配置服务不可用");
             return;
         }
-        std::string message;
-        if (ctx_.webcfg->Open(&message)) {
-            SetStatus(message.empty() ? "Web 配置已开启" : message);
-            if (ctx_.nav != nullptr) {
-                ctx_.nav->NavigateTo(WebConfigPage::kPageId);  // 跳 QR 框架页
+        auto open_now = [this]() {
+            std::string message;
+            if (ctx_.webcfg->Open(&message)) {
+                SetStatus(message.empty() ? "Web 配置已开启" : message);
+                if (ctx_.nav != nullptr) {
+                    ctx_.nav->NavigateTo(WebConfigPage::kPageId);  // 跳 QR 框架页
+                }
+            } else {
+                SetStatus(message.empty() ? "Web 配置开启失败" : message);
             }
-        } else {
-            SetStatus(message.empty() ? "Web 配置开启失败" : message);
+        };
+        // 已运行则直接跳转展示 QR，无需重复确认
+        if (ctx_.webcfg->IsRunning()) {
+            if (ctx_.nav != nullptr) {
+                ctx_.nav->NavigateTo(WebConfigPage::kPageId);
+            }
+            return;
         }
+        // 工单 72：UI 手动入口（无论 Idle 或对话中）走框架级确认浮框
+        const bool dialogue_active = (ctx_.audio != nullptr && ctx_.audio->IsChatActive());
+        if (ctx_.confirm != nullptr &&
+            DecideWebCfgStart(WebCfgTriggerSource::kUiManual, dialogue_active) ==
+                WebCfgStartDecision::kShowConfirmModal) {
+            auto req = MakeWebCfgConfirmRequest(
+                dialogue_active, std::move(open_now),
+                [this]() { SetStatus("已取消开启 Web 配置"); });
+            if (ctx_.confirm->ShowConfirm(std::move(req))) {
+                SetStatus("请在弹窗按 KEY 确认开启");
+            }
+            return;
+        }
+        open_now();
         return;
     }
     if (ctx_.system == nullptr) {

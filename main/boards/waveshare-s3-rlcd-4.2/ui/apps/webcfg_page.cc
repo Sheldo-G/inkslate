@@ -118,6 +118,7 @@ void WebConfigPage::OnEnter() {
         return;  // 框架保证 Build 先于 OnEnter；防御式判空
     }
     lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
+    last_error_.clear();
     Refresh();
 }
 
@@ -144,6 +145,7 @@ bool WebConfigPage::Destroy() {
     remain_label_ = nullptr;
     note_label_ = nullptr;
     chrome_.Destroy();
+    last_error_.clear();
     last_remaining_ = 0xFFFFFFFFu;
     return true;
 }
@@ -204,7 +206,14 @@ void WebConfigPage::Refresh() {
 #endif
     }
 
-    status_text_ = showing_running_ ? "● 服务运行中" : "○ 服务未运行";
+    if (showing_running_) {
+        last_error_.clear();
+        status_text_ = "● 服务运行中";
+    } else if (!last_error_.empty()) {
+        status_text_ = last_error_;
+    } else {
+        status_text_ = "○ 服务未运行";
+    }
     lv_label_set_text(status_label_, status_text_.c_str());
 
     const std::string note = ctx_.webcfg != nullptr
@@ -235,6 +244,19 @@ void WebConfigPage::UpdateRemaining(bool force) {
     }
 }
 
+void WebConfigPage::StartServiceNow() {
+    if (ctx_.webcfg == nullptr) {
+        return;
+    }
+    std::string message;
+    if (ctx_.webcfg->Open(&message)) {
+        last_error_.clear();
+    } else {
+        last_error_ = message.empty() ? "启动失败，请稍后重试" : message;
+    }
+    Refresh();
+}
+
 void WebConfigPage::ToggleService() {
     if (ctx_.webcfg == nullptr) {
         status_text_ = "Web 配置服务不可用";
@@ -244,18 +266,26 @@ void WebConfigPage::ToggleService() {
         return;
     }
     if (ctx_.webcfg->IsRunning()) {
+        last_error_.clear();
         ctx_.webcfg->Close();
-    } else {
-        std::string message;
-        ctx_.webcfg->Open(&message);
-        if (!message.empty()) {
-            status_text_ = message;
-            if (status_label_ != nullptr) {
-                lv_label_set_text(status_label_, status_text_.c_str());
-            }
-        }
+        Refresh();
+        return;
     }
-    Refresh();
+    // 工单 72：UI 手动开启入口走框架级确认浮框（关闭服务不弹窗）
+    const bool dialogue_active = (ctx_.audio != nullptr && ctx_.audio->IsChatActive());
+    if (ctx_.confirm != nullptr &&
+        DecideWebCfgStart(WebCfgTriggerSource::kUiManual, dialogue_active) ==
+            WebCfgStartDecision::kShowConfirmModal) {
+        auto req = MakeWebCfgConfirmRequest(
+            dialogue_active, [this]() { StartServiceNow(); },
+            [this]() {
+                last_error_.clear();
+                Refresh();
+            });
+        ctx_.confirm->ShowConfirm(std::move(req));
+        return;
+    }
+    StartServiceNow();
 }
 
 }  // namespace rlcd_ui

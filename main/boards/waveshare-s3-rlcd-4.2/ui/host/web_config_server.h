@@ -105,6 +105,9 @@ private:
     WebConfigModel model_;
     void* server_ = nullptr;           // httpd_handle_t（避免头文件外泄 esp_http_server）
     void* idle_timer_ = nullptr;       // esp_timer_handle_t
+    // 工单 72：Start 的锁外重段（拆语音会话 + httpd_start）执行中标志——并发
+    // 二次 Start 直接拒绝（"正在启动，请稍候"），避免双 httpd/双拆会话。
+    bool starting_ = false;
     UiRouter* router_ = nullptr;
     CustomLcdDisplay* display_ = nullptr;
 };

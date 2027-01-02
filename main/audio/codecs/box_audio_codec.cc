@@ -1,6 +1,7 @@
 #include "box_audio_codec.h"
 
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <driver/i2c_master.h>
 #include <driver/i2s_tdm.h>
 
@@ -190,6 +191,23 @@ void BoxAudioCodec::EnableInput(bool enable) {
         return;
     }
     if (enable) {
+        // 工单 29 / 工单 72：esp_codec_dev v1.5.4 在 i2s_channel_reconfig_std_slot
+        // 分配 DMA 描述符失败时直接执行 `*(int *)0 = 0`（StoreProhibited panic）。
+        // 若 webcfg off 恢复唤醒词时恰逢后台 QWeather TLS 等瞬态堆谷点，延后开启并
+        // 交由 AudioService::ReadAudioData 退避重试，避免崩溃重启。
+        constexpr size_t kMinDmaFreeBytes = 18 * 1024;
+        constexpr size_t kMinDmaLargestBytes = 10 * 1024;
+        const size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        const size_t dma_largest =
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (dma_free < kMinDmaFreeBytes || dma_largest < kMinDmaLargestBytes) {
+            ESP_LOGW(TAG,
+                     "EnableInput deferred: low DMA heap (free=%u largest=%u, need>=%u/%u)",
+                     static_cast<unsigned>(dma_free), static_cast<unsigned>(dma_largest),
+                     static_cast<unsigned>(kMinDmaFreeBytes),
+                     static_cast<unsigned>(kMinDmaLargestBytes));
+            return;
+        }
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
             .channel = 4,

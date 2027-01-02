@@ -22,6 +22,7 @@
 //   天气站一并拆除；开机默认主菜单，框架常驻激活）。
 #include <cstdint>
 
+#include "ui/framework/confirm_modal_model.h"  // 工单 72：框架级确认浮框投递接口
 #include "ui/framework/key_event.h"
 #include "ui/framework/touch_gesture_model.h"  // 工单 63：TouchSample/手势模型（分发契约单一实现）
 
@@ -59,6 +60,10 @@ void PostTouchSample(const TouchSample& sample);
 
 // DataUpdateTask 周期调用（1Hz / 省电 0.2Hz）：有框架页面激活时投递重绘。
 void RequestRedraw();
+
+// 工单 72：跨线程向 UI 线程投递框架级确认浮框（供 MCP 等非 UI 入口调用）。
+// 若当前已有弹窗打开（原子判重）或宿主未初始化，直接返回 false 不覆盖原弹窗。
+bool PostShowConfirm(ConfirmRequest request);
 
 }  // namespace host
 }  // namespace rlcd_ui

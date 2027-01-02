@@ -3,7 +3,9 @@
 #include <esp_heap_caps.h>
 #include <freertos/idf_additions.h>  // 工单 33：xTaskCreateWithCaps（PSRAM 任务栈）
 
-#define PROCESSOR_RUNNING 0x01
+#define PROCESSOR_RUNNING (1 << 0)
+#define PROCESSOR_EXIT    (1 << 1)
+#define PROCESSOR_EXITED  (1 << 2)
 
 #define TAG "AfeAudioProcessor"
 
@@ -13,10 +15,20 @@ AfeAudioProcessor::AfeAudioProcessor()
 }
 
 void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
+    // 工单 72：幂等懒重建——已就绪直接复用，残留半初始化态先清理。
+    if (afe_data_ != nullptr && task_running_) {
+        return;
+    }
+    if (afe_data_ != nullptr || task_running_) {
+        Release();
+    }
+
     codec_ = codec;
     frame_samples_ = frame_duration_ms * 16000 / 1000;
+    is_speaking_ = false;
 
     // Pre-allocate output buffer capacity
+    output_buffer_.clear();
     output_buffer_.reserve(frame_samples_);
 
     int ref_num = codec_->input_reference() ? 1 : 0;
@@ -31,7 +43,8 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
 
     srmodel_list_t *models;
     if (models_list == nullptr) {
-        models = esp_srmodel_init("model");
+        owned_models_ = esp_srmodel_init("model");
+        models = owned_models_;
     } else {
         models = models_list;
     }
@@ -74,58 +87,118 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
     afe_config->vad_init = true;
 #endif
 
-    afe_iface_ = esp_afe_handle_from_config(afe_config);
-    afe_data_ = afe_iface_->create_from_config(afe_config);
+    {
+        std::lock_guard<std::mutex> lock(afe_mutex_);
+        afe_iface_ = esp_afe_handle_from_config(afe_config);
+        afe_data_ = (afe_iface_ != nullptr) ? afe_iface_->create_from_config(afe_config) : nullptr;
+    }
+    // 工单 72：create_from_config 已拷贝配置，必须立即释放 afe_config（含 mic_ids/ref_ids），
+    // 防止多次会话 Initialize/Release 循环泄漏堆内存。
+    afe_config_free(afe_config);
+
+    if (afe_data_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create AFE data (internal free=%u largest=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return;
+    }
+
     ESP_LOGI(TAG, "AFE created: internal free=%u minimal=%u psram free=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
-    // 工单 26：任务栈创建失败必须显式暴露——基线实测 free=55B 时 4096B 栈 OOM，
-    // xTaskCreate 静默失败导致 fetch 永不消费（FEED ring buffer full 洪流、会话僵尸）。
-    // 失败时销毁 AFE 并置空 afe_data_：GetFeedSize 返回 0（输入任务安全跳过）、
-    // Feed 早退，会话降级可恢复（下次 EnableVoiceProcessing 重建），不再僵尸。
-    // 工单 33：任务栈优先 PSRAM（WithCaps，工单 37/38 同款模式）——本任务会话期
-    // 常驻，4KB 内部栈迁出直接抬升会话窗与首次会话后的平台期水位（t35/t38 实测
-    // 首次会话后稳态仅 ~8.5KB）。AudioProcessorTask 为常驻循环，vTaskDelete 分支
-    // 为不可达防御码（保留普通删除以兼容回退路径）。PSRAM 失败回退内部栈，两级
-    // 均失败才走下方显式降级。
+    xEventGroupClearBits(event_group_, PROCESSOR_RUNNING | PROCESSOR_EXIT | PROCESSOR_EXITED);
+
+    // 工单 26/33/72：任务栈优先 PSRAM（WithCaps），失败回退内部栈；任务退出时按
+    // task_ext_stack_ 配对调用 vTaskDeleteWithCaps(NULL) / vTaskDelete(NULL)，
+    // 使 Release() 可干净回收任务栈与 AFE 内部缓冲，无泄漏、无堆损坏。
     auto comm_entry = [](void* arg) {
-        auto this_ = (AfeAudioProcessor*)arg;
-        this_->AudioProcessorTask();
-        vTaskDelete(NULL);
+        auto* self = static_cast<AfeAudioProcessor*>(arg);
+        const bool ext_stack = self->task_ext_stack_;
+        self->AudioProcessorTask();
+        xEventGroupSetBits(self->event_group_, PROCESSOR_EXITED);
+        if (ext_stack) {
+            vTaskDeleteWithCaps(NULL);
+        } else {
+            vTaskDelete(NULL);
+        }
     };
+    task_ext_stack_ = true;
+    task_running_ = true;
     BaseType_t created = xTaskCreateWithCaps(
         comm_entry, "audio_communication", 4096, this, 3, NULL,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
+        task_ext_stack_ = false;
         created = xTaskCreate(comm_entry, "audio_communication", 4096, this, 3, NULL);
     }
     if (created != pdPASS) {
+        task_running_ = false;
         ESP_LOGE(TAG, "Failed to create audio_communication task (internal free=%u), destroying AFE",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        std::lock_guard<std::mutex> lock(afe_mutex_);
         afe_iface_->destroy(afe_data_);
         afe_data_ = nullptr;
+        afe_iface_ = nullptr;
         return;
     }
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {
-    if (afe_data_ != nullptr) {
-        afe_iface_->destroy(afe_data_);
-    }
+    Release();
     vEventGroupDelete(event_group_);
 }
 
+void AfeAudioProcessor::Release() {
+    if (!task_running_ && afe_data_ == nullptr && owned_models_ == nullptr) {
+        return;
+    }
+    xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
+    xEventGroupSetBits(event_group_, PROCESSOR_EXIT);
+    if (task_running_) {
+        EventBits_t exited = xEventGroupWaitBits(
+            event_group_, PROCESSOR_EXITED, pdTRUE, pdTRUE, pdMS_TO_TICKS(500));
+        if ((exited & PROCESSOR_EXITED) == 0) {
+            ESP_LOGW(TAG, "Timed out waiting for audio_communication task exit");
+        }
+        task_running_ = false;
+        // 给 FreeRTOS 空闲任务一个 tick 完成自删除任务 TCB/栈回收
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(afe_mutex_);
+        if (afe_data_ != nullptr && afe_iface_ != nullptr) {
+            afe_iface_->destroy(afe_data_);
+        }
+        afe_data_ = nullptr;
+        afe_iface_ = nullptr;
+        output_buffer_.clear();
+        output_buffer_.shrink_to_fit();
+        is_speaking_ = false;
+        if (owned_models_ != nullptr) {
+            esp_srmodel_deinit(owned_models_);
+            owned_models_ = nullptr;
+        }
+    }
+    xEventGroupClearBits(event_group_, PROCESSOR_EXIT | PROCESSOR_EXITED);
+    ESP_LOGI(TAG, "AFE released: internal free=%u largest=%u psram free=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 size_t AfeAudioProcessor::GetFeedSize() {
-    if (afe_data_ == nullptr) {
+    std::lock_guard<std::mutex> lock(afe_mutex_);
+    if (afe_data_ == nullptr || afe_iface_ == nullptr) {
         return 0;
     }
     return afe_iface_->get_feed_chunksize(afe_data_);
 }
 
 void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
-    if (afe_data_ == nullptr) {
+    std::lock_guard<std::mutex> lock(afe_mutex_);
+    if (afe_data_ == nullptr || afe_iface_ == nullptr) {
         return;
     }
     afe_iface_->feed(afe_data_, data.data());
@@ -137,13 +210,14 @@ void AfeAudioProcessor::Start() {
 
 void AfeAudioProcessor::Stop() {
     xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
-    if (afe_data_ != nullptr) {
+    std::lock_guard<std::mutex> lock(afe_mutex_);
+    if (afe_data_ != nullptr && afe_iface_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
 }
 
 bool AfeAudioProcessor::IsRunning() {
-    return xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING;
+    return (xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) != 0;
 }
 
 void AfeAudioProcessor::OnOutput(std::function<void(PsramVector<int16_t>&& data)> callback) {
@@ -161,16 +235,23 @@ void AfeAudioProcessor::AudioProcessorTask() {
         feed_size, fetch_size);
 
     while (true) {
-        xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE, portMAX_DELAY);
+        EventBits_t bits = xEventGroupWaitBits(
+            event_group_, PROCESSOR_RUNNING | PROCESSOR_EXIT,
+            pdFALSE, pdFALSE, portMAX_DELAY);
+        if (bits & PROCESSOR_EXIT) {
+            break;
+        }
 
-        auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
+        // 工单 72：有界等待 50ms，避免 Release() 发退出信号时永久卡死在 portMAX_DELAY。
+        auto res = afe_iface_->fetch_with_delay(afe_data_, pdMS_TO_TICKS(50));
+        EventBits_t after = xEventGroupGetBits(event_group_);
+        if (after & PROCESSOR_EXIT) {
+            break;
+        }
+        if ((after & PROCESSOR_RUNNING) == 0) {
             continue;
         }
         if (res == nullptr || res->ret_value == ESP_FAIL) {
-            if (res != nullptr) {
-                ESP_LOGI(TAG, "Error code: %d", res->ret_value);
-            }
             continue;
         }
 
@@ -209,7 +290,8 @@ void AfeAudioProcessor::AudioProcessorTask() {
 }
 
 void AfeAudioProcessor::EnableDeviceAec(bool enable) {
-    if (afe_data_ == nullptr) {  // 工单 26：创建失败后守卫，防止空指针解引用
+    std::lock_guard<std::mutex> lock(afe_mutex_);
+    if (afe_data_ == nullptr || afe_iface_ == nullptr) {  // 工单 26/72：未建或已释放守卫
         ESP_LOGE(TAG, "AFE data is null, cannot toggle device AEC");
         return;
     }

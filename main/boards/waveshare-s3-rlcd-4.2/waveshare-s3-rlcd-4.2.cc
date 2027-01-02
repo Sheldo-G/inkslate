@@ -30,6 +30,7 @@
 #include "ui/framework/ui_router.h"     // UiRouter 完整类型（host::Router() 返回指针）
 #include "ui/host/device_services.h"    // LogHeapProbe（工单 25 基线归因打点）
 #include "ui/host/ui_host.h"  // App 化 UI 框架：按键分发入口（工单 02）
+#include "ui/host/web_config_server.h"  // WebConfig 运行期维持 WiFi 高性能档
 
 #define TAG "waveshare_rlcd_4_2"
 
@@ -45,6 +46,7 @@ private:
     CustomLcdDisplay *display_;
     adc_oneshot_unit_handle_t adc1_handle;
     adc_cali_handle_t cali_handle;
+    std::mutex battery_mutex_;  // 串行化 ADC 读取与静态 EMA 状态（batt_cache/MCP/legacy 并发调用）
 
     void InitializeI2c() {
         // I2C 总线初始化
@@ -430,6 +432,7 @@ private:
     }
 
     uint8_t BatterygetPercent() {
+        std::lock_guard<std::mutex> lock(battery_mutex_);
         // 静态变量用于指数移动平均（EMA）滤波，消除 ADC 噪声导致的电量漂移
         static float ema_voltage = 0.0f;    // 平滑后的电压值
         static bool ema_initialized = false;
@@ -510,6 +513,16 @@ public:
         discharging = !charging;
         level = (int)BatterygetPercent();
         return true;
+    }
+
+    // WebConfig HTTP 服务运行期保持 WiFi PERFORMANCE，避免语音结束/空闲切换
+    // 回 LOW_POWER（1024ms listen_interval）导致手机刷新配置页卡顿。
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level != PowerSaveLevel::PERFORMANCE &&
+            rlcd_ui::host::WebConfigServer::Instance().IsRunning()) {
+            level = PowerSaveLevel::PERFORMANCE;
+        }
+        WifiBoard::SetPowerSaveLevel(level);
     }
 
     // v1.5 缺陷 #2：在设备状态 JSON 中透出用户配置的天气城市与当前实况摘要，

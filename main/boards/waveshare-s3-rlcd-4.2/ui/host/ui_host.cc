@@ -12,6 +12,7 @@
 #include "custom_lcd_display.h"   // rlcd()（开机对比度）/ 音乐页显隐宿主
 #include "display.h"              // DisplayLockGuard
 #include "ui/apps/calendar_page.h"
+#include "ui/apps/confirm_overlay.h"
 #include "ui/apps/dayview_page.h"
 #include "ui/apps/hello_page.h"
 #include "ui/apps/home_page.h"
@@ -46,6 +47,7 @@ namespace {
 // 进程生命周期单例（设备从不 teardown；避免堆分配失败路径）
 PageRegistry g_registry;
 UiRouter* g_router = nullptr;
+ConfirmOverlay* g_confirm = nullptr;  // 工单 72：跨线程 PostShowConfirm 落点
 CustomLcdDisplay* g_display = nullptr;
 lv_obj_t* g_ui_root = nullptr;
 
@@ -179,6 +181,14 @@ void Initialize(CustomLcdDisplay* display) {
     // 菜单排布重载）经 router PostTask 投递；须在任何页面激活前完成。
     DeviceSystemBind(display, &router, &g_registry);
 
+    // 框架级二次确认浮框（工单 72；可被工单 61 远端配对复用）：挂 screen
+    // 于 ui_root 之后、KeyFeedbackOverlay 之前——浮于所有页面之上，但让顶部
+    // 按键凸起反馈仍能清晰显示。同时注册到 UiRouter（模态拦截）与 AppContext。
+    static ConfirmOverlay confirm_overlay;
+    confirm_overlay.Build(lv_screen_active());
+    g_confirm = &confirm_overlay;
+    router.SetModalInterceptor(&confirm_overlay);
+
     AppContext ctx;
     ctx.nav = &router;
     ctx.settings = DeviceSettings();
@@ -193,6 +203,7 @@ void Initialize(CustomLcdDisplay* display) {
     ctx.webcfg = DeviceWebConfig();  // 工单 08：Web 配置服务（HTTP 按需开启）
     ctx.pics = DevicePics();         // 工单 17：图片浏览（SD JPEG 列表 + esp_new_jpeg 解码）
     ctx.memo = DeviceMemo();         // 工单 43：备忘（NVS JSON 轻量待办）
+    ctx.confirm = &confirm_overlay;  // 工单 72：框架级二次确认浮框
     ctx.log = DeviceLog();
 
     // 按键视觉反馈覆盖层（工单 54）：框架级组件（PageChrome 同层），挂 screen
@@ -373,6 +384,20 @@ void RequestRedraw() {
         return;
     }
     g_router->PostRedraw();  // 无活动页面时内部短路
+}
+
+bool PostShowConfirm(ConfirmRequest request) {
+    if (g_router == nullptr || g_confirm == nullptr) {
+        return false;
+    }
+    if (g_confirm->IsConfirmOpen()) {
+        return false;
+    }
+    ConfirmOverlay* overlay = g_confirm;
+    g_router->PostTask([overlay, req = std::move(request)]() mutable {
+        overlay->ShowConfirm(std::move(req));
+    });
+    return true;
 }
 
 }  // namespace host

@@ -1,6 +1,7 @@
 #ifndef RLCD_UI_FRAMEWORK_APP_CONTEXT_H
 #define RLCD_UI_FRAMEWORK_APP_CONTEXT_H
 
+#include "ui/framework/confirm_modal_model.h"
 #include "ui/framework/log_sink.h"
 #include "ui/framework/services.h"
 
@@ -23,6 +24,7 @@ struct AppContext {
     WebConfigControl* webcfg = nullptr;  // 工单 08：Web 配置服务开关/URL/倒计时
     PicsProvider* pics = nullptr;  // 工单 17：图片浏览（SD JPEG 列表 + 解码）
     MemoStore* memo = nullptr;     // 工单 43：备忘（轻量待办清单）
+    ConfirmPresenter* confirm = nullptr;  // 工单 72：框架级确认浮框（可被工单 61 复用）
     LogSink* log = nullptr;
 };
 

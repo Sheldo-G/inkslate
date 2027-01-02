@@ -10,15 +10,18 @@
 #include <cstring>
 #include <string>
 
-#include "custom_lcd_display.h"  // NotifyUserActivity
-#include "mcp_server.h"          // McpServer::AddTool / PropertyList
-#include "ui/apps/webcfg_model.h"  // WebConfigModel（selftest 文本 key 读回）
-#include "ui/apps/webcfg_page.h"   // WebConfigPage::kPageId（webcfg on 跳页）
+#include "application.h"             // 工单 72：查询对话活跃态
+#include "custom_lcd_display.h"      // NotifyUserActivity
+#include "mcp_server.h"              // McpServer::AddTool / PropertyList
+#include "ui/apps/webcfg_model.h"    // WebConfigModel（selftest 文本 key 读回）
+#include "ui/apps/webcfg_page.h"     // WebConfigPage::kPageId（webcfg on 跳页）
+#include "ui/framework/confirm_modal_model.h"  // 工单 72：入口策略与确认浮框请求
 #include "ui/framework/ui_router.h"
 #include "ui/host/control/command_registry.h"
 #include "ui/host/control/control_context.h"
-#include "ui/host/control_plane.h"  // ReadSettingValue（selftest 值类分发核对）
-#include "ui/host/device_services.h"  // DeviceSettings
+#include "ui/host/control_plane.h"   // ReadSettingValue（selftest 值类分发核对）
+#include "ui/host/device_services.h" // DeviceSettings
+#include "ui/host/ui_host.h"         // PostShowConfirm（工单 72）
 #include "ui/host/web_config_server.h"  // Web 配置服务（工单 08）
 
 #define TAG "ControlPlane"
@@ -287,8 +290,8 @@ const char* WebCfgHelpFragment() {
 
 }  // namespace
 
-// Web 配置开启（工单 08）：三入口（串口 webcfg on / MCP self.webconfig.open /
-// 设置页 textcfg 动作）共用——启动 HTTP 服务 + 跳转 webcfg 框架页（URL+二维码）。
+// Web 配置直启（串口 webcfg on / selftest / 确认浮框 on_confirm）：
+// 启动 HTTP 服务（内部自动退出语音会话+暂停唤醒词）+ 跳转 webcfg 框架页。
 bool OpenWebConfig(std::string* message) {
     if (!WebConfigServer::Instance().Start(message)) {
         return false;  // message 已由 Start 填失败原因（如未连 WiFi）
@@ -302,6 +305,55 @@ bool OpenWebConfig(std::string* message) {
     return true;
 }
 
+bool RequestWebConfigConfirmFromMcp(std::string* message) {
+    auto set_msg = [message](const std::string& m) {
+        if (message != nullptr) {
+            *message = m;
+        }
+    };
+    auto& srv = WebConfigServer::Instance();
+    if (srv.IsRunning()) {
+        if (Display() != nullptr) {
+            Display()->NotifyUserActivity();
+        }
+        if (Router() != nullptr) {
+            Router()->NavigateTo(WebConfigPage::kPageId);
+        }
+        set_msg("Web 配置已在运行: " + srv.GetUrl());
+        return true;
+    }
+    if (srv.GetUrl().empty()) {
+        set_msg("未连接 WiFi，无法开启 Web 配置（请先完成配网）");
+        return false;
+    }
+    if (Display() != nullptr) {
+        Display()->NotifyUserActivity();
+    }
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool dialogue_active = (state == kDeviceStateListening ||
+                                  state == kDeviceStateSpeaking ||
+                                  state == kDeviceStateConnecting);
+    if (DecideWebCfgStart(WebCfgTriggerSource::kVoiceMcp, dialogue_active) ==
+        WebCfgStartDecision::kStartDirectly) {
+        return OpenWebConfig(message);
+    }
+    auto req = MakeWebCfgConfirmRequest(
+        dialogue_active,
+        []() {
+            std::string start_msg;
+            if (!OpenWebConfig(&start_msg)) {
+                ESP_LOGW(TAG, "确认框开启 Web 配置失败: %s", start_msg.c_str());
+            }
+        });
+    if (!PostShowConfirm(std::move(req))) {
+        set_msg("屏幕已有待确认弹窗，请先在设备上按 KEY 确认或 BOOT 取消");
+        return false;
+    }
+    set_msg("已在设备屏幕弹出开启网页配置确认框，请在 15 秒内短按 KEY 键确认开启"
+            "（短按 BOOT 键取消）");
+    return true;
+}
+
 void RegisterWebCfgCommands() {
     RegisterCommand("webcfg", HandleWebCfg, false);
     RegisterHelpFragment(WebCfgHelpFragment());
@@ -310,27 +362,27 @@ void RegisterWebCfgCommands() {
 void RegisterWebCfgMcpTools() {
     auto& mcp_server = McpServer::GetInstance();
 
-    // ===== Web 配置页（工单 08）：按需开启的设备端 HTTP 配置入口 =====
-    // spec 用户故事 39："打开网页配置" → 屏幕显示 URL + 二维码，手机扫码直达。
+    // ===== Web 配置页（工单 08 / 工单 72）：按需开启的设备端 HTTP 配置入口 =====
+    // 工单 72：MCP 入口仅弹出设备端确认浮框（不自启 httpd、不自动退对话），
+    // 让语音回复完整播报并提示用户在 15 秒内手动短按设备 KEY 键确认开启。
     mcp_server.AddTool("self.webconfig.open",
-        "Open the on-device web configuration page: starts a LAN-only HTTP server "
-        "and shows the URL + QR code on the e-ink screen so the user can scan and "
-        "configure the device (WiFi credentials, weather API key/host/city, world "
-        "clock cities, volume/contrast/timezone, calendar, reboot) from a phone.\n"
+        "Request opening the on-device web configuration page (LAN-only HTTP server "
+        "with URL + QR code on the e-ink screen so the user can scan and configure "
+        "WiFi, weather API key/host/city, world clock cities, settings, calendar, "
+        "memos, or reboot from a phone).\n"
         "Use when user says: '打开网页配置', '打开Web配置', '我要用手机改设置', "
         "'open web config', 'open the config page'.\n"
-        "The server auto-closes after 10 minutes without requests. LAN only. Since the "
-        "config-plane hardening pass each service window gets a random session token "
-        "embedded in the on-screen QR code: the phone that scans the QR is authorized "
-        "automatically, while every /api/* request without a valid token is rejected "
-        "with 403 (the static page itself stays reachable). Secret values (weather API "
-        "key) are returned masked, and the weather API host must be an official QWeather "
-        "domain. The token is intentionally NOT part of this reply.\n"
-        "Equivalent serial command: webcfg on. Use self.settings.set(textcfg,'open') "
-        "for the same effect.",
+        "This tool pops up an on-screen confirmation modal on the device and does NOT "
+        "start the server immediately; tell the user to press the KEY button within "
+        "15 seconds to confirm (or press BOOT to cancel). Once confirmed, the server "
+        "auto-closes after 10 minutes without requests and uses a per-window QR "
+        "session token (never included in this reply).\n"
+        "Equivalent serial command: webcfg on (direct start without modal). "
+        "Use self.settings.set(textcfg,'open') for the same effect.",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
-            std::string result = HandleWebCfgOn();
+            std::string result;
+            RequestWebConfigConfirmFromMcp(&result);
             ESP_LOGI(TAG, "MCP self.webconfig.open -> %s", result.c_str());
             return result;
         });

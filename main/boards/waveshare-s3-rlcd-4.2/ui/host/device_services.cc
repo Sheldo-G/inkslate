@@ -43,6 +43,7 @@
 #include "ui/apps/settings_model.h"
 #include "ui/framework/page_registry.h"
 #include "ui/framework/ui_router.h"
+#include "ui/host/ui_host.h"            // RequestRedraw（首采电量落地即刻上屏）
 #include "ui/host/web_config_server.h"  // WebConfigControl 适配（工单 08）
 #include "wifi_board.h"  // EnterWifiConfigMode（热点配网，线程安全）
 
@@ -550,6 +551,7 @@ public:
 // 契约），顺带消除 music/pomodoro/settings 页 UI 线程 ADC 调用点。
 class DeviceBatteryProvider : public BatteryProvider {
 public:
+    DeviceBatteryProvider() { EnsureSampler(); }
     int GetLevelPercent() override {
         EnsureSampler();
         return level_.load();
@@ -577,8 +579,11 @@ private:
             int level = 0;
             bool charging = false, discharging = false;
             if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
-                level_.store(level);
+                const int prev = level_.exchange(level);
                 charging_.store(charging);
+                if (prev < 0 && level >= 0) {
+                    RequestRedraw();  // 首个有效电量落地后立即上屏，不等下个周期
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(10000));
         }
@@ -784,11 +789,15 @@ public:
         rtc_cpu_freq_config_t cpu_freq_conf;
         rtc_clk_cpu_freq_get_config(&cpu_freq_conf);
         s.cpu_freq_mhz = cpu_freq_conf.freq_mhz;
-        int level = 0;
-        bool charging = false, discharging = false;
-        if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
-            s.battery_percent = level;
-            s.battery_charging = charging;
+        // 工单 72：电量走 DeviceBatteryProvider 原子缓存（后台 10s 采样）——
+        // 同步 Board::GetBatteryLevel 是 10 连发 ADC + battery_mutex_ 争用，
+        // 不得在单线程 httpd / UI 调用方线程执行（services.h "getter 永不阻塞"）。
+        if (BatteryProvider* batt = DeviceBattery()) {
+            const int level = batt->GetLevelPercent();
+            if (level >= 0) {
+                s.battery_percent = level;
+                s.battery_charging = batt->IsCharging();
+            }
         }
         const auto state = Application::GetInstance().GetDeviceState();
         s.wifi_status = (state != kDeviceStateStarting &&

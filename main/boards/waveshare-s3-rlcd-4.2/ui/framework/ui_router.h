@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ui/framework/chat_flow_policy.h"
+#include "ui/framework/confirm_modal_model.h"
 #include "ui/framework/key_event.h"
 #include "ui/framework/log_sink.h"
 #include "ui/framework/page.h"
@@ -102,6 +103,12 @@ public:
     // 文字牌语义词在通知瞬间从 KeySemanticsBoard 按当前页 id 取定）。
     void SetKeyObserver(KeyObserver* observer) { key_observer_ = observer; }
 
+    // 框架级模态确认拦截器（工单 72）：弹窗打开期间在页面 OnKey 与全局兜底
+    // 之前拦截全部按键；1Hz ExecuteRedraw 驱动超时倒计时。未注入时行为不变。
+    void SetModalInterceptor(ModalInterceptor* interceptor) {
+        modal_interceptor_ = interceptor;
+    }
+
     // 对话流自动导航（工单 06）：注入 ChatFeed 后，ExecuteRedraw 的每次 tick
     // 会驱动 ChatFlowPolicy——对话激活且不在对话页 → 自动 NavigateTo(chat_page_id)
     //（压返回栈）；对话结束宽限期满 → 自动 GoBack 回拉起前页面。
@@ -161,6 +168,7 @@ private:
     std::function<void(Page* current)> on_current_changed_;
     AudioControl* fallback_audio_ = nullptr;  // 仅 UI 线程访问（工单 04 全局兜底）
     KeyObserver* key_observer_ = nullptr;     // 仅 UI 线程访问（工单 54 按键视觉反馈）
+    ModalInterceptor* modal_interceptor_ = nullptr;  // 仅 UI 线程访问（工单 72 确认浮框）
     ChatFeed* chat_feed_ = nullptr;           // 仅 UI 线程访问（工单 06 对话流）
     ChatFlowPolicy chat_flow_;                // 仅 UI 线程访问
     std::string chat_page_id_ = "chat";       // 47 R3：旧 chat 页拆除后仅测试口径

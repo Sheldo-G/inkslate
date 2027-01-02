@@ -449,6 +449,7 @@ void WeatherPage::RefreshAll() {
     for (int i = 0; i < kCols; ++i) {
         if (i >= static_cast<int>(forecast.size())) {
             col_icons_[i] = WeatherIcon::kOvercast;
+            SetObjVisibleIfChanged(col_icon_imgs_[i], false);
             SetLabel(day_labels_[i], "", &day_cache_[i]);
             SetLabel(temps_labels_[i], "", &temps_cache_[i]);
             SetLabel(ft_labels_[i], "", &ft_cache_[i]);
@@ -458,6 +459,7 @@ void WeatherPage::RefreshAll() {
         col_icons_[i] = (d.icon_code >= 0) ? WeatherIconFromCode(d.icon_code)
                                            : WeatherIconFromText(d.text_day.c_str());
         SetImageSrcIfChanged(col_icon_imgs_[i], IconImage(col_icons_[i], false));
+        SetObjVisibleIfChanged(col_icon_imgs_[i], true);
         int offset = i;  // 缓存跨零点/数据缺口时按日期实算偏移
         if (have_today && d.year > 0) {
             offset = EpochDaysFromDate(d.year, d.month, d.day) - today_days;
@@ -488,6 +490,10 @@ std::string WeatherPage::ftext(int col) const {
 }
 WeatherIcon WeatherPage::col_icon(int col) const {
     return (col >= 0 && col < kCols) ? col_icons_[col] : WeatherIcon::kOvercast;
+}
+bool WeatherPage::col_icon_visible(int col) const {
+    return col >= 0 && col < kCols && col_icon_imgs_[col] != nullptr &&
+           !lv_obj_has_flag(col_icon_imgs_[col], LV_OBJ_FLAG_HIDDEN);
 }
 
 }  // namespace rlcd_ui

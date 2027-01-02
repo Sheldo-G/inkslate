@@ -139,6 +139,7 @@ public:
     bool schedule_row_inverted(size_t i) const;  // imminent 反白态
     bool hint_is_chat() const;
     bool weather_widgets_visible() const;  // 工单 49：图标/chip 部件 HIDDEN 观测
+    bool battery_label_visible() const;    // b2 电量 % 文本部件实际可见性观测
 
 private:
     void Refresh();                       // 250ms 轮询 + 1Hz 兜底的统一刷新入口

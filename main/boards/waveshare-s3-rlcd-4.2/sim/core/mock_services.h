@@ -475,6 +475,7 @@ public:
     void SetUrl(const std::string& url);
     void SetToken(const std::string& token);  // 工单 60：形态断言换 token 重渲染用
     void SetIdleRemainingSeconds(uint32_t seconds);
+    void SetOpenFail(bool fail, const std::string& message = "");
 
     // 观测面（渲染快照断言/宿主测试用）
     int open_count() const { return open_count_; }
@@ -483,6 +484,8 @@ public:
 
 private:
     bool running_ = false;
+    bool fail_open_ = false;
+    std::string fail_message_;
     std::string url_;
     std::string token_;
     uint32_t remaining_seconds_ = 600;

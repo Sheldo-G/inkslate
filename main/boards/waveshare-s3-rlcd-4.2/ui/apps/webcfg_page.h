@@ -68,13 +68,15 @@ public:
 private:
     void Refresh();  // 读服务状态 → URL/QR/状态/脚注全量刷新
     void UpdateRemaining(bool force);  // 倒计时行（变化才写）
-    void ToggleService();  // KEY 长按：开启/关闭（与三入口同一宿主实现）
+    void ToggleService();  // KEY 长按：开启/关闭（工单 72：开启前弹确认框）
+    void StartServiceNow();  // 确认后实际启动服务并刷新页内状态
 
     AppContext ctx_;
     PageChrome chrome_;  // 工单 46：反色状态栏 + 5×7 提示行
     std::string url_text_;
     std::string scan_url_text_;  // 工单 60：QR 编码串（含会话 token）
     std::string status_text_;
+    std::string last_error_;     // 启动失败提示，避免被 Refresh / 1Hz OnRedraw 覆盖
     bool showing_running_ = false;
     uint32_t last_remaining_ = 0xFFFFFFFFu;
 

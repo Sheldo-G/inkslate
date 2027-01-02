@@ -57,6 +57,7 @@
 #include "ui/framework/key_state_machine.h"   // 工单 54：状态机×反馈模型联动边界
 #include "ui/framework/touch_gesture_model.h" // 工单 63：手势→键语义映射（三端同源）
 #include "ui/framework/st7306_panel.h"        // 工单 64：ST7306 面板纯语义层（设备/宿主同源）
+#include "ui/framework/confirm_modal_model.h" // 工单 72：框架级确认浮框模型与 WebConfig 入口策略
 #include "ui/framework/page_registry.h"
 #include "ui/framework/ui_router.h"
 #include "ui/host/micmap_policy.h"  // 工单 29：micmap 内存守卫/堆核算纯判定段
@@ -4938,20 +4939,30 @@ void TestBatteryCache() {
     CHECK(c.charging());
     CHECK_EQ_int(c.display_percent(), 77);
 
-    // 电量未知（provider 返回 -1）与未采样（-2）不混同
+    // 电量未知（provider 返回 -1）与未采样（-2）不混同，且不锁死 10s 缓存
+    // （开机初期采样线程尚未落值时，1s 后即可立即拾取首个有效电量）
     bat.level = -1;
     c.Tick(&bat, 20000);
     CHECK_EQ_int(c.level(), -1);
     CHECK_EQ_int(c.display_percent(), -1);
+    const int after_unknown = bat.sample_count;
+    bat.level = 55;
+    c.Tick(&bat, 21000);                      // 仅过 1s（<10s）：上回为 -1 → 必须重采
+    CHECK_EQ_int(bat.sample_count, after_unknown + 1);
+    CHECK_EQ_int(c.level(), 55);
+    CHECK_EQ_int(c.display_percent(), 55);
+    // 已有有效电量后恢复 10s 节流
+    c.Tick(&bat, 25000);
+    CHECK_EQ_int(bat.sample_count, after_unknown + 1);
 
-    // uint32 回绕安全（大跳逼近 2^32 后跨越回绕点；算式 = 三拷贝同款 int32 差）
-    c.Tick(&bat, 20000u + 0x70000000u);   // last = 0x70004E20
-    c.Tick(&bat, 0x70004E20u + 0x70000000u);  // last = 0xE0004E20
-    c.Tick(&bat, 0xFFFFF000u);            // last = 0xFFFFF000（差为正大值）
+    // uint32 回绕安全（有效电量态下大跳逼近 2^32 后跨越回绕点；算式 = int32 差）
+    c.Tick(&bat, 21000u + 0x70000000u);       // last = 0x70005208
+    c.Tick(&bat, 0x70005208u + 0x70000000u);  // last = 0xE0005208
+    c.Tick(&bat, 0xFFFFF000u);                // last = 0xFFFFF000（差为正大值）
     const int before_wrap = bat.sample_count;
-    c.Tick(&bat, 0x00001000u);            // 回绕后差 8192 < 10000 → 不采
+    c.Tick(&bat, 0x00001000u);                // 回绕后差 8192 < 10000 → 不采
     CHECK_EQ_int(bat.sample_count, before_wrap);
-    c.Tick(&bat, 0x00003000u);            // 回绕后差 16384 ≥ 10000 → 采样
+    c.Tick(&bat, 0x00003000u);                // 回绕后差 16384 ≥ 10000 → 采样
     CHECK_EQ_int(bat.sample_count, before_wrap + 1);
 
     // Reset：回未采样态，下次 Tick 必采（页面 Destroy 重建纪律）
@@ -4961,6 +4972,68 @@ void TestBatteryCache() {
     const int before_reset = bat.sample_count;
     c.Tick(&bat, 0x00003500u);            // 距上次仅 1280ms——但 Reset 后必采
     CHECK_EQ_int(bat.sample_count, before_reset + 1);
+}
+
+void TestCommitWeatherSun() {
+    using rlcd_ui::CommitWeatherSun;
+    using rlcd_ui::WeatherNow;
+
+    // 1. 常规同轮成功：daily 日出/日落写入 fresh_now 并提交到 cached
+    WeatherNow cached;
+    WeatherNow fresh;
+    fresh.valid = true;
+    fresh.city = "上海";
+    fresh.temp_c = 15.0f;
+    WeatherNow sun;
+    sun.sunrise = "06:30";
+    sun.sunset = "17:40";
+    CommitWeatherSun(&cached, &fresh, true, sun, true);
+    CHECK(cached.valid);
+    CHECK_EQ_str(cached.sunrise.c_str(), "06:30");
+    CHECK_EQ_str(cached.sunset.c_str(), "17:40");
+
+    // 2. 同城单次 current 成功但 daily 失败：保留缓存中的日出/日落（不清空）
+    WeatherNow fresh2;
+    fresh2.valid = true;
+    fresh2.city = "上海";
+    fresh2.temp_c = 16.0f;
+    WeatherNow empty_sun;
+    CommitWeatherSun(&cached, &fresh2, true, empty_sun, false);
+    CHECK_EQ_str(cached.sunrise.c_str(), "06:30");
+    CHECK_EQ_str(cached.sunset.c_str(), "17:40");
+    CHECK(cached.temp_c > 15.5f);
+
+    // 3. 换城时 current 成功但 daily 失败：不得把旧城日出/日落串给新城
+    WeatherNow fresh_bj;
+    fresh_bj.valid = true;
+    fresh_bj.city = "北京";
+    fresh_bj.temp_c = 8.0f;
+    CommitWeatherSun(&cached, &fresh_bj, true, empty_sun, false);
+    CHECK(cached.sunrise.empty());
+    CHECK(cached.sunset.empty());
+
+    // 4. 重试轮仅 daily 成功（now_ok=false）：直接回填 cached 日出/日落
+    WeatherNow bj_sun;
+    bj_sun.sunrise = "06:45";
+    bj_sun.sunset = "17:15";
+    CommitWeatherSun(&cached, nullptr, false, bj_sun, true);
+    CHECK_EQ_str(cached.sunrise.c_str(), "06:45");
+    CHECK_EQ_str(cached.sunset.c_str(), "17:15");
+    CHECK_EQ_str(cached.city.c_str(), "北京");
+
+    // 5. 冷启 daily 先成功（cached.valid=false），随后 current 补齐：日出/日落不丢
+    WeatherNow cold;
+    CommitWeatherSun(&cold, nullptr, false, bj_sun, true);
+    CHECK(!cold.valid);
+    CHECK_EQ_str(cold.sunrise.c_str(), "06:45");
+    CHECK_EQ_str(cold.sunset.c_str(), "17:15");
+    WeatherNow cold_now;
+    cold_now.valid = true;
+    cold_now.city = "北京";
+    CommitWeatherSun(&cold, &cold_now, true, empty_sun, false);
+    CHECK(cold.valid);
+    CHECK_EQ_str(cold.sunrise.c_str(), "06:45");
+    CHECK_EQ_str(cold.sunset.c_str(), "17:15");
 }
 
 // ==================== 工单 15：音乐 App 双源模型 =============
@@ -9311,6 +9384,314 @@ void TestPcmResampleChunkGuardAndEofTrim() {
     CHECK_EQ_int(TrimPaddedResampleOutput(2400, 2000, 1600), 2400);  // valid > padded 夹紧不越界
 }
 
+// ---------- §37 工单 72：框架级确认浮框模型、UiRouter 拦截与 WebConfig 入口策略 ----------
+
+void TestConfirmModalModelLifecycleAndConfirm() {
+    using rlcd_ui::ConfirmModalModel;
+    using rlcd_ui::ConfirmRequest;
+
+    ConfirmModalModel model;
+    CHECK(!model.IsOpen());
+    CHECK_EQ_int(model.remaining_seconds(), 0);
+
+    std::function<void()> cb;
+    CHECK(model.HandleKey({Key::kUser, KeyAction::kShortPress}, &cb) ==
+          ConfirmModalModel::KeyOutcome::kIgnored);
+    CHECK(!cb);
+    CHECK(!model.OnTickSecond(&cb));
+
+    int confirm_count = 0;
+    int cancel_count = 0;
+    ConfirmRequest req;
+    req.title = "开启网页配置？";
+    req.body = "将暂停语音唤醒，开启局域网网页配置服务。";
+    req.on_confirm = [&]() { ++confirm_count; };
+    req.on_cancel = [&]() { ++cancel_count; };
+    CHECK(model.Open(req));
+    CHECK(model.IsOpen());
+    CHECK_EQ_int(model.remaining_seconds(), ConfirmModalModel::kDefaultTimeoutSeconds);
+    CHECK_EQ_str(model.request().confirm_hint.c_str(), ConfirmModalModel::kDefaultConfirmHint);
+    CHECK_EQ_str(model.request().cancel_hint.c_str(), ConfirmModalModel::kDefaultCancelHint);
+
+    // 重入守卫：弹窗已打开时二次 Open 返回 false，且不覆盖原请求
+    ConfirmRequest req2;
+    req2.title = "覆盖测试";
+    req2.body = "不应生效";
+    req2.on_confirm = [&]() { confirm_count += 100; };
+    CHECK(!model.Open(req2));
+    CHECK(model.IsOpen());
+    CHECK_EQ_str(model.request().title.c_str(), "开启网页配置？");
+
+    // 非决策按键全部被吸收（kConsumed），不关闭弹窗也不触发回调
+    const KeyEvent absorbed[] = {
+        {Key::kUser, KeyAction::kPressDown},
+        {Key::kUser, KeyAction::kRelease},
+        {Key::kUser, KeyAction::kLongPress},
+        {Key::kUser, KeyAction::kDoubleClick},
+        {Key::kBoot, KeyAction::kPressDown},
+        {Key::kBoot, KeyAction::kRelease},
+        {Key::kBoot, KeyAction::kLongPress},
+        {Key::kBoot, KeyAction::kDoubleClick},
+    };
+    for (const auto& ev : absorbed) {
+        cb = nullptr;
+        CHECK(model.HandleKey(ev, &cb) == ConfirmModalModel::KeyOutcome::kConsumed);
+        CHECK(!cb);
+        CHECK(model.IsOpen());
+    }
+
+    // KEY 短按确认：先关闭弹窗，再交出 on_confirm（允许回调内安全重入新弹窗）
+    cb = nullptr;
+    CHECK(model.HandleKey({Key::kUser, KeyAction::kShortPress}, &cb) ==
+          ConfirmModalModel::KeyOutcome::kConfirmed);
+    CHECK(!model.IsOpen());
+    CHECK_EQ_int(model.remaining_seconds(), 0);
+    CHECK(static_cast<bool>(cb));
+    if (cb) cb();
+    CHECK_EQ_int(confirm_count, 1);
+    CHECK_EQ_int(cancel_count, 0);
+
+    // 关闭后再次按键恢复忽略态，且可重新打开新弹窗
+    CHECK(model.HandleKey({Key::kUser, KeyAction::kShortPress}, &cb) ==
+          ConfirmModalModel::KeyOutcome::kIgnored);
+    CHECK(model.Open(req2));
+    CHECK(model.IsOpen());
+    CHECK_EQ_str(model.request().title.c_str(), "覆盖测试");
+}
+
+void TestConfirmModalModelCancelAndTimeout() {
+    using rlcd_ui::ConfirmModalModel;
+    using rlcd_ui::ConfirmRequest;
+
+    ConfirmModalModel model;
+    int confirm_count = 0;
+    int cancel_count = 0;
+
+    ConfirmRequest req;
+    req.title = "测试取消";
+    req.body = "BOOT 短按取消";
+    req.on_confirm = [&]() { ++confirm_count; };
+    req.on_cancel = [&]() { ++cancel_count; };
+    CHECK(model.Open(req));
+
+    std::function<void()> cb;
+    CHECK(model.HandleKey({Key::kBoot, KeyAction::kShortPress}, &cb) ==
+          ConfirmModalModel::KeyOutcome::kCancelled);
+    CHECK(!model.IsOpen());
+    CHECK(static_cast<bool>(cb));
+    if (cb) cb();
+    CHECK_EQ_int(confirm_count, 0);
+    CHECK_EQ_int(cancel_count, 1);
+
+    // 15 秒无操作自动超时取消（前 14 次 tick 仅递减，第 15 次关闭并交付 on_cancel）
+    CHECK(model.Open(req));
+    for (int s = 1; s <= 14; ++s) {
+        cb = nullptr;
+        CHECK(!model.OnTickSecond(&cb));
+        CHECK(!cb);
+        CHECK(model.IsOpen());
+        CHECK_EQ_int(model.remaining_seconds(), 15 - s);
+    }
+    cb = nullptr;
+    CHECK(model.OnTickSecond(&cb));
+    CHECK(!model.IsOpen());
+    CHECK_EQ_int(model.remaining_seconds(), 0);
+    CHECK(static_cast<bool>(cb));
+    if (cb) cb();
+    CHECK_EQ_int(confirm_count, 0);
+    CHECK_EQ_int(cancel_count, 2);
+
+    // timeout_seconds == 0 表示永不超时
+    ConfirmRequest no_timeout;
+    no_timeout.title = "无超时";
+    no_timeout.body = "仅按键退出";
+    no_timeout.timeout_seconds = 0;
+    CHECK(model.Open(no_timeout));
+    for (int s = 0; s < 30; ++s) {
+        CHECK(!model.OnTickSecond(&cb));
+        CHECK(model.IsOpen());
+    }
+    model.Dismiss(&cb);
+    CHECK(!model.IsOpen());
+}
+
+void TestRouterModalKeyInterception() {
+    using rlcd_ui::ConfirmModalModel;
+    using rlcd_ui::ConfirmRequest;
+    using rlcd_ui::ModalInterceptor;
+
+    class TestModalBridge : public ModalInterceptor {
+    public:
+        bool Open(ConfirmRequest req) { return model_.Open(std::move(req)); }
+        bool IsModalOpen() const override { return model_.IsOpen(); }
+        bool OnModalKey(const KeyEvent& key) override {
+            std::function<void()> cb;
+            const auto out = model_.HandleKey(key, &cb);
+            if (out == ConfirmModalModel::KeyOutcome::kIgnored) {
+                return false;
+            }
+            if (cb) cb();
+            return true;
+        }
+        void OnModalTick() override {
+            std::function<void()> cb;
+            if (model_.OnTickSecond(&cb) && cb) {
+                cb();
+            }
+        }
+        ConfirmModalModel model_;
+    };
+
+    class CountingAudio : public rlcd_ui::AudioControl {
+    public:
+        int GetVolume() override { return 50; }
+        void SetVolume(int) override {}
+        void ToggleChat() override { ++toggle_count; }
+        void AbortSpeaking() override {}
+        bool IsChatActive() override { return false; }
+        int toggle_count = 0;
+    };
+
+    std::vector<std::string> log;
+    PageRegistry registry;
+    FakePage menu_page("menu", &log);
+    FakePage settings_page("settings", &log);
+    FakePage webcfg_page("webcfg", &log);
+    settings_page.consume_keys_ = false;
+    registry.Register(&menu_page);
+    registry.Register(&settings_page);
+    registry.Register(&webcfg_page);
+
+    std::vector<std::function<void()>> queue;
+    auto drain = [&]() {
+        while (!queue.empty()) {
+            auto fn = std::move(queue.front());
+            queue.erase(queue.begin());
+            fn();
+        }
+    };
+    UiRouter router(registry, [&](std::function<void()> fn) { queue.push_back(std::move(fn)); });
+    int dummy_parent = 0;
+    router.SetParent(reinterpret_cast<lv_obj_t*>(&dummy_parent));
+
+    CountingAudio audio;
+    router.SetFallbackAudio(&audio);
+    TestModalBridge modal;
+    router.SetModalInterceptor(&modal);
+
+    router.NavigateTo("settings");
+    drain();
+    CHECK_EQ_str(router.GetCurrentPageId(), "settings");
+
+    // 弹窗打开前：按键直达页面与全局兜底
+    router.PostKey({Key::kBoot, KeyAction::kDoubleClick});
+    drain();
+    CHECK_EQ_int(audio.toggle_count, 1);
+
+    // 打开弹窗：拦截全部按键（页面 OnKey 与全局兜底均不得收到）
+    int confirmed = 0;
+    int cancelled = 0;
+    ConfirmRequest req;
+    req.title = "开启网页配置？";
+    req.body = "确认开启";
+    req.on_confirm = [&]() {
+        ++confirmed;
+        router.NavigateTo("webcfg");
+    };
+    req.on_cancel = [&]() { ++cancelled; };
+    CHECK(modal.Open(req));
+    const int key_count_before = settings_page.key_count_;
+
+    router.PostKey({Key::kUser, KeyAction::kLongPress});
+    router.PostKey({Key::kBoot, KeyAction::kLongPress});    // 若泄露将触发全局兜底回 menu
+    router.PostKey({Key::kBoot, KeyAction::kDoubleClick});  // 若泄露将触发 ToggleChat
+    drain();
+    CHECK_EQ_int(settings_page.key_count_, key_count_before);
+    CHECK_EQ_str(router.GetCurrentPageId(), "settings");
+    CHECK_EQ_int(audio.toggle_count, 1);
+    CHECK(modal.IsModalOpen());
+
+    // BOOT 短按取消 → 关闭弹窗，页面仍零按键，后续路由恢复正常
+    router.PostKey({Key::kBoot, KeyAction::kShortPress});
+    drain();
+    CHECK(!modal.IsModalOpen());
+    CHECK_EQ_int(cancelled, 1);
+    CHECK_EQ_int(confirmed, 0);
+    CHECK_EQ_int(settings_page.key_count_, key_count_before);
+    CHECK_EQ_str(router.GetCurrentPageId(), "settings");
+
+    // 关闭后正常路由恢复：页面收到按键，全局兜底恢复工作
+    router.PostKey({Key::kUser, KeyAction::kShortPress});
+    drain();
+    CHECK_EQ_int(settings_page.key_count_, key_count_before + 1);
+
+    // 15Hz ExecuteRedraw 驱动 15s 超时自动关闭
+    CHECK(modal.Open(req));
+    for (int i = 0; i < 14; ++i) {
+        router.PostRedraw();
+        drain();
+        CHECK(modal.IsModalOpen());
+    }
+    router.PostRedraw();
+    drain();
+    CHECK(!modal.IsModalOpen());
+    CHECK_EQ_int(cancelled, 2);
+    CHECK_EQ_int(confirmed, 0);
+
+    // KEY 短按确认 → 执行 on_confirm 并跳入 webcfg
+    CHECK(modal.Open(req));
+    router.PostKey({Key::kUser, KeyAction::kShortPress});
+    drain();
+    CHECK(!modal.IsModalOpen());
+    CHECK_EQ_int(confirmed, 1);
+    CHECK_EQ_str(router.GetCurrentPageId(), "webcfg");
+
+    // 确认后路由恢复：BOOT 长按全局兜底回 menu
+    router.PostKey({Key::kBoot, KeyAction::kLongPress});
+    drain();
+    CHECK_EQ_str(router.GetCurrentPageId(), "menu");
+}
+
+void TestWebCfgEntrypointPolicy() {
+    using rlcd_ui::DecideWebCfgStart;
+    using rlcd_ui::MakeWebCfgConfirmRequest;
+    using rlcd_ui::WebCfgStartDecision;
+    using rlcd_ui::WebCfgTriggerSource;
+
+    // UI 手动入口：Idle 与对话中均弹确认框
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kUiManual, false) ==
+          WebCfgStartDecision::kShowConfirmModal);
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kUiManual, true) ==
+          WebCfgStartDecision::kShowConfirmModal);
+
+    // 语音 MCP 入口：仅弹确认框，不自启 httpd、不自动退对话
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kVoiceMcp, false) ==
+          WebCfgStartDecision::kShowConfirmModal);
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kVoiceMcp, true) ==
+          WebCfgStartDecision::kShowConfirmModal);
+
+    // 串口 CLI：跳过确认框直启（保障 webcfg selftest 与自动化诊断）
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kSerialCli, false) ==
+          WebCfgStartDecision::kStartDirectly);
+    CHECK(DecideWebCfgStart(WebCfgTriggerSource::kSerialCli, true) ==
+          WebCfgStartDecision::kStartDirectly);
+
+    // 弹窗文案：对话中提示退出对话+暂停唤醒；Idle 仅提示暂停唤醒
+    const auto active_req = MakeWebCfgConfirmRequest(true, []() {});
+    CHECK(!active_req.title.empty());
+    CHECK(active_req.body.find("对话") != std::string::npos);
+    CHECK(active_req.body.find("唤醒") != std::string::npos);
+    CHECK_EQ_int(active_req.timeout_seconds, 15);
+    CHECK(active_req.confirm_hint.find("KEY") != std::string::npos);
+    CHECK(active_req.cancel_hint.find("BOOT") != std::string::npos);
+
+    const auto idle_req = MakeWebCfgConfirmRequest(false, []() {});
+    CHECK(!idle_req.title.empty());
+    CHECK(idle_req.body.find("对话") == std::string::npos);
+    CHECK(idle_req.body.find("唤醒") != std::string::npos);
+    CHECK_EQ_int(idle_req.timeout_seconds, 15);
+}
+
 int main() {
     TestRegistry();
     TestRouterLifecycle();
@@ -9408,6 +9789,7 @@ int main() {
     TestOtaGuardPolicy();
     TestTimeSyncPolicy();
     TestBatteryCache();
+    TestCommitWeatherSun();
     TestMusicModelModes();
     TestMusicModelTrackEndPolicy();
     TestMusicModelLyricSplit();
@@ -9505,6 +9887,11 @@ int main() {
     TestWakeWordBurstPacingAndTouchPollPolicy();
     TestFormatWeatherForAi();
     TestPcmResampleChunkGuardAndEofTrim();
+    // 工单 72 §37：框架级确认浮框模型、UiRouter 按键拦截与 WebConfig 入口策略
+    TestConfirmModalModelLifecycleAndConfirm();
+    TestConfirmModalModelCancelAndTimeout();
+    TestRouterModalKeyInterception();
+    TestWebCfgEntrypointPolicy();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) {

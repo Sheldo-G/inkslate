@@ -92,6 +92,7 @@ public:
     std::string ftext(int col) const;       // 现象文案
     WeatherIcon now_icon() const { return now_icon_; }
     WeatherIcon col_icon(int col) const;
+    bool col_icon_visible(int col) const;
     bool guide_visible() const { return guide_visible_; }
 
     // 图标化指标格观测面（工单 48 R2 终选头部消费；渲染断言用）
